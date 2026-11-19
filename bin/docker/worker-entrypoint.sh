@@ -1,0 +1,42 @@
+#!/bin/sh
+set -e
+
+CONSUL_NODE_NAME="${CONSUL_NODE_NAME:-$(hostname)}"
+CONSUL_RETRY_JOIN="${CONSUL_RETRY_JOIN:-}"
+CONSUL_MGMT_TOKEN="00000000-0000-0000-0000-000000000001"
+
+if [ -n "$CONSUL_RETRY_JOIN" ]; then
+  JOIN_ARGS=""
+  for peer in $(echo "$CONSUL_RETRY_JOIN" | tr ',' ' '); do
+    JOIN_ARGS="$JOIN_ARGS -retry-join=$peer"
+  done
+
+  cat > /consul/data/acl.json <<ACLJSON
+{
+  "acl": {
+    "enabled": true,
+    "tokens": {
+      "agent": "${CONSUL_MGMT_TOKEN}"
+    }
+  }
+}
+ACLJSON
+
+  consul agent \
+    -node="$CONSUL_NODE_NAME" \
+    -bind=0.0.0.0 \
+    -client=0.0.0.0 \
+    -data-dir=/consul/data \
+    -grpc-port=8502 \
+    -config-file=/consul/data/acl.json \
+    $JOIN_ARGS &
+
+  until consul members -token="$CONSUL_MGMT_TOKEN" >/dev/null 2>&1; do
+    sleep 1
+  done
+fi
+
+export CONSUL_HTTP_ADDR=127.0.0.1:8500
+export CONSUL_HTTP_TOKEN="$CONSUL_MGMT_TOKEN"
+
+exec ./worker "$@"

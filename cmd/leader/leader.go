@@ -11,7 +11,6 @@ import (
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	"github.com/KyloRilo/helios/pkg/service/leader"
-	"github.com/hashicorp/raft"
 )
 
 func main() {
@@ -30,6 +29,36 @@ func main() {
 		log.Fatalf("invalid config: %v", err)
 	}
 
+	if os.Getenv("HELIOS_BOOTSTRAP") == "true" {
+		if conf.ManifestPath == "" {
+			conf.ManifestPath = "/helios/manifest/cluster.hcl"
+		}
+		hostname, _ := os.Hostname()
+		if hostname != "" {
+			conf.Host = hostname
+		}
+	}
+
+	// Ephemeral bootstrap mode: create all infrastructure from the manifest,
+	// then exit. The real leaders will self-organize once the lock is released.
+	if conf.ManifestPath != "" {
+		l, err := leader.NewLeader(ctx, leader.LeaderArgs{
+			Conf:     conf,
+			CoreArgs: core.CoreArgs{},
+		})
+		if err != nil {
+			log.Fatalf("failed to create bootstrap leader: %v", err)
+		}
+
+		if err := l.Bootstrap(ctx); err != nil {
+			log.Fatalf("bootstrap failed: %v", err)
+		}
+
+		log.Printf("Bootstrap complete, ephemeral leader exiting")
+		return
+	}
+
+	// Normal mode: infrastructure already exists, connect to it.
 	nodeID := conf.NodeID
 	if nodeID == "" {
 		nodeID = conf.Name
@@ -59,34 +88,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to create leader: %v", err)
 	}
-
 	defer l.SpinDown()
-	l.SpinUp()
 
-	if conf.Bootstrap {
-		servers := []raft.Server{
-			{
-				Suffrage: raft.Voter,
-				ID:       raft.ServerID(nodeID),
-				Address:  raft.ServerAddress(raftBind),
-			},
-		}
-		for peerID, peerAddr := range conf.RaftPeers {
-			servers = append(servers, raft.Server{
-				Suffrage: raft.Voter,
-				ID:       raft.ServerID(peerID),
-				Address:  raft.ServerAddress(peerAddr),
-			})
-		}
-
-		if err := l.BootstrapRaft(servers); err != nil {
-			log.Fatalf("failed to bootstrap raft: %v", err)
-		}
-		log.Printf("Raft cluster bootstrapped with %d servers", len(servers))
+	// Wait for the ephemeral bootstrap leader to release the lock,
+	// then coordinate Raft election among all leaders.
+	if err := l.WaitAndOrganize(ctx); err != nil {
+		log.Fatalf("failed to self-organize: %v", err)
 	}
 
-	log.Printf("Leader %s started (node_id=%s, raft_bind=%s, is_bootstrap=%v)",
-		conf.Name, nodeID, raftBind, conf.Bootstrap)
+	l.SpinUp()
+
+	log.Printf("Leader %s started (node_id=%s, raft_bind=%s)",
+		conf.Name, nodeID, raftBind)
 
 	<-ctx.Done()
 	log.Println("Shutting down leader")

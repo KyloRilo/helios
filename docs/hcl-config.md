@@ -3,7 +3,19 @@
 Reference for the Helios HCL config format.
 
 **Source:** `pkg/model/config.go`, `pkg/model/eval/eval.go`
-**Examples:** `bin/helios/local.cluster.hcl`, `bin/helios/qa.cluster.hcl`
+**Examples:** `bin/helios/local.cluster.hcl`, `bin/helios/local-dev.cluster.hcl`
+
+---
+
+## Two Manifest Scopes
+
+Helios uses the same HCL schema for two distinct purposes:
+
+- **Internal helios manifests** (`bin/helios/*.cluster.hcl`) — define the helios cluster's own infrastructure: leaders, workers, consul servers, vault, otel. These are deployment profiles (light, qa, prod). Maintained by the platform team. The manifest is the source of truth for what the cluster itself is running.
+
+- **User manifests** *(future)* — submitted to a running helios cluster to deploy user workloads. Analogous to Kubernetes YAML. Consumed by an already-running cluster.
+
+Both use the same `manifest > cluster > service` hierarchy. The internal manifest defines _helios itself_; the user manifest defines _what helios orchestrates_.
 
 ---
 
@@ -33,17 +45,113 @@ A service must have either `image` or a `build` block — not both.
 | `depends_on` | list | Service names this depends on — drives topological ordering |
 | `restart` | string | One of: `""`, `no`, `always`, `on-failure`, `unless-stopped` |
 | `replicas` | int | Must be >= 0 |
-| `healthcheck` | block | `test`, `interval`, `timeout`, `retries`, `start_period` |
+| `healthcheck` | labeled block (repeatable) | Named check — see Healthcheck section below |
 | `resources` | block | `cpu_limit`, `memory_limit`, `cpu_reservation`, `memory_reservation` |
 | `hostname`, `working_dir`, `user`, `labels`, `networks`, `expose`, `env_file` | various | See `config.go` for types |
 
-## Variables
+## Healthchecks
 
-Declare with `variable` blocks at the top level. Access via `var.<name>`. Currently only default values are supported — no external injection.
+Each service can have zero or more `healthcheck` blocks. Each block has a **name label** and defines a single check type. Multiple blocks allow different check types on the same service.
 
 ```hcl
-variable "consul_count" { default = 3 }
+service "api" {
+  image   = "myapp:latest"
+  restart = "always"
+
+  healthcheck "api-http" {
+    http     = "http://localhost:8080/health"
+    interval = "10s"
+    timeout  = "3s"
+  }
+
+  healthcheck "api-grpc" {
+    grpc     = "localhost:9090"
+    interval = "15s"
+    timeout  = "5s"
+  }
+}
 ```
+
+### Check Types
+
+Set exactly one per block:
+
+| Attribute | Type | Description |
+|---|---|---|
+| `test` | string | Docker CMD-SHELL command (runs inside the container) |
+| `http` | string | HTTP GET endpoint URL |
+| `tcp` | string | TCP address (`host:port`) |
+| `udp` | string | UDP address (`host:port`) |
+| `grpc` | string | gRPC health check endpoint (`host:port`) |
+| `args` | list | Script command + arguments |
+
+### Common Attributes
+
+| Attribute | Type | Default | Description |
+|---|---|---|---|
+| `interval` | string | — | Check frequency (e.g., `"10s"`) |
+| `timeout` | string | — | Check timeout (e.g., `"5s"`) |
+| `method` | string | GET | HTTP method (only for `http` checks) |
+| `tls_skip_verify` | bool | false | Skip TLS cert verification |
+| `grpc_use_tls` | bool | false | Use TLS for gRPC checks |
+| `deregister_after` | string | — | Auto-deregister if critical for this long (e.g., `"30m"`) |
+| `success_before_passing` | int | 0 | Consecutive successes before marking passing |
+| `failures_before_critical` | int | 0 | Consecutive failures before marking critical |
+
+### Docker-Specific Attributes
+
+Only used when `test` is set:
+
+| Attribute | Type | Description |
+|---|---|---|
+| `retries` | int | Number of retries before marking unhealthy |
+| `start_period` | string | Grace period after container start |
+
+### How Checks Flow
+
+- **`test`-type checks** do double duty: they configure Docker's container-level `HEALTHCHECK` instruction *and* register as a Consul script check (executed inside the container via Docker exec).
+- **All other types** (HTTP, TCP, gRPC, UDP, script) are registered with Consul's agent, which performs the checks natively. They do not affect the Docker container configuration.
+- A service with multiple healthcheck blocks gets multiple Consul checks — all must pass for the service to be considered healthy.
+
+## Variables
+
+Declare with `variable` blocks at the top level. Access via `var.<name>`.
+
+```hcl
+variable "env" {
+  description = "Deployment environment"
+  default     = "dev"
+}
+
+variable "region" {}  // no default — must be supplied externally
+```
+
+### Supplying Variable Values
+
+Values can be provided through multiple mechanisms. When the same variable is set by more than one source, the highest-precedence source wins.
+
+**Precedence (highest → lowest):**
+
+1. **`-var` CLI flag** — `helios up manifest.hcl -var 'env=production'`
+2. **`HE_VAR_*` environment variables** — `HE_VAR_REGION=us-west-2 helios up manifest.hcl` (name is lowercased: `HE_VAR_REGION` → `var.region`)
+3. **`-var-file` CLI flag** — `helios up manifest.hcl -var-file prod.hevars`
+4. **`*.auto.hevars` files** — any files matching `*.auto.hevars` in the manifest's directory are loaded automatically in alphabetical order
+5. **`default` in the variable block** — used when no external value is provided
+
+A variable with no `default` and no externally-supplied value produces an error.
+
+### `.hevars` File Format
+
+Variable files use HCL attribute syntax — plain `key = value` assignments:
+
+```hcl
+env    = "production"
+region = "us-east-1"
+count  = 3
+tags   = ["web", "api"]
+```
+
+**Source:** `eval.LoadVarFile`, `eval.CollectEnvVars`
 
 ## Locals
 
@@ -56,9 +164,66 @@ locals {
 }
 ```
 
+## Object Blocks
+
+Define file artifacts inline in the manifest. Objects are evaluated after locals but before dynamic blocks, so dynamic service blocks can reference object paths.
+
+```hcl
+object "name" {
+  source   = "path/to/file"      # reference an existing file
+  body     = "file content..."   # create a temp file with this content
+  for_each = range(3)            # optional: generate multiple objects
+}
+```
+
+**Rules:**
+- Exactly one of `source` or `body` must be set (mutually exclusive).
+- `source` paths are resolved relative to the manifest directory.
+- `body` content is written to `.helios/tmp/<name>` (or `.helios/tmp/<name>-<index>` with `for_each`). Temp files are cleaned on `helios up` (before eval) and `helios down` (after teardown).
+- Without `for_each`: reference as `object.<name>.path`
+- With `for_each`: reference as `object.<name>[index].path`
+
+### Example: Leader Config (heredoc body)
+
+```hcl
+object "leader_cfg" {
+  for_each = range(var.leader_count)
+  body = <<-EOT
+  name      = "helios"
+  host      = "helios-${each.value + 1}"
+  port      = 6331
+  node_id   = "${each.value + 1}"
+  raft_bind = "helios-${each.value + 1}:6330"
+  EOT
+}
+```
+
+Referenced in a dynamic service block's volumes:
+```hcl
+volumes = {
+  object.leader_cfg[each.value].path = "/helios/config/config.hcl"
+}
+```
+
+### Example: Consul Config (jsonencode body)
+
+```hcl
+object "consul_cfg" {
+  for_each = range(var.consul_count)
+  body = jsonencode({
+    datacenter  = "dc1"
+    node_name   = format("consul-%d", each.value + 1)
+    server      = true
+    retry_join  = local.consul_names
+    bind_addr   = "0.0.0.0"
+    client_addr = "0.0.0.0"
+  })
+}
+```
+
 ## Functions
 
-The eval engine provides built-in functions in three categories — **string** (`upper`, `lower`, `format`, `join`, `split`, `replace`, `trimspace`, `substr`, `strlen`), **collection** (`concat`, `flatten`, `lookup`), and **numeric** (`range`). Standard HCL expressions (`for`, conditionals, interpolation `${}`) also work. See `pkg/model/eval/eval.go` for the full list and implementations.
+The eval engine provides built-in functions in four categories — **string** (`upper`, `lower`, `format`, `join`, `split`, `replace`, `trimspace`, `substr`, `strlen`), **collection** (`concat`, `coalesce`, `lookup`), **numeric** (`range`), and **encoding** (`jsonencode`). Standard HCL expressions (`for`, conditionals, interpolation `${}`) also work. See `pkg/model/eval/eval.go` for the full list and implementations.
 
 ## Dynamic Blocks
 
@@ -75,7 +240,7 @@ dynamic "service" {
 }
 ```
 
-Supports lists, maps, and numbers as `for_each` values. See `qa.cluster.hcl` for a full example.
+Supports lists, maps, and numbers as `for_each` values. See `local-dev.cluster.hcl` for a full example — all 3 leaders and all 3 Consul servers are generated via dynamic blocks.
 
 ## Dependencies
 
@@ -96,4 +261,4 @@ Services declare ordering via `depends_on`. Values can be string literals, resou
 | `ParseLeaderConfig` / `ReadLeaderConfigFile` | string / path → `*LeaderConfig` | No |
 | `ParseWorkerConfig` / `ReadWorkerConfigFile` | string / path → `*WorkerConfig` | No |
 
-The parse pipeline runs: parse HCL → resolve variables → evaluate locals → expand dynamic blocks → extract resource refs → decode into Go structs. See `eval.BuildEvalContext` for details.
+The parse pipeline runs: parse HCL → resolve variables (overrides then defaults) → evaluate locals → extract objects → expand dynamic blocks → extract resource refs → decode into Go structs. `BuildEvalContext` accepts variadic `map[string]cty.Value` override layers; later maps take precedence.

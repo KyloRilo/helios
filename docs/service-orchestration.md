@@ -21,13 +21,69 @@ The main orchestrator. Holds a `ComputeController` and a cluster config (`HClust
 | `StopCluster` | Reverse | Stops nodes in reverse dependency order |
 | `TeardownCluster` | Reverse | Removes nodes in reverse dependency order, then removes the network |
 
-**Graph generation:** `GenGraph` converts `[]HService` into `[]*compute.Node` using functional options, builds a DAG topology from `depends_on`, and wraps it in a `ClusterGraph`.
+**Graph generation:** `GenGraph` converts `[]HService` into `[]*compute.Node` via the `NodeFromService` helper (exported, which uses functional options), builds a DAG topology from `depends_on`, and wraps it in a `ClusterGraph`.
 
 **Partial failure:** `CreateCluster` always sets the graph even when some nodes fail, so callers can inspect node statuses and persist state. All lifecycle methods collect failures rather than short-circuiting.
 
-**Plan/update:** `PlanUpdate` diffs a desired `HCluster` against the current graph using `graph.Diff`. There is no `ApplyPlan` yet — plans are informational only.
+**Plan/update:** `PlanUpdate` diffs a desired `HCluster` against the current graph using `graph.Diff`. `ApplyPlan` executes a generated plan against a running cluster:
+
+| Op | What ApplyPlan does |
+|---|---|
+| `OpCreate` | Builds a new node from the desired HService, creates and starts it |
+| `OpUpdate` | Stops and removes the old node, then creates and starts a replacement (recreate strategy) |
+| `OpDestroy` | Stops and removes the node |
+| `OpNoop` | Skipped |
+
+After applying, `ApplyPlan` rebuilds the cluster graph from the desired config and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config is updated to the desired state.
+
+**CLI integration:** `helios apply <manifest>` loads the desired manifest, diffs against the persisted state, prints the plan, then applies it. State is persisted after apply via the `StateStore` interface.
+
+**Service registration:** CoreService defines a `ServiceRegistrar` interface with `RegisterService(ServiceRegistration)` and `DeregisterService(serviceID)` methods using its own domain types (`ServiceRegistration`, `ServiceHealthcheck`). When a registrar is set via `SetRegistrar`, lifecycle operations automatically register/deregister nodes with the service discovery layer:
+
+| Lifecycle event | Registration action |
+|---|---|
+| `StartCluster` (after start) | Register each node |
+| `TeardownCluster` (before remove) | Deregister each node |
+| `ApplyPlan` — `OpCreate` | Register after start |
+| `ApplyPlan` — `OpUpdate` | Deregister old, register replacement |
+| `ApplyPlan` — `OpDestroy` | Deregister before stop |
+
+The exported `RegistrationFromService(svc, node, clusterName)` function is the canonical way to build a `ServiceRegistration` from an `HService` and a `*compute.Node`. It populates: container ID from the node, service name and address (hostname) from the HService config, cluster name as metadata, and all healthchecks from the HCL config. `registerNode` uses it internally. For `test`-type checks (Docker CMD-SHELL), the registration includes the container ID so Consul executes the script inside the container. If no registrar is set or the service is not found in the cluster config, registration is silently skipped.
+
+During bootstrap, infra services (consul, vault, otel) are created before Consul is available. Once the Consul controller is initialized, the bootstrap retroactively registers all infra nodes by calling `RegistrationFromService` and passing each registration through the `consulRegistrarAdapter`. All subsequent `CreateAndStartNode` calls (workers, leaders) register automatically via the registrar set on CoreService.
+
+**Health querying:** CoreService also defines a `HealthQuerier` interface (`ServiceHealth(name) → []ServiceHealthEntry`) and a `ServiceHealthEntry` type (ServiceID, ServiceName, Status). Set via `SetHealthQuerier`. Used by the health monitor to read Consul's aggregated health state instead of polling Docker directly.
 
 **Construction:** `NewCoreService(ctx, CoreArgs)` — `CoreArgs.Stub` accepts a `*ComputeController` for test injection; otherwise creates a real controller via `NewComputeController`.
+
+---
+
+## HealthMonitor
+
+`pkg/service/core/health_monitor.go`
+
+Periodic leader-driven health checking with recovery. `NewHealthMonitor(coreService, interval, ...opts)` creates a monitor; `Start(ctx)` launches a background goroutine that ticks on the interval. `Stop()` cancels the context. Options: `WithLeaderCheck(lc)` gates checks behind Raft leadership, `WithGraphMutex(mu)` protects graph mutations, `WithStatePersister(sp)` saves state after recovery.
+
+**Leader gating:** Each tick first checks `LeaderCheck.IsLeader()` — non-leaders skip entirely. This prevents multiple leaders from simultaneously restarting the same container.
+
+Each tick iterates all nodes in `Up` status. For each node with a restart policy (`restart != "" && restart != "no"`) and not currently backed off, it checks health via a two-tier strategy:
+
+1. **Consul (preferred):** If a `HealthQuerier` is set, queries `ServiceHealth(node.Name)` and checks if any entry matching the node's container ID has `"critical"` or `"warning"` status. Consul is the source of truth — it natively performs HTTP, TCP, gRPC, UDP, and script checks on the configured intervals.
+2. **Compute controller (fallback):** If no `HealthQuerier` is available (e.g., local dev without Consul), falls back to `compCtrl.NodeStatus()` which inspects Docker container state directly.
+
+If unhealthy:
+
+1. Record the restart attempt and check the circuit breaker (max 5 restarts per node; exponential backoff starting at the monitor interval, capped at 5 minutes). If the limit is hit, log and skip.
+2. Acquire the graph mutex (if configured) to prevent concurrent mutations with LeaderService operations.
+3. Deregister from service discovery, stop and remove the old container.
+4. Retry loop (up to 3 attempts): rebuild a replacement from the service config (`NodeFromService`), create, start, and register. On partial failure (e.g. create succeeds but start fails), clean up the partial container before retrying.
+5. Update the original node's ID and status in the graph.
+6. Persist the new node state to Consul KV via `StatePersister` (if configured), so a leader restart loads correct container IDs.
+7. On total failure (all retries exhausted), set the node status to `Error`.
+
+**Circuit breaker:** `ResetRestarts(name)` clears the restart record for a node after manual intervention.
+
+The monitor only runs on the elected leader (started in `LeaderService.SpinUp`, stopped in `SpinDown`). `SpinUp` wires `WithLeaderCheck(leaderService)`, `WithGraphMutex(leaderService.mtx)`, and `WithStatePersister(consulNodePersister)`. Default interval is 30 seconds.
 
 ---
 
@@ -39,30 +95,75 @@ The composition point for a leader node. Embeds `CoreService` and gates all clus
 
 **Key behaviors:**
 - `requireLeader()` checks `raft.IsLeader()` before any operation; returns `ErrNotLeader` if not the active leader
-- Mutation operations (create/start/stop/teardown) hold a write lock; read operations (plan) hold a read lock
+- Mutation operations (create/start/stop/teardown/apply) hold a write lock; read operations (plan) hold a read lock
 - Registers itself as a Proto.Actor actor kind via `GenServiceMap`, handling `Started`/`Stopping`/`Stopped` messages
 - `BootstrapRaft(peers)` bootstraps a new Raft cluster (first node only)
 
-**Construction:** `NewLeader(ctx, LeaderArgs)` wires up Consul, Raft, and the actor cluster. The Proto.Actor cluster uses `LeaderConfig.ClusterName` (defaults to `"helios"`) so all leaders share a single Consul service name for discovery. Set `Stub: true` to skip external dependencies for testing.
+**Health monitor integration:** `SpinUp` creates a `HealthMonitor` (30s interval) and starts it. `SpinDown` stops it before shutting down the actor cluster.
+
+**Service registration bridge:** A `consulRegistrarAdapter` in `leader.go` bridges CoreService's `ServiceRegistrar` interface to `ConsulController`'s registration methods, converting between their respective domain types (including plural healthchecks). This keeps Consul API types out of the core package. Wired in `NewLeader` via `core.SetRegistrar(...)`. Leaders do not self-register — all service registrations are performed by the creating entity (the bootstrap leader or CoreService lifecycle operations) using config-driven `RegistrationFromService`. The former `registerSelf`, `registerUpstreamServices`, and `ensureIntentions` methods have been removed.
+
+**Health querier bridge:** A `consulHealthAdapter` in `leader.go` bridges CoreService's `HealthQuerier` interface to `ConsulController.ServiceHealth()`, converting `consul.ServiceHealthEntry` to `core.ServiceHealthEntry`. Wired in `NewLeader` via `core.SetHealthQuerier(...)`.
+
+**Construction:** `NewLeader(ctx, LeaderArgs)` wires up Consul, Raft, the actor cluster, the service registrar adapter, and the health querier adapter. The Proto.Actor cluster uses `LeaderConfig.ClusterName` (defaults to `"helios"`) so all leaders share a single Consul service name for discovery. Set `Stub: true` to skip external dependencies for testing. When `LeaderConfig.ManifestPath` is set (ephemeral bootstrap mode), `NewLeader` skips all external infrastructure init and returns a minimal leader ready for `Bootstrap()`.
+
+**Ephemeral bootstrap mode:** When `ManifestPath` is set, the leader is an ephemeral process that creates all infrastructure and real leaders, then exits. It is not a cluster member — it does not participate in Raft, register itself with Consul, or start a health monitor. `Bootstrap(ctx)` performs phased orchestration:
+
+1. **Read manifest** from `ManifestPath`, validate, set cluster config on CoreService
+2. **Classify services** via `classifyServices()` (package-level function) — identifies infra (image-based services), workers (same Dockerfile as leaders + "worker" in name), and leaders (same Dockerfile as the first leader-named service with a build block). The ephemeral leader is not in the manifest — there is no "self" to find.
+3. **Create Docker network** (`helios-<cluster>`), attach ephemeral leader via `ConnectNetwork`
+4. **Create infra services** in topological order (consul, vault, otel, etc.), resolving volume paths via `HELIOS_HOST_DIR` env and build contexts via `resolveBuildContext` for Docker-in-Docker bind mounts. State saved to local `FileStateStore` after each level.
+5. **Wait for Consul** health (polls `/v1/status/leader` with 2s interval, 120s timeout)
+6. **Init Consul** via `NewConsulControllerWithAddr`, set token from env or Vault. **Set registrar** on CoreService so subsequent `CreateAndStartNode` calls register with Consul. **Retroactively register infra nodes** created before Consul was available. **Acquire bootstrap lock** via `SetBootstrapLock` — signals to real leaders that bootstrap is in progress. **Set Connect intentions** via `ensureIntentions(consulCtrl, clusterName)` — helios can reach out, external services cannot reach helios.
+7. **Init Proto.Actor** cluster so the ephemeral leader can coordinate with the worker
+8. **Create worker** from the shared `helios:local` image (no build needed), mount project directory, wait for it to join the actor cluster
+9. **Create all leaders** from the shared `helios:local` image (build blocks cleared, image set directly)
+10. **Migrate state** from `FileStateStore` → `ConsulStateStore` via `MigrateState`
+11. **Release bootstrap lock** via `ReleaseBootstrapLock`, shutdown actor cluster, return
+
+After `Bootstrap()` returns, the ephemeral leader process exits. The real leaders, which have been polling the bootstrap lock via `WaitAndOrganize`, detect the release and proceed to Raft self-organization (see below).
+
+**Raft self-organization:** `WaitAndOrganize(ctx)` is called by real leaders during normal startup:
+
+1. Poll `IsBootstrapLocked` (3s interval, 300s timeout). If no lock exists (e.g., leader restart), return immediately.
+2. Build server list from `conf.RaftPeers` + self
+3. Attempt `CASKey("helios/bootstrap/{cluster}/raft-bootstrapped", nodeID)` — first writer wins
+4. Winner calls `BootstrapRaft(servers)` — becomes candidate, wins election, contacts other nodes
+5. Losers skip — their Raft transport is already listening and accepts the join from the winner
+
+Helper functions: `filterDeps` strips depends_on references to services outside a subset (for partial graph building). `resolveVolumePaths` prepends `HELIOS_HOST_DIR` to relative volume source paths. `resolveBuildContext` maps relative build context paths to `/helios/project` inside the container. `waitForConsul` polls the health endpoint with backoff. `waitForBootstrapRelease` polls the Consul KV lock key.
 
 ---
 
 ## WorkerService
 
-`pkg/service/worker/worker.go` — empty stub, package declaration only.
+`pkg/service/worker/worker.go`
+
+Build agent for the helios cluster. The worker is defined as a service in the internal helios manifest (e.g., `local-dev.cluster.hcl`) — it uses the shared `helios:local` image with a different entrypoint (`./worker-entrypoint.sh`). It receives the Docker socket and, during bootstrap, the host project directory as volume mounts.
+
+**Role:** The worker handles image builds and other delegated compute tasks via Proto.Actor messages. This separates orchestration concerns (leader) from build concerns (worker).
+
+**Actor messages:**
+- `BuildImageRequest` — contains service name, dockerfile path, context path, build args, target
+- `BuildImageResponse` — returns success/failure, built image tag, error
+- `HealthCheckRequest`/`HealthCheckResponse` — used by the bootstrap to confirm the worker has joined the actor cluster
+
+**Construction:** The worker uses the same `helios:local` Docker image as the leader (same Dockerfile, both binaries built). It runs with a different entrypoint (`./worker-entrypoint.sh`). During bootstrap, the leader mounts the host project directory at `/helios/project` so the worker can build images from the source tree.
 
 ---
 
 ## Testing
 
-Tests use stub `ComputeController` implementations that override individual methods. `CoreArgs.Stub` injects the stub directly. Leader tests use `LeaderArgs{Stub: true}` to bypass Consul/Raft/Actor setup. See `core/core_test.go` and `leader/leader_test.go`.
+Tests use stub `ComputeController` implementations that override individual methods. `CoreArgs.Stub` injects the stub directly. `LifecycleStub` simulates full node status transitions (create→start→stop→remove) and implements `NodeStatus` for `ApplyPlan` tests. `unhealthyStub` extends `LifecycleStub` with a `restarted` map to track which nodes were recreated.
+
+Health monitor tests cover 9 scenarios in `core/core_test.go`: basic unhealthy restart, Docker-inspect fallback (`TestHealthMonitorFallsBackToNodeStatus`), leader gating (skips when not leader, restarts when leader), circuit breaker (stops after 5 restarts), `ResetRestarts` (clears circuit breaker), state persistence after recovery (`persisterStub`), warning status triggers restart, and retry on partial failure (`createFailsOnceStub`). Stubs: `healthQuerierStub` (critical/passing by name), `idMatchingQuerierStub` (matches by node ID), `warningQuerierStub` (warning status), `leaderCheckStub`, `persisterStub`. Leader tests use `LeaderArgs{Stub: true}` to bypass Consul/Raft/Actor setup. See `core/core_test.go` and `leader/leader_test.go`.
 
 ---
 
 ## Known Issues
 
 - `stateMgrRef *actor.PID` in CoreService is declared but never used (`core.go:18`)
-- `Receive` on CoreService uses a value receiver — state mutations are lost (`core.go:278`)
-- No `ApplyPlan` method to execute generated plans
+- `Receive` on CoreService uses a value receiver — state mutations are lost
 - No shared interface between CoreService and LeaderService
-- Worker service is entirely unimplemented
+- `ApplyPlan` uses recreate strategy only — rolling updates planned for a future task
+- If the ephemeral bootstrap leader crashes mid-bootstrap, the Consul KV lock remains held and real leaders block indefinitely. Mitigation: CLI detects non-zero exit code. Future improvement: Consul session with TTL for auto-release.

@@ -3,6 +3,7 @@ package compute
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -10,8 +11,10 @@ import (
 
 type TestCompCtrl struct{ CtrlShim }
 
-func (c TestCompCtrl) createNetwork(_ context.Context, _ string) error { return nil }
-func (c TestCompCtrl) removeNetwork(_ context.Context, _ string) error { return nil }
+func (c TestCompCtrl) createNetwork(_ context.Context, _ string) error     { return nil }
+func (c TestCompCtrl) removeNetwork(_ context.Context, _ string) error     { return nil }
+func (c TestCompCtrl) connectNetwork(_ context.Context, _, _ string) error { return nil }
+func (c TestCompCtrl) buildImage(_ context.Context, _ *compute.Node) error { return nil }
 func (c TestCompCtrl) createNode(_ context.Context, _ *compute.Node) (string, error) {
 	return "", nil
 }
@@ -26,6 +29,9 @@ func (c TestCompCtrl) stopNode(_ context.Context, _ *compute.Node) error {
 }
 func (c TestCompCtrl) removeNode(_ context.Context, _ *compute.Node) error {
 	return nil
+}
+func (c TestCompCtrl) waitForExit(_ context.Context, _ *compute.Node) (int64, error) {
+	return 0, nil
 }
 
 func newTestCtrl(ctx context.Context, stub CtrlShim) (ComputeController, error) {
@@ -402,5 +408,103 @@ func TestGetExpectedStatusesDefault(t *testing.T) {
 	statuses := action.getExpectedStatuses()
 	if statuses != nil {
 		t.Errorf("expected nil for unknown action but got %v", statuses)
+	}
+}
+
+func TestParseRestartPolicy(t *testing.T) {
+	cases := []struct {
+		input    compute.RestartPolicy
+		expected string
+	}{
+		{compute.RestartAlways, "always"},
+		{compute.RestartUnlessStopped, "unless-stopped"},
+		{compute.RestartOnFailure, "on-failure"},
+		{compute.RestartNo, "no"},
+		{compute.RestartNone, "no"},
+		{"bogus", "no"},
+	}
+	for _, tc := range cases {
+		rp := parseRestartPolicy(tc.input)
+		if string(rp.Name) != tc.expected {
+			t.Errorf("parseRestartPolicy(%q) = %q, want %q", tc.input, rp.Name, tc.expected)
+		}
+	}
+}
+
+func TestBuildResourceConfig(t *testing.T) {
+	res := &compute.Resources{
+		CPULimit:          "0.5",
+		MemoryLimit:       "512m",
+		CPUReservation:    "0.25",
+		MemoryReservation: "256m",
+	}
+	dr, err := buildResourceConfig(res)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if dr.NanoCPUs != 500000000 {
+		t.Errorf("NanoCPUs = %d, want 500000000", dr.NanoCPUs)
+	}
+	if dr.Memory != 512*1024*1024 {
+		t.Errorf("Memory = %d, want %d", dr.Memory, 512*1024*1024)
+	}
+	if dr.CPUShares != 256 {
+		t.Errorf("CPUShares = %d, want 256", dr.CPUShares)
+	}
+	if dr.MemoryReservation != 256*1024*1024 {
+		t.Errorf("MemoryReservation = %d, want %d", dr.MemoryReservation, 256*1024*1024)
+	}
+}
+
+func TestBuildResourceConfigErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		res  *compute.Resources
+	}{
+		{"bad cpu_limit", &compute.Resources{CPULimit: "abc"}},
+		{"bad memory_limit", &compute.Resources{MemoryLimit: "abc"}},
+		{"bad cpu_reservation", &compute.Resources{CPUReservation: "abc"}},
+		{"bad memory_reservation", &compute.Resources{MemoryReservation: "abc"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildResourceConfig(tc.res)
+			if err == nil {
+				t.Error("expected error")
+			}
+		})
+	}
+}
+
+func TestLoadEnvFile(t *testing.T) {
+	content := "FOO=bar\n# comment\n\nBAZ=qux\nEMPTY=\nNOEQUALS\n"
+	tmp := t.TempDir()
+	path := tmp + "/test.env"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	env, err := loadEnvFile(path)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if env["FOO"] != "bar" {
+		t.Errorf("FOO = %q, want bar", env["FOO"])
+	}
+	if env["BAZ"] != "qux" {
+		t.Errorf("BAZ = %q, want qux", env["BAZ"])
+	}
+	if v, ok := env["EMPTY"]; !ok || v != "" {
+		t.Errorf("EMPTY = %q (ok=%v), want empty string", v, ok)
+	}
+	if _, ok := env["NOEQUALS"]; ok {
+		t.Error("NOEQUALS should be skipped (no = sign)")
+	}
+}
+
+func TestLoadEnvFileMissing(t *testing.T) {
+	_, err := loadEnvFile("/nonexistent/path.env")
+	if err == nil {
+		t.Error("expected error for missing file")
 	}
 }

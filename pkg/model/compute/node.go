@@ -32,6 +32,20 @@ const (
 	Error     Status = "ERROR"
 )
 
+type RestartPolicy string
+
+const (
+	RestartNone          RestartPolicy = ""
+	RestartNo            RestartPolicy = "no"
+	RestartAlways        RestartPolicy = "always"
+	RestartOnFailure     RestartPolicy = "on-failure"
+	RestartUnlessStopped RestartPolicy = "unless-stopped"
+)
+
+func (rp RestartPolicy) IsRestartable() bool {
+	return rp != RestartNone && rp != RestartNo
+}
+
 type Ports map[string]string
 
 func (p Ports) ToStringArray() []string {
@@ -70,7 +84,7 @@ type Node struct {
 	Context     *Context
 	Status      Status
 	Hostname    string
-	Restart     string
+	Restart     RestartPolicy
 	Replicas    int
 	Networks    []string
 	Healthcheck *Healthcheck
@@ -157,7 +171,7 @@ func WithHostname(hostname string) NodeOption {
 	}
 }
 
-func WithRestart(policy string) NodeOption {
+func WithRestart(policy RestartPolicy) NodeOption {
 	return func(node *Node) {
 		node.Restart = policy
 	}

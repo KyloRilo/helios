@@ -2,10 +2,12 @@ package eval
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
+	"github.com/zclconf/go-cty/cty"
 )
 
 func TestBuildEvalContextVariables(t *testing.T) {
@@ -1051,5 +1053,392 @@ tags = var.labels
 	}
 	if result.Tags["app"] != "helios" || result.Tags["tier"] != "backend" {
 		t.Errorf("unexpected tags: %v", result.Tags)
+	}
+}
+
+func TestObjectWithBody(t *testing.T) {
+	defer os.RemoveAll(".helios")
+
+	src := []byte(`
+object "my_cfg" {
+  body = "hello world"
+}
+
+path = object.my_cfg.path
+`)
+	ctx, body, err := BuildEvalContext(src, "test.hcl")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Path string `hcl:"path"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+
+	if result.Path == "" {
+		t.Fatal("expected non-empty path")
+	}
+	content, err := os.ReadFile(result.Path)
+	if err != nil {
+		t.Fatalf("reading temp file: %v", err)
+	}
+	if string(content) != "hello world" {
+		t.Errorf("expected 'hello world' but got %q", string(content))
+	}
+}
+
+func TestObjectWithSource(t *testing.T) {
+	defer os.RemoveAll(".helios")
+
+	tmpFile := "test_source_file.txt"
+	os.WriteFile(tmpFile, []byte("source content"), 0o644)
+	defer os.Remove(tmpFile)
+
+	src := []byte(fmt.Sprintf(`
+object "my_src" {
+  source = "%s"
+}
+
+path = object.my_src.path
+`, tmpFile))
+	ctx, body, err := BuildEvalContext(src, "test.hcl")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Path string `hcl:"path"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+
+	if result.Path != tmpFile {
+		t.Errorf("expected path %q but got %q", tmpFile, result.Path)
+	}
+}
+
+func TestObjectForEachWithBody(t *testing.T) {
+	defer os.RemoveAll(".helios")
+
+	src := []byte(`
+variable "count" {
+  default = 3
+}
+
+object "cfg" {
+  for_each = range(var.count)
+  body = "config-${each.value}"
+}
+
+p0 = object.cfg[0].path
+p1 = object.cfg[1].path
+p2 = object.cfg[2].path
+`)
+	ctx, body, err := BuildEvalContext(src, "test.hcl")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		P0 string `hcl:"p0"`
+		P1 string `hcl:"p1"`
+		P2 string `hcl:"p2"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+
+	for i, p := range []string{result.P0, result.P1, result.P2} {
+		if p == "" {
+			t.Fatalf("path[%d] is empty", i)
+		}
+		content, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("reading path[%d]: %v", i, err)
+		}
+		expected := fmt.Sprintf("config-%d", i)
+		if string(content) != expected {
+			t.Errorf("path[%d]: expected %q but got %q", i, expected, string(content))
+		}
+	}
+}
+
+func TestObjectBothSourceAndBodyErrors(t *testing.T) {
+	src := []byte(`
+object "bad" {
+  source = "some/file"
+  body   = "content"
+}
+`)
+	_, _, err := BuildEvalContext(src, "test.hcl")
+	if err == nil {
+		t.Fatal("expected error when both source and body are set")
+	}
+}
+
+func TestObjectNeitherSourceNorBodyErrors(t *testing.T) {
+	src := []byte(`
+object "bad" {
+}
+`)
+	_, _, err := BuildEvalContext(src, "test.hcl")
+	if err == nil {
+		t.Fatal("expected error when neither source nor body is set")
+	}
+}
+
+func TestObjectWithJsonencode(t *testing.T) {
+	defer os.RemoveAll(".helios")
+
+	src := []byte(`
+variable "names" {
+  default = ["a", "b", "c"]
+}
+
+object "json_cfg" {
+  body = jsonencode({
+    items = var.names
+    count = 3
+  })
+}
+
+path = object.json_cfg.path
+`)
+	ctx, body, err := BuildEvalContext(src, "test.hcl")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Path string `hcl:"path"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+
+	content, err := os.ReadFile(result.Path)
+	if err != nil {
+		t.Fatalf("reading temp file: %v", err)
+	}
+	got := string(content)
+	if got == "" {
+		t.Fatal("expected non-empty JSON content")
+	}
+	if !contains(got, `"items"`) || !contains(got, `"count"`) {
+		t.Errorf("expected JSON with items and count but got %q", got)
+	}
+}
+
+func contains(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || len(s) > 0 && containsHelper(s, sub))
+}
+
+func containsHelper(s, sub string) bool {
+	for i := 0; i <= len(s)-len(sub); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+func TestOverrideVariable(t *testing.T) {
+	src := []byte(`
+variable "env" {
+  default = "dev"
+}
+
+name = var.env
+`)
+	overrides := map[string]cty.Value{
+		"env": cty.StringVal("production"),
+	}
+	ctx, body, err := BuildEvalContext(src, "test.hcl", overrides)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Name string `hcl:"name"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+	if result.Name != "production" {
+		t.Errorf("expected 'production' but got %q", result.Name)
+	}
+}
+
+func TestOverrideVariableWithNoDefault(t *testing.T) {
+	src := []byte(`
+variable "required_var" {}
+
+name = var.required_var
+`)
+	overrides := map[string]cty.Value{
+		"required_var": cty.StringVal("provided"),
+	}
+	ctx, body, err := BuildEvalContext(src, "test.hcl", overrides)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Name string `hcl:"name"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+	if result.Name != "provided" {
+		t.Errorf("expected 'provided' but got %q", result.Name)
+	}
+}
+
+func TestOverridePrecedence(t *testing.T) {
+	src := []byte(`
+variable "env" {
+  default = "dev"
+}
+
+name = var.env
+`)
+	layer1 := map[string]cty.Value{"env": cty.StringVal("from-file")}
+	layer2 := map[string]cty.Value{"env": cty.StringVal("from-cli")}
+
+	ctx, body, err := BuildEvalContext(src, "test.hcl", layer1, layer2)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Name string `hcl:"name"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+	if result.Name != "from-cli" {
+		t.Errorf("expected 'from-cli' but got %q", result.Name)
+	}
+}
+
+func TestCollectEnvVars(t *testing.T) {
+	t.Setenv("HE_VAR_REGION", "us-west-2")
+	t.Setenv("HE_VAR_ENV", "staging")
+
+	vars := CollectEnvVars()
+	if v := vars["region"]; v.AsString() != "us-west-2" {
+		t.Errorf("expected 'us-west-2' but got %q", v.AsString())
+	}
+	if v := vars["env"]; v.AsString() != "staging" {
+		t.Errorf("expected 'staging' but got %q", v.AsString())
+	}
+}
+
+func TestEnvVarOverridesDefault(t *testing.T) {
+	t.Setenv("HE_VAR_ENV", "staging")
+
+	src := []byte(`
+variable "env" {
+  default = "dev"
+}
+
+name = var.env
+`)
+	envVars := CollectEnvVars()
+	ctx, body, err := BuildEvalContext(src, "test.hcl", envVars)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Name string `hcl:"name"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+	if result.Name != "staging" {
+		t.Errorf("expected 'staging' but got %q", result.Name)
+	}
+}
+
+func TestLoadVarFile(t *testing.T) {
+	content := []byte(`
+env    = "qa"
+region = "eu-west-1"
+count  = 3
+`)
+	tmpFile, err := os.CreateTemp(t.TempDir(), "*.hevars")
+	if err != nil {
+		t.Fatalf("creating temp file: %v", err)
+	}
+	if _, err := tmpFile.Write(content); err != nil {
+		t.Fatalf("writing temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	vars, err := LoadVarFile(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if v := vars["env"]; v.AsString() != "qa" {
+		t.Errorf("expected 'qa' but got %q", v.AsString())
+	}
+	if v := vars["region"]; v.AsString() != "eu-west-1" {
+		t.Errorf("expected 'eu-west-1' but got %q", v.AsString())
+	}
+	n, _ := vars["count"].AsBigFloat().Int64()
+	if n != 3 {
+		t.Errorf("expected 3 but got %d", n)
+	}
+}
+
+func TestVarFileOverridesDefault(t *testing.T) {
+	content := []byte(`env = "from-file"`)
+	tmpFile, err := os.CreateTemp(t.TempDir(), "*.hevars")
+	if err != nil {
+		t.Fatalf("creating temp file: %v", err)
+	}
+	tmpFile.Write(content)
+	tmpFile.Close()
+
+	fileVars, err := LoadVarFile(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("loading var file: %v", err)
+	}
+
+	src := []byte(`
+variable "env" {
+  default = "dev"
+}
+
+name = var.env
+`)
+	ctx, body, err := BuildEvalContext(src, "test.hcl", fileVars)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Name string `hcl:"name"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+	if result.Name != "from-file" {
+		t.Errorf("expected 'from-file' but got %q", result.Name)
 	}
 }

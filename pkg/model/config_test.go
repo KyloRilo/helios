@@ -218,12 +218,15 @@ func TestParseLeaderConfigError(t *testing.T) {
 }
 
 func TestParseWorkerConfigInModel(t *testing.T) {
-	conf, err := ParseWorkerConfig(``)
+	conf, err := ParseWorkerConfig(`name = "test-worker"`)
 	if err != nil {
 		t.Fatalf("expected no error but got %v", err)
 	}
 	if conf == nil {
 		t.Error("expected config but got nil")
+	}
+	if conf.Name != "test-worker" {
+		t.Errorf("expected name test-worker, got %s", conf.Name)
 	}
 }
 
@@ -262,39 +265,47 @@ func TestReadFile(t *testing.T) {
 	}
 }
 
-func TestReadQaClusterFile(t *testing.T) {
+func TestReadLocalDevClusterFile(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		panic(err)
 	}
 
-	path := filepath.Join(cwd, "../../bin/helios/qa.cluster.hcl")
+	path := filepath.Join(cwd, "../../bin/helios/local-dev.cluster.hcl")
 	conf, err := ReadManifestFile(path)
 	if err != nil {
-		t.Fatalf("TestReadQaClusterFile() => %s", err)
+		t.Fatalf("TestReadLocalDevClusterFile() => %s", err)
 	}
 
 	if len(conf.Clusters) != 1 {
 		t.Fatalf("expected 1 cluster but got %d", len(conf.Clusters))
 	}
 	services := conf.Clusters[0].Services
-	if len(services) != 7 {
-		t.Fatalf("expected 7 services but got %d", len(services))
+	if len(services) != 10 {
+		t.Fatalf("expected 9 services but got %d", len(services))
+	}
+
+	if services[0].Name != "vault" {
+		t.Errorf("service[0]: expected %q but got %q", "vault", services[0].Name)
+	}
+
+	if services[1].Name != "otel-collector" {
+		t.Errorf("service[1]: expected %q but got %q", "otel-collector", services[1].Name)
 	}
 
 	for i := 0; i < 3; i++ {
-		expected := fmt.Sprintf("consul-server-%d", i+1)
-		if services[i].Name != expected {
-			t.Errorf("service[%d]: expected %q but got %q", i, expected, services[i].Name)
+		expected := fmt.Sprintf("consul-%d", i+1)
+		if services[i+2].Name != expected {
+			t.Errorf("service[%d]: expected %q but got %q", i+2, expected, services[i+2].Name)
 		}
 	}
 
-	lastLeader := services[len(services)-1]
-	if lastLeader.Name != "helios-leader-3" {
-		t.Errorf("expected last service 'helios-leader-3' but got %q", lastLeader.Name)
+	lastService := services[len(services)-1]
+	if lastService.Name != "helios-worker-2" {
+		t.Errorf("expected last service 'helios-worker-2' but got %q", lastService.Name)
 	}
-	if len(lastLeader.DependsOn) != 3 {
-		t.Errorf("expected leader to have 3 deps (consul servers) but got %d: %v", len(lastLeader.DependsOn), lastLeader.DependsOn)
+	if len(lastService.DependsOn) != 8 {
+		t.Errorf("expected worker to have 8 deps (leaders + consul servers + otel-collector + vault) but got %d: %v", len(lastService.DependsOn), lastService.DependsOn)
 	}
 }
 
@@ -349,7 +360,7 @@ func TestServiceOrchestrationConfig(t *testing.T) {
 			replicas = 3
 			networks = ["frontend", "backend"]
 
-			healthcheck {
+			healthcheck "web-http" {
 				test = "curl -f http://localhost/"
 				interval = "30s"
 				timeout = "10s"
@@ -383,17 +394,21 @@ func TestServiceOrchestrationConfig(t *testing.T) {
 		t.Errorf("expected networks [frontend, backend] but got %v", svc.Networks)
 	}
 
-	if svc.Healthcheck == nil {
-		t.Fatal("expected healthcheck but got nil")
+	if len(svc.Healthchecks) != 1 {
+		t.Fatalf("expected 1 healthcheck but got %d", len(svc.Healthchecks))
 	}
-	if svc.Healthcheck.Test != "curl -f http://localhost/" {
-		t.Errorf("expected healthcheck test 'curl -f http://localhost/' but got '%s'", svc.Healthcheck.Test)
+	hc := svc.Healthchecks[0]
+	if hc.Name != "web-http" {
+		t.Errorf("expected healthcheck name 'web-http' but got '%s'", hc.Name)
 	}
-	if svc.Healthcheck.Interval != "30s" {
-		t.Errorf("expected healthcheck interval '30s' but got '%s'", svc.Healthcheck.Interval)
+	if hc.Test != "curl -f http://localhost/" {
+		t.Errorf("expected healthcheck test 'curl -f http://localhost/' but got '%s'", hc.Test)
 	}
-	if svc.Healthcheck.Retries != 3 {
-		t.Errorf("expected healthcheck retries 3 but got %d", svc.Healthcheck.Retries)
+	if hc.Interval != "30s" {
+		t.Errorf("expected healthcheck interval '30s' but got '%s'", hc.Interval)
+	}
+	if hc.Retries != 3 {
+		t.Errorf("expected healthcheck retries 3 but got %d", hc.Retries)
 	}
 
 	if svc.Resources == nil {
@@ -440,8 +455,8 @@ func TestServiceOptionalOrchestrationFields(t *testing.T) {
 	if svc.Replicas != 0 {
 		t.Errorf("expected 0 replicas but got %d", svc.Replicas)
 	}
-	if svc.Healthcheck != nil {
-		t.Errorf("expected nil healthcheck but got %+v", svc.Healthcheck)
+	if len(svc.Healthchecks) != 0 {
+		t.Errorf("expected no healthchecks but got %+v", svc.Healthchecks)
 	}
 	if svc.Resources != nil {
 		t.Errorf("expected nil resources but got %+v", svc.Resources)
@@ -666,7 +681,7 @@ cluster "test" {
     replicas = var.replica_count
     networks = ["frontend", "backend"]
 
-    healthcheck {
+    healthcheck "web-http" {
       test     = format("curl -f http://localhost:%s/", "8080")
       interval = "30s"
     }
@@ -684,8 +699,8 @@ cluster "test" {
 	if svc.Replicas != 3 {
 		t.Errorf("expected replicas 3 but got %d", svc.Replicas)
 	}
-	if svc.Healthcheck.Test != "curl -f http://localhost:8080/" {
-		t.Errorf("expected healthcheck test with interpolated port but got %q", svc.Healthcheck.Test)
+	if len(svc.Healthchecks) != 1 || svc.Healthchecks[0].Test != "curl -f http://localhost:8080/" {
+		t.Errorf("expected healthcheck test with interpolated port but got %+v", svc.Healthchecks)
 	}
 }
 

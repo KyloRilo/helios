@@ -1,38 +1,56 @@
 package actor
 
 import (
+	"context"
+	"fmt"
 	"log"
 	"time"
 
+	consulCtrl "github.com/KyloRilo/helios/pkg/controller/consul"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/asynkron/protoactor-go/actor"
+	"github.com/asynkron/protoactor-go/actor/middleware/opentracing"
 	"github.com/asynkron/protoactor-go/cluster"
 	"github.com/asynkron/protoactor-go/cluster/clusterproviders/consul"
 	"github.com/asynkron/protoactor-go/cluster/identitylookup/disthash"
 	"github.com/asynkron/protoactor-go/remote"
-	"github.com/hashicorp/consul/api"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 type ClusterConfig struct {
-	Consul   *api.Config
-	Host     string
-	Port     int
-	Name     string
-	SrvcGens func() []model.ActorService
+	Consul       *consulCtrl.ConsulController
+	Host         string
+	Port         int
+	Name         string
+	MetricsPort  int
+	OTLPEndpoint string
+	SrvcGens     func() []model.ActorService
 }
 
 type ActorSysController struct {
-	id      cluster.IdentityLookup
-	ctx     *actor.RootContext
-	cluster *cluster.Cluster
+	id             cluster.IdentityLookup
+	ctx            *actor.RootContext
+	cluster        *cluster.Cluster
+	tracerProvider *sdktrace.TracerProvider
 }
 
 func (cc ActorSysController) Shutdown() {
+	if cc.tracerProvider != nil {
+		_ = cc.tracerProvider.Shutdown(context.Background())
+	}
 	cc.cluster.Shutdown(true)
 }
 
 func (cc ActorSysController) Start() {
 	cc.cluster.StartMember()
+}
+
+func (cc ActorSysController) StartClient() {
+	cc.cluster.StartClient()
+}
+
+func (cc ActorSysController) Request(identity, kind string, msg interface{}, opts ...cluster.GrainCallOption) (interface{}, error) {
+	return cc.cluster.Request(identity, kind, msg, opts...)
 }
 
 func (cc ActorSysController) LogClusterEvents() {
@@ -43,7 +61,6 @@ func (cc ActorSysController) LogClusterEvents() {
 			log.Printf("Member Kids: %v", e.GetKinds())
 		case *cluster.MemberLeftEvent:
 			log.Printf("Node left: %s", e.Name())
-			// Optionally remove from Raft cluster
 		}
 	})
 }
@@ -59,28 +76,77 @@ func (ac ActorSysController) LogMembers() {
 	}
 }
 
-func NewActorSysController(cfg *ClusterConfig) *ActorSysController {
+// ClientConfig is the minimal config needed to connect to the cluster as a client.
+type ClientConfig struct {
+	Consul *consulCtrl.ConsulController
+	Name   string
+	Host   string
+	Port   int
+}
+
+// NewActorClientController creates a cluster client that can send messages to
+// actor grains but does not host any grains itself.
+func NewActorClientController(cfg *ClientConfig) (*ActorSysController, error) {
 	id := disthash.New()
 
 	config := remote.Configure(cfg.Host, cfg.Port)
-	prvdr, err := consul.NewWithConfig(cfg.Consul)
+	prvdr, err := consul.NewWithConfig(cfg.Consul.ClusterProviderConfig())
 	if err != nil {
-		log.Panic(err)
+		return nil, fmt.Errorf("creating consul cluster provider: %w", err)
 	}
 
 	sys := actor.NewActorSystem()
-	kinds := []*cluster.Kind{}
-	for _, srvc := range cfg.SrvcGens() {
-		kinds = append(kinds, cluster.NewKind(srvc.GetServiceName(), actor.PropsFromProducer(func() actor.Actor {
-			return srvc
-		})))
-	}
+	clusterConf := cluster.Configure(cfg.Name, prvdr, id, config)
+	c := cluster.New(sys, clusterConf)
 
-	clusterConf := cluster.Configure(cfg.Name, prvdr, id, config, cluster.WithKinds(kinds...))
-	cluster := cluster.New(sys, clusterConf)
 	return &ActorSysController{
 		ctx:     sys.Root,
 		id:      id,
-		cluster: cluster,
+		cluster: c,
+	}, nil
+}
+
+func NewActorSysController(cfg *ClusterConfig) (*ActorSysController, error) {
+	id := disthash.New()
+
+	config := remote.Configure(cfg.Host, cfg.Port)
+	prvdr, err := consul.NewWithConfig(cfg.Consul.ClusterProviderConfig())
+	if err != nil {
+		return nil, fmt.Errorf("creating consul cluster provider: %w", err)
 	}
+
+	metricsPort := cfg.MetricsPort
+	if metricsPort == 0 {
+		metricsPort = 2222
+	}
+
+	otelCfg := OtelConfig{
+		ServiceName:  cfg.Name,
+		OTLPEndpoint: cfg.OTLPEndpoint,
+		MetricsPort:  metricsPort,
+	}
+	providers, err := initOtel(context.Background(), otelCfg)
+	if err != nil {
+		return nil, fmt.Errorf("otel init: %w", err)
+	}
+
+	sys := actor.NewActorSystem(actor.WithMetricProviders(providers.MeterProvider))
+
+	kinds := []*cluster.Kind{}
+	for _, srvc := range cfg.SrvcGens() {
+		props := actor.PropsFromProducer(func() actor.Actor {
+			return srvc
+		}, actor.WithSpawnMiddleware(opentracing.TracingMiddleware()))
+
+		kinds = append(kinds, cluster.NewKind(srvc.GetServiceName(), props))
+	}
+
+	clusterConf := cluster.Configure(cfg.Name, prvdr, id, config, cluster.WithKinds(kinds...))
+	c := cluster.New(sys, clusterConf)
+	return &ActorSysController{
+		ctx:            sys.Root,
+		id:             id,
+		cluster:        c,
+		tracerProvider: providers.TracerProvider,
+	}, nil
 }

@@ -2,7 +2,10 @@ package eval
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
@@ -33,6 +36,18 @@ type localsEntry struct {
 	Attrs hcl.Body `hcl:",remain"`
 }
 
+type objectBlock struct {
+	Objects []objectDef `hcl:"object,block"`
+	Remain  hcl.Body    `hcl:",remain"`
+}
+
+type objectDef struct {
+	Name    string         `hcl:"name,label"`
+	ForEach *hcl.Attribute `hcl:"for_each,optional"`
+	Source  *hcl.Attribute `hcl:"source,optional"`
+	Body    *hcl.Attribute `hcl:"body,optional"`
+}
+
 func Functions() map[string]function.Function {
 	return map[string]function.Function{
 		"format":    stdlib.FormatFunc,
@@ -46,8 +61,9 @@ func Functions() map[string]function.Function {
 		"strlen":    stdlib.StrlenFunc,
 		"concat":    stdlib.ConcatFunc,
 		"coalesce":  stdlib.CoalesceFunc,
-		"lookup":    lookupFunc,
-		"range":     rangeFunc,
+		"lookup":     lookupFunc,
+		"range":      rangeFunc,
+		"jsonencode": stdlib.JSONEncodeFunc,
 	}
 }
 
@@ -100,10 +116,15 @@ var rangeFunc = function.New(&function.Spec{
 	},
 })
 
-func BuildEvalContext(src []byte, filename string) (*hcl.EvalContext, hcl.Body, error) {
+func BuildEvalContext(src []byte, filename string, overrides ...map[string]cty.Value) (*hcl.EvalContext, hcl.Body, error) {
 	file, diags := hclsyntax.ParseConfig(src, filename, hcl.InitialPos)
 	if diags.HasErrors() {
 		return nil, nil, fmt.Errorf("parse error: %s", diags.Error())
+	}
+
+	var merged map[string]cty.Value
+	if len(overrides) > 0 {
+		merged = mergeOverrides(overrides)
 	}
 
 	vars, remainAfterVars, err := extractVariables(file.Body)
@@ -118,7 +139,7 @@ func BuildEvalContext(src []byte, filename string) (*hcl.EvalContext, hcl.Body, 
 
 	varNamespace := map[string]cty.Value{}
 	for _, v := range vars {
-		val, err := resolveVariable(v, ctx)
+		val, err := resolveVariable(v, ctx, merged)
 		if err != nil {
 			return nil, nil, fmt.Errorf("variable %q: %s", v.Name, err)
 		}
@@ -132,22 +153,34 @@ func BuildEvalContext(src []byte, filename string) (*hcl.EvalContext, hcl.Body, 
 	}
 	ctx.Variables["local"] = cty.ObjectVal(safeObject(locals))
 
-	if err := expandDynamicBlocks(remainAfterLocals, ctx); err != nil {
+	manifestDir := filepath.Dir(filename)
+	objects, remainAfterObjects, err := extractObjects(remainAfterLocals, ctx, manifestDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("extracting objects: %s", err)
+	}
+	ctx.Variables["object"] = cty.ObjectVal(safeObject(objects))
+
+	if err := expandDynamicBlocks(remainAfterObjects, ctx); err != nil {
 		return nil, nil, fmt.Errorf("expanding dynamic blocks: %s", err)
 	}
 
-	resources := extractResourceRefs(remainAfterLocals)
+	resources := extractResourceRefs(remainAfterObjects)
 	for nsName, ns := range resources {
 		ctx.Variables[nsName] = cty.ObjectVal(safeObject(ns))
 	}
 
-	return ctx, remainAfterLocals, nil
+	return ctx, remainAfterObjects, nil
 }
 
-func BuildFileEvalContext(path string, src []byte) (*hcl.EvalContext, error) {
+func BuildFileEvalContext(path string, src []byte, overrides ...map[string]cty.Value) (*hcl.EvalContext, error) {
 	file, diags := hclsyntax.ParseConfig(src, path, hcl.InitialPos)
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("parse error: %s", diags.Error())
+	}
+
+	var merged map[string]cty.Value
+	if len(overrides) > 0 {
+		merged = mergeOverrides(overrides)
 	}
 
 	vars, remainAfterVars, err := extractVariables(file.Body)
@@ -162,7 +195,7 @@ func BuildFileEvalContext(path string, src []byte) (*hcl.EvalContext, error) {
 
 	varNamespace := map[string]cty.Value{}
 	for _, v := range vars {
-		val, err := resolveVariable(v, ctx)
+		val, err := resolveVariable(v, ctx, merged)
 		if err != nil {
 			return nil, fmt.Errorf("variable %q: %s", v.Name, err)
 		}
@@ -176,11 +209,18 @@ func BuildFileEvalContext(path string, src []byte) (*hcl.EvalContext, error) {
 	}
 	ctx.Variables["local"] = cty.ObjectVal(safeObject(locals))
 
-	if err := expandDynamicBlocks(remainAfterLocals, ctx); err != nil {
+	manifestDir := filepath.Dir(path)
+	objects, remainAfterObjects, err := extractObjects(remainAfterLocals, ctx, manifestDir)
+	if err != nil {
+		return nil, fmt.Errorf("extracting objects: %s", err)
+	}
+	ctx.Variables["object"] = cty.ObjectVal(safeObject(objects))
+
+	if err := expandDynamicBlocks(remainAfterObjects, ctx); err != nil {
 		return nil, fmt.Errorf("expanding dynamic blocks: %s", err)
 	}
 
-	resources := extractResourceRefs(remainAfterLocals)
+	resources := extractResourceRefs(remainAfterObjects)
 	for nsName, ns := range resources {
 		ctx.Variables[nsName] = cty.ObjectVal(safeObject(ns))
 	}
@@ -197,7 +237,13 @@ func extractVariables(body hcl.Body) ([]Variable, hcl.Body, error) {
 	return vb.Variables, vb.Remain, nil
 }
 
-func resolveVariable(v Variable, ctx *hcl.EvalContext) (cty.Value, error) {
+func resolveVariable(v Variable, ctx *hcl.EvalContext, overrides map[string]cty.Value) (cty.Value, error) {
+	if overrides != nil {
+		if val, ok := overrides[v.Name]; ok {
+			return val, nil
+		}
+	}
+
 	if v.Default == nil {
 		return cty.NilVal, fmt.Errorf("variable %q has no default value and no value was provided", v.Name)
 	}
@@ -207,6 +253,60 @@ func resolveVariable(v Variable, ctx *hcl.EvalContext) (cty.Value, error) {
 		return cty.NilVal, fmt.Errorf("evaluating default for %q: %s", v.Name, diags.Error())
 	}
 	return val, nil
+}
+
+func mergeOverrides(maps []map[string]cty.Value) map[string]cty.Value {
+	merged := map[string]cty.Value{}
+	for _, m := range maps {
+		for k, v := range m {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+func CollectEnvVars() map[string]cty.Value {
+	vars := map[string]cty.Value{}
+	for _, env := range os.Environ() {
+		k, v, ok := strings.Cut(env, "=")
+		if !ok {
+			continue
+		}
+		name, found := strings.CutPrefix(k, "HE_VAR_")
+		if !found {
+			continue
+		}
+		vars[strings.ToLower(name)] = cty.StringVal(v)
+	}
+	return vars
+}
+
+func LoadVarFile(path string) (map[string]cty.Value, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading var file %s: %w", path, err)
+	}
+
+	file, diags := hclsyntax.ParseConfig(src, path, hcl.InitialPos)
+	if diags.HasErrors() {
+		return nil, fmt.Errorf("parsing var file %s: %s", path, diags.Error())
+	}
+
+	attrs, diags := file.Body.JustAttributes()
+	if diags.HasErrors() {
+		return nil, fmt.Errorf("reading var file attributes %s: %s", path, diags.Error())
+	}
+
+	ctx := &hcl.EvalContext{Functions: Functions()}
+	vars := map[string]cty.Value{}
+	for name, attr := range attrs {
+		val, valDiags := attr.Expr.Value(ctx)
+		if valDiags.HasErrors() {
+			return nil, fmt.Errorf("evaluating %q in %s: %s", name, path, valDiags.Error())
+		}
+		vars[name] = val
+	}
+	return vars, nil
 }
 
 func extractLocals(body hcl.Body, ctx *hcl.EvalContext) (map[string]cty.Value, hcl.Body, error) {
@@ -247,6 +347,104 @@ func extractLocals(body hcl.Body, ctx *hcl.EvalContext) (map[string]cty.Value, h
 	}
 
 	return locals, lb.Remain, nil
+}
+
+func extractObjects(body hcl.Body, ctx *hcl.EvalContext, manifestDir string) (map[string]cty.Value, hcl.Body, error) {
+	var ob objectBlock
+	diags := gohcl.DecodeBody(body, nil, &ob)
+	if diags.HasErrors() {
+		return nil, nil, fmt.Errorf("decoding objects: %s", diags.Error())
+	}
+
+	objects := map[string]cty.Value{}
+
+	for _, obj := range ob.Objects {
+		hasSource := obj.Source != nil
+		hasBody := obj.Body != nil
+		if hasSource == hasBody {
+			return nil, nil, fmt.Errorf("object %q must have exactly one of source or body", obj.Name)
+		}
+
+		if obj.ForEach != nil {
+			forEachVal, valDiags := obj.ForEach.Expr.Value(ctx)
+			if valDiags.HasErrors() {
+				return nil, nil, fmt.Errorf("evaluating for_each in object %q: %s", obj.Name, valDiags.Error())
+			}
+
+			keys, values := iterateForEach(forEachVal)
+			var items []cty.Value
+
+			for i, key := range keys {
+				val := values[i]
+				iterCtx := ctx.NewChild()
+				iterCtx.Variables = map[string]cty.Value{
+					"var":   ctx.Variables["var"],
+					"local": ctx.Variables["local"],
+					"each": cty.ObjectVal(map[string]cty.Value{
+						"key":   key,
+						"value": val,
+					}),
+				}
+				iterCtx.Functions = ctx.Functions
+
+				path, err := resolveObjectPath(obj, iterCtx, manifestDir, fmt.Sprintf("%s-%d", obj.Name, i))
+				if err != nil {
+					return nil, nil, fmt.Errorf("object %q iteration %d: %w", obj.Name, i, err)
+				}
+				items = append(items, cty.ObjectVal(map[string]cty.Value{
+					"path": cty.StringVal(path),
+				}))
+			}
+
+			if len(items) == 0 {
+				objects[obj.Name] = cty.EmptyTupleVal
+			} else {
+				objects[obj.Name] = cty.TupleVal(items)
+			}
+		} else {
+			path, err := resolveObjectPath(obj, ctx, manifestDir, obj.Name)
+			if err != nil {
+				return nil, nil, fmt.Errorf("object %q: %w", obj.Name, err)
+			}
+			objects[obj.Name] = cty.ObjectVal(map[string]cty.Value{
+				"path": cty.StringVal(path),
+			})
+		}
+	}
+
+	return objects, ob.Remain, nil
+}
+
+func resolveObjectPath(obj objectDef, ctx *hcl.EvalContext, manifestDir, tmpName string) (string, error) {
+	if obj.Source != nil {
+		val, diags := obj.Source.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return "", fmt.Errorf("evaluating source: %s", diags.Error())
+		}
+		p := val.AsString()
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(manifestDir, p)
+		}
+		return p, nil
+	}
+
+	val, diags := obj.Body.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return "", fmt.Errorf("evaluating body: %s", diags.Error())
+	}
+	return writeObjectTempFile(tmpName, val.AsString())
+}
+
+func writeObjectTempFile(name, content string) (string, error) {
+	tmpDir := filepath.Join(".helios", "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return "", fmt.Errorf("creating temp dir: %w", err)
+	}
+	p := filepath.Join(tmpDir, name)
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		return "", fmt.Errorf("writing temp file: %w", err)
+	}
+	return p, nil
 }
 
 func expandDynamicBlocks(body hcl.Body, ctx *hcl.EvalContext) error {

@@ -35,6 +35,45 @@ func (s *ClusterState) UpdateNodes(nodes []*compute.Node) {
 	}
 }
 
+type StateStore interface {
+	Save(state *ClusterState) error
+	Load(clusterName string) (*ClusterState, error)
+	Remove(clusterName string) error
+	Exists(clusterName string) (bool, error)
+}
+
+func MigrateState(clusterName string, src, dst StateStore) error {
+	state, err := src.Load(clusterName)
+	if err != nil {
+		return fmt.Errorf("loading from source: %w", err)
+	}
+	if err := dst.Save(state); err != nil {
+		return fmt.Errorf("saving to destination: %w", err)
+	}
+	_ = src.Remove(clusterName)
+	return nil
+}
+
+// FileStateStore persists cluster state to local JSON files.
+type FileStateStore struct {
+	dir string
+}
+
+func NewFileStateStore() *FileStateStore {
+	return &FileStateStore{}
+}
+
+func NewFileStateStoreWithDir(dir string) *FileStateStore {
+	return &FileStateStore{dir: dir}
+}
+
+func (f *FileStateStore) stateDir() string {
+	if f.dir != "" {
+		return f.dir
+	}
+	return ".helios"
+}
+
 func stateDir() string {
 	return ".helios"
 }
@@ -43,17 +82,21 @@ func StatePath(clusterName string) string {
 	return filepath.Join(stateDir(), clusterName+".state.json")
 }
 
-func (s *ClusterState) Save() error {
-	if err := os.MkdirAll(stateDir(), 0755); err != nil {
+func (f *FileStateStore) statePath(clusterName string) string {
+	return filepath.Join(f.stateDir(), clusterName+".state.json")
+}
+
+func (f *FileStateStore) Save(state *ClusterState) error {
+	if err := os.MkdirAll(f.stateDir(), 0755); err != nil {
 		return fmt.Errorf("creating state dir: %w", err)
 	}
 
-	data, err := json.MarshalIndent(s, "", "  ")
+	data, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshaling state: %w", err)
 	}
 
-	path := StatePath(s.Cluster)
+	path := f.statePath(state.Cluster)
 	if err := os.WriteFile(path, data, 0644); err != nil {
 		return fmt.Errorf("writing state file: %w", err)
 	}
@@ -61,8 +104,8 @@ func (s *ClusterState) Save() error {
 	return nil
 }
 
-func LoadState(clusterName string) (*ClusterState, error) {
-	path := StatePath(clusterName)
+func (f *FileStateStore) Load(clusterName string) (*ClusterState, error) {
+	path := f.statePath(clusterName)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading state file: %w", err)
@@ -76,6 +119,35 @@ func LoadState(clusterName string) (*ClusterState, error) {
 	return state, nil
 }
 
+func (f *FileStateStore) Remove(clusterName string) error {
+	return os.Remove(f.statePath(clusterName))
+}
+
+func (f *FileStateStore) Exists(clusterName string) (bool, error) {
+	_, err := os.Stat(f.statePath(clusterName))
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+// Deprecated: Use StateStore.Save instead.
+func (s *ClusterState) Save() error {
+	fs := NewFileStateStore()
+	return fs.Save(s)
+}
+
+// Deprecated: Use StateStore.Load instead.
+func LoadState(clusterName string) (*ClusterState, error) {
+	fs := NewFileStateStore()
+	return fs.Load(clusterName)
+}
+
+// Deprecated: Use StateStore.Remove instead.
 func RemoveState(clusterName string) error {
-	return os.Remove(StatePath(clusterName))
+	fs := NewFileStateStore()
+	return fs.Remove(clusterName)
 }

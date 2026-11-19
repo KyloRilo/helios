@@ -1,39 +1,65 @@
 package main
 
+import (
+	"context"
+	"flag"
+	"log"
+	"os"
+	"os/signal"
+
+	"github.com/KyloRilo/helios/pkg/controller/actor"
+	"github.com/KyloRilo/helios/pkg/controller/consul"
+	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/service/worker"
+)
+
 func main() {
-	// TODO: worker node init method
-	// c := StartService()
-	// defer c.Shutdown(true)
+	configPath := flag.String("config", "/helios/config/config.hcl", "Path to worker config HCL")
+	flag.Parse()
 
-	// _, stop := signal.NotifyContext(context.Background())
-	// defer stop()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	conf, err := model.ReadWorkerConfigFile(*configPath)
+	if err != nil {
+		log.Fatalf("failed to read config: %v", err)
+	}
+
+	w, err := worker.NewWorker(ctx, worker.WorkerArgs{Conf: conf})
+	if err != nil {
+		log.Fatalf("failed to create worker: %v", err)
+	}
+
+	cc, err := consul.NewConsulController()
+	if err != nil {
+		log.Fatalf("worker: consul init: %v", err)
+	}
+
+	consulToken := os.Getenv("CONSUL_HTTP_TOKEN")
+	if consulToken != "" {
+		cc.SetToken(consulToken)
+	}
+
+	clusterName := conf.ClusterName
+	if clusterName == "" {
+		clusterName = "helios"
+	}
+
+	clusterCtrl, err := actor.NewActorSysController(&actor.ClusterConfig{
+		Consul:   cc,
+		Name:     clusterName,
+		Host:     conf.Host,
+		Port:     conf.Port,
+		SrvcGens: worker.GenServiceMap(w),
+	})
+	if err != nil {
+		log.Fatalf("worker: actor cluster init: %v", err)
+	}
+	defer clusterCtrl.Shutdown()
+
+	clusterCtrl.Start()
+	log.Printf("Worker %s started (cluster=%s)", conf.Name, clusterName)
+
+	<-ctx.Done()
+	log.Println("Shutting down worker")
 }
-
-// func StartService() *cluster.Cluster {
-// 	host, port := getHostInfo()
-// 	system := actor.NewActorSystem()
-// 	provider, err := k8s.New()
-// 	if err != nil {
-// 		log.Panic(err)
-// 	}
-// 	lookup := disthash.New()
-// 	config := remote.Configure(host, port)
-
-// 	c := cluster.New(system, cluster.Configure("worker-node", provider, lookup, config))
-// 	c.StartMember()
-// 	c.Remote.Register("worker", actor.PropsFromProducer(func() actor.Actor {
-// 		return worker.InitWorkerService()
-// 	}))
-
-// 	return c
-// }
-
-// func getHostInfo() (string, int) {
-// 	host := env.GetString("HELIOS_HOST", "127.0.0.1")
-// 	port, err := env.GetInt("HELIOS_PORT", 6331)
-// 	if err != nil {
-// 		log.Panic(err)
-// 	}
-
-// 	return host, port
-// }

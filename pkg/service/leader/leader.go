@@ -3,16 +3,26 @@ package leader
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
+	pb "github.com/KyloRilo/helios/pkg/api/proto"
 	"github.com/KyloRilo/helios/pkg/controller/actor"
 	"github.com/KyloRilo/helios/pkg/controller/consul"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
+	vaultCtrl "github.com/KyloRilo/helios/pkg/controller/vault"
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	protoActor "github.com/asynkron/protoactor-go/actor"
+	"github.com/asynkron/protoactor-go/cluster"
 	"github.com/hashicorp/raft"
 )
 
@@ -20,12 +30,15 @@ var ErrNotLeader = fmt.Errorf("this node is not the raft leader")
 
 type LeaderService struct {
 	model.ActorService
-	mtx         sync.RWMutex
-	ctx         context.Context
-	core        *core.CoreService
-	consulCtrl  *consul.ConsulController
-	clusterCtrl *actor.ActorSysController
-	raft        *heliosRaft.RaftService
+	mtx            sync.RWMutex
+	ctx            context.Context
+	conf           *model.LeaderConfig
+	core           *core.CoreService
+	consulCtrl     *consul.ConsulController
+	vault          *vaultCtrl.VaultController
+	clusterCtrl    *actor.ActorSysController
+	raft           *heliosRaft.RaftService
+	healthMonitor  *core.HealthMonitor
 }
 
 func (l *LeaderService) IsLeader() bool {
@@ -46,9 +59,66 @@ func (l *LeaderService) SpinUp() {
 	if l.clusterCtrl != nil {
 		l.clusterCtrl.Start()
 	}
+
+	opts := []core.HealthMonitorOption{
+		core.WithLeaderCheck(l),
+		core.WithGraphMutex(&l.mtx),
+	}
+	if l.consulCtrl != nil {
+		opts = append(opts, core.WithStatePersister(
+			&consulNodePersister{ctrl: l.consulCtrl, clusterName: l.clusterName()},
+		))
+	}
+
+	l.healthMonitor = core.NewHealthMonitor(l.core, 30*time.Second, opts...)
+	l.healthMonitor.Start(l.ctx)
+}
+
+func (l *LeaderService) clusterName() string {
+	if conf := l.core.GetConfig(); conf != nil {
+		return conf.Name
+	}
+	if l.conf != nil && l.conf.ClusterName != "" {
+		return l.conf.ClusterName
+	}
+	return "helios"
+}
+
+type consulNodePersister struct {
+	ctrl        *consul.ConsulController
+	clusterName string
+}
+
+func (p *consulNodePersister) PersistNodeState(nodeName, nodeID string, status compute.Status) error {
+	return p.ctrl.StateStore().SaveNodeState(p.clusterName, &consul.NodeState{
+		Name:   nodeName,
+		Id:     nodeID,
+		Status: string(status),
+	})
+}
+
+// ensureIntentions sets up Consul Connect intentions so that helios
+// services can reach external services but not the other way around.
+func ensureIntentions(consulCtrl *consul.ConsulController, clusterName string) {
+	intentions := []struct {
+		src, dst, action string
+	}{
+		{"*", "*", "deny"},
+		{clusterName, "*", "allow"},
+		{"*", clusterName, "deny"},
+	}
+
+	for _, ixn := range intentions {
+		if err := consulCtrl.EnsureIntention(ixn.src, ixn.dst, ixn.action); err != nil {
+			log.Printf("bootstrap: intention %s->%s (%s) failed: %v", ixn.src, ixn.dst, ixn.action, err)
+		}
+	}
 }
 
 func (l *LeaderService) SpinDown() {
+	if l.healthMonitor != nil {
+		l.healthMonitor.Stop()
+	}
 	if l.clusterCtrl != nil {
 		l.clusterCtrl.Shutdown()
 	}
@@ -107,6 +177,15 @@ func (l *LeaderService) PlanUpdate(desired *model.HCluster) (*graph.Plan, error)
 	return l.core.PlanUpdate(desired)
 }
 
+func (l *LeaderService) ApplyPlan(ctx context.Context, plan *graph.Plan, desired *model.HCluster) error {
+	if err := l.requireLeader(); err != nil {
+		return err
+	}
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+	return l.core.ApplyPlan(ctx, plan, desired)
+}
+
 func (l *LeaderService) BootstrapRaft(peers []raft.Server) error {
 	if l.raft == nil {
 		return fmt.Errorf("raft not initialized")
@@ -122,9 +201,121 @@ func (l *LeaderService) Receive(actx protoActor.Context) {
 		log.Printf("Leader actor stopping: %s", l.GetServiceName())
 	case *protoActor.Stopped:
 		log.Printf("Leader actor stopped: %s", l.GetServiceName())
+
+	case *pb.ClusterStatusRequest:
+		actx.Respond(l.handleClusterStatus())
+	case *pb.StopClusterRequest:
+		actx.Respond(l.handleStopCluster())
+	case *pb.StartClusterRequest:
+		actx.Respond(l.handleStartCluster())
+	case *pb.TeardownClusterRequest:
+		actx.Respond(l.handleTeardownCluster())
+	case *pb.PlanUpdateRequest:
+		actx.Respond(l.handlePlanUpdate(msg))
+	case *pb.ApplyPlanRequest:
+		actx.Respond(l.handleApplyPlan(msg))
+	case *pb.HealthCheckRequest:
+		actx.Respond(&pb.HealthCheckResponse{CheckVal: msg.CheckVal})
+
 	default:
-		_ = msg
+		log.Printf("Leader actor: unhandled message type %T", msg)
 	}
+}
+
+func (l *LeaderService) handleClusterStatus() *pb.ClusterStatusResponse {
+	resp := &pb.ClusterStatusResponse{}
+	conf := l.core.GetConfig()
+	if conf != nil {
+		resp.ClusterName = conf.Name
+		resp.Network = "helios-" + conf.Name
+	}
+	nodes := l.core.GetNodes()
+	for _, n := range nodes {
+		resp.Nodes = append(resp.Nodes, &pb.NodeStatus{
+			Name:      n.Name,
+			Id:        n.Id,
+			Status:    string(n.Status),
+			DependsOn: n.DependsOn,
+		})
+	}
+	return resp
+}
+
+func (l *LeaderService) handleStopCluster() *pb.OperationResponse {
+	if err := l.StopCluster(l.ctx); err != nil {
+		return &pb.OperationResponse{Success: false, Error: err.Error()}
+	}
+	return &pb.OperationResponse{Success: true}
+}
+
+func (l *LeaderService) handleStartCluster() *pb.OperationResponse {
+	if err := l.StartCluster(l.ctx); err != nil {
+		return &pb.OperationResponse{Success: false, Error: err.Error()}
+	}
+	return &pb.OperationResponse{Success: true}
+}
+
+func (l *LeaderService) handleTeardownCluster() *pb.OperationResponse {
+	if err := l.TeardownCluster(l.ctx); err != nil {
+		return &pb.OperationResponse{Success: false, Error: err.Error()}
+	}
+	return &pb.OperationResponse{Success: true}
+}
+
+func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpdateResponse {
+	manifest, err := model.ReadManifestFile(msg.ManifestPath)
+	if err != nil {
+		return &pb.PlanUpdateResponse{Summary: fmt.Sprintf("error reading manifest: %v", err)}
+	}
+	if len(manifest.Clusters) == 0 {
+		return &pb.PlanUpdateResponse{Summary: "manifest contains no clusters"}
+	}
+	desired := &manifest.Clusters[0]
+
+	plan, err := l.PlanUpdate(desired)
+	if err != nil {
+		return &pb.PlanUpdateResponse{Summary: fmt.Sprintf("error computing plan: %v", err)}
+	}
+
+	resp := &pb.PlanUpdateResponse{
+		HasChanges: plan.HasChanges(),
+		Summary:    plan.Summary(),
+	}
+	for i, level := range plan.Levels() {
+		for _, action := range level {
+			resp.Actions = append(resp.Actions, &pb.PlanAction{
+				Name:   action.Name,
+				Op:     string(action.Op),
+				Reason: action.Reason,
+				Level:  int32(i),
+			})
+		}
+	}
+	return resp
+}
+
+func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationResponse {
+	manifest, err := model.ReadManifestFile(msg.ManifestPath)
+	if err != nil {
+		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("reading manifest: %v", err)}
+	}
+	if len(manifest.Clusters) == 0 {
+		return &pb.OperationResponse{Success: false, Error: "manifest contains no clusters"}
+	}
+	desired := &manifest.Clusters[0]
+
+	plan, err := l.PlanUpdate(desired)
+	if err != nil {
+		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("computing plan: %v", err)}
+	}
+	if !plan.HasChanges() {
+		return &pb.OperationResponse{Success: true}
+	}
+
+	if err := l.ApplyPlan(l.ctx, plan, desired); err != nil {
+		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("applying plan: %v", err)}
+	}
+	return &pb.OperationResponse{Success: true}
 }
 
 func GenServiceMap(l *LeaderService) func() []model.ActorService {
@@ -140,12 +331,83 @@ type LeaderArgs struct {
 	Stub     bool
 }
 
+type consulRegistrarAdapter struct {
+	ctrl *consul.ConsulController
+}
+
+func (a *consulRegistrarAdapter) RegisterService(reg core.ServiceRegistration) error {
+	cr := consul.ServiceRegistration{
+		ID:      reg.ID,
+		Name:    reg.Name,
+		Address: reg.Address,
+		Port:    reg.Port,
+		Tags:    reg.Tags,
+		Meta:    reg.Meta,
+	}
+	for _, hc := range reg.Healthchecks {
+		cr.Healthchecks = append(cr.Healthchecks, consul.ServiceHealthcheck{
+			Name:                   hc.Name,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			Args:                   hc.Args,
+			DockerContainerID:      hc.DockerContainerID,
+			Shell:                  hc.Shell,
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
+		})
+	}
+	if reg.Connect != nil {
+		cc := &consul.ConnectConfig{}
+		for _, u := range reg.Connect.Upstreams {
+			cc.Upstreams = append(cc.Upstreams, consul.Upstream{
+				DestinationName: u.DestinationName,
+				LocalBindPort:   u.LocalBindPort,
+			})
+		}
+		cr.Connect = cc
+	}
+	return a.ctrl.RegisterService(cr)
+}
+
+func (a *consulRegistrarAdapter) DeregisterService(serviceID string) error {
+	return a.ctrl.DeregisterService(serviceID)
+}
+
+type consulHealthAdapter struct {
+	ctrl *consul.ConsulController
+}
+
+func (a *consulHealthAdapter) ServiceHealth(serviceName string) ([]core.ServiceHealthEntry, error) {
+	entries, err := a.ctrl.ServiceHealth(serviceName)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]core.ServiceHealthEntry, len(entries))
+	for i, e := range entries {
+		result[i] = core.ServiceHealthEntry{
+			ServiceID:   e.ServiceID,
+			ServiceName: e.ServiceName,
+			Status:      core.HealthStatus(e.Status),
+		}
+	}
+	return result, nil
+}
+
 func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 	cs := core.NewCoreService(ctx, args.CoreArgs)
 
 	l := &LeaderService{
 		ActorService: model.NewBaseActorService("Leader"),
 		ctx:          ctx,
+		conf:         args.Conf,
 		core:         &cs,
 	}
 
@@ -153,8 +415,40 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		return l, nil
 	}
 
-	consulCtrl := consul.NewConsulController()
+	// Bootstrap mode: defer consul/vault/raft/actor init to Bootstrap().
+	// Only the compute controller (via CoreService) is needed upfront.
+	if args.Conf.ManifestPath != "" {
+		return l, nil
+	}
+
+	consulCtrl, err := consul.NewConsulController()
+	if err != nil {
+		return nil, fmt.Errorf("leader: consul init: %w", err)
+	}
 	l.consulCtrl = consulCtrl
+
+	if args.Conf.VaultAddr != "" {
+		vc, err := vaultCtrl.NewVaultController(args.Conf.VaultAddr, args.Conf.VaultToken)
+		if err != nil {
+			log.Printf("leader: vault init failed (non-fatal): %v", err)
+		} else if vc.IsAvailable() {
+			l.vault = vc
+			data, err := vc.ReadSecret("secret/data/helios/consul")
+			if err != nil {
+				log.Printf("leader: reading consul token from vault: %v", err)
+			} else if data != nil {
+				if token, ok := data["management_token"].(string); ok && token != "" {
+					consulCtrl.SetToken(token)
+					log.Printf("leader: consul token loaded from vault")
+				}
+			}
+		} else {
+			log.Printf("leader: vault at %s not available", args.Conf.VaultAddr)
+		}
+	}
+
+	l.core.SetRegistrar(&consulRegistrarAdapter{ctrl: consulCtrl})
+	l.core.SetHealthQuerier(&consulHealthAdapter{ctrl: consulCtrl})
 
 	if args.RaftCfg != nil {
 		raftSvc, err := heliosRaft.InitRaftService(*args.RaftCfg)
@@ -169,13 +463,527 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		clusterName = "helios"
 	}
 
-	l.clusterCtrl = actor.NewActorSysController(&actor.ClusterConfig{
-		Consul:   consulCtrl.GetConfig(),
-		Name:     clusterName,
-		Host:     args.Conf.Host,
-		Port:     args.Conf.Port,
-		SrvcGens: GenServiceMap(l),
+	clusterCtrl, err := actor.NewActorSysController(&actor.ClusterConfig{
+		Consul:       consulCtrl,
+		Name:         clusterName,
+		Host:         args.Conf.Host,
+		Port:         args.Conf.Port,
+		OTLPEndpoint: args.Conf.OTLPEndpoint,
+		SrvcGens:     GenServiceMap(l),
 	})
+	if err != nil {
+		return nil, fmt.Errorf("leader: actor cluster init: %w", err)
+	}
+	l.clusterCtrl = clusterCtrl
 
 	return l, nil
+}
+
+// Bootstrap performs ephemeral leader-driven cluster initialization. The
+// bootstrap leader creates all infrastructure, delegates image builds to
+// the worker, creates all real leaders, migrates state to Consul KV, then
+// releases the bootstrap lock and returns so the process can exit.
+func (l *LeaderService) Bootstrap(ctx context.Context) error {
+	log.Printf("bootstrap: starting ephemeral bootstrap")
+
+	// Change to the host-mounted project directory so object temp files
+	// are written to a location accessible via the host bind mount.
+	// resolveVolumePaths then translates the relative paths to host-absolute.
+	if projectDir := "/helios/project"; dirExists(projectDir) {
+		if err := os.Chdir(projectDir); err != nil {
+			log.Printf("bootstrap: chdir to %s: %v", projectDir, err)
+		}
+	}
+
+	manifest, err := model.ReadManifestFile(l.conf.ManifestPath)
+	if err != nil {
+		return fmt.Errorf("bootstrap: reading manifest: %w", err)
+	}
+	if ok, err := manifest.IsValid(); !ok {
+		return fmt.Errorf("bootstrap: invalid manifest: %w", err)
+	}
+	clstr := manifest.Clusters[0]
+	l.core.SetConfig(&clstr)
+
+	infra, workers, leaders := classifyServices(clstr.Services)
+	if len(leaders) == 0 {
+		return fmt.Errorf("bootstrap: no leader services found in manifest")
+	}
+	log.Printf("bootstrap: infra=%d, workers=%d, leaders=%d",
+		len(infra), len(workers), len(leaders))
+
+	networkName := "helios-" + clstr.Name
+	if err := l.core.CompCtrl().CreateNetwork(ctx, networkName); err != nil {
+		return fmt.Errorf("bootstrap: create network: %w", err)
+	}
+
+	hostname, _ := os.Hostname()
+	if hostname != "" {
+		if err := l.core.CompCtrl().ConnectNetwork(ctx, hostname, networkName); err != nil {
+			log.Printf("bootstrap: connect self to network: %v", err)
+		}
+	}
+	log.Printf("bootstrap: network %s created, self attached", networkName)
+
+	stateStore := model.NewFileStateStoreWithDir("/helios/state")
+	state := &model.ClusterState{
+		Cluster:  clstr.Name,
+		Network:  networkName,
+		Manifest: l.conf.ManifestPath,
+	}
+
+	hostDir := os.Getenv("HELIOS_HOST_DIR")
+
+	var createdNodes []*compute.Node
+
+	// Phase 1: Create infra services (image-based — consul, vault, otel).
+	infraFiltered := filterDeps(infra)
+	if len(infraFiltered) > 0 {
+		cg, err := l.core.GenGraph(infraFiltered)
+		if err != nil {
+			return fmt.Errorf("bootstrap: infra graph: %w", err)
+		}
+		levels, err := cg.Levels()
+		if err != nil {
+			return fmt.Errorf("bootstrap: infra levels: %w", err)
+		}
+		for _, level := range levels {
+			for _, node := range level {
+				svc := findServiceByName(infraFiltered, node.Name)
+				if svc == nil {
+					continue
+				}
+				resolved := *svc
+				resolveVolumePaths(&resolved, hostDir)
+				created, err := l.core.CreateAndStartNode(ctx, resolved, networkName)
+				if err != nil {
+					return fmt.Errorf("bootstrap: infra %s: %w", node.Name, err)
+				}
+				createdNodes = append(createdNodes, created)
+				log.Printf("bootstrap: started %s", node.Name)
+			}
+			state.UpdateNodes(createdNodes)
+			if err := stateStore.Save(state); err != nil {
+				log.Printf("bootstrap: save state: %v", err)
+			}
+		}
+	}
+
+	// Phase 2: Wait for consul, init consul controller, acquire bootstrap lock.
+	consulAddr := l.findConsulAddr(infra)
+	if consulAddr == "" {
+		return fmt.Errorf("bootstrap: no consul service found in manifest")
+	}
+
+	log.Printf("bootstrap: waiting for consul at %s", consulAddr)
+	if err := waitForConsul(ctx, consulAddr, 120*time.Second); err != nil {
+		return fmt.Errorf("bootstrap: %w", err)
+	}
+	log.Printf("bootstrap: consul is healthy")
+
+	consulCtrl, err := consul.NewConsulControllerWithAddr("http://" + consulAddr)
+	if err != nil {
+		return fmt.Errorf("bootstrap: consul controller: %w", err)
+	}
+
+	consulToken := os.Getenv("CONSUL_HTTP_TOKEN")
+	if consulToken != "" {
+		consulCtrl.SetToken(consulToken)
+	}
+
+	if l.conf.VaultAddr != "" {
+		vc, err := vaultCtrl.NewVaultController(l.conf.VaultAddr, l.conf.VaultToken)
+		if err == nil && vc.IsAvailable() {
+			l.vault = vc
+			if consulToken != "" {
+				_ = vc.WriteSecret("secret/data/helios/consul", map[string]interface{}{
+					"management_token": consulToken,
+				})
+			}
+			data, err := vc.ReadSecret("secret/data/helios/consul")
+			if err == nil && data != nil {
+				if token, ok := data["management_token"].(string); ok && token != "" {
+					consulCtrl.SetToken(token)
+				}
+			}
+		} else {
+			log.Printf("bootstrap: vault not available, continuing without it")
+		}
+	}
+	l.consulCtrl = consulCtrl
+	registrar := &consulRegistrarAdapter{ctrl: consulCtrl}
+	l.core.SetRegistrar(registrar)
+
+	for _, node := range createdNodes {
+		svc := findServiceByName(infra, node.Name)
+		if svc == nil {
+			continue
+		}
+		reg := core.RegistrationFromService(*svc, node, clstr.Name)
+		if err := registrar.RegisterService(reg); err != nil {
+			log.Printf("bootstrap: register infra %s: %v", node.Name, err)
+		}
+	}
+	log.Printf("bootstrap: infra services registered with consul")
+
+	if err := consulCtrl.SetBootstrapLock(clstr.Name); err != nil {
+		return fmt.Errorf("bootstrap: acquiring lock: %w", err)
+	}
+	log.Printf("bootstrap: lock acquired")
+
+	clusterName := l.conf.ClusterName
+	if clusterName == "" {
+		clusterName = "helios"
+	}
+
+	ensureIntentions(consulCtrl, clusterName)
+	log.Printf("bootstrap: intentions configured")
+
+	// Phase 3: Init Proto.Actor so we can delegate builds to the worker.
+	clusterCtrl, err := actor.NewActorSysController(&actor.ClusterConfig{
+		Consul:       consulCtrl,
+		Name:         clusterName,
+		Host:         l.conf.Host,
+		Port:         l.conf.Port,
+		OTLPEndpoint: l.conf.OTLPEndpoint,
+		SrvcGens:     GenServiceMap(l),
+	})
+	if err != nil {
+		return fmt.Errorf("bootstrap: actor cluster: %w", err)
+	}
+	l.clusterCtrl = clusterCtrl
+	l.clusterCtrl.Start()
+	log.Printf("bootstrap: proto.actor cluster started")
+
+	// Phase 4: Create worker from leader image (no build needed), wait for join.
+	const heliosImage = "helios:local"
+
+	if len(workers) > 0 {
+		for i := range workers {
+			workers[i].DependsOn = nil
+			workers[i].Build = nil
+			workers[i].Image = heliosImage
+			resolveVolumePaths(&workers[i], hostDir)
+			if hostDir != "" {
+				if workers[i].Volumes == nil {
+					workers[i].Volumes = make(map[string]string)
+				}
+				workers[i].Volumes[hostDir] = "/helios/project"
+			}
+			if _, err := l.core.CreateAndStartNode(ctx, workers[i], networkName); err != nil {
+				return fmt.Errorf("bootstrap: worker %s: %w", workers[i].Name, err)
+			}
+			log.Printf("bootstrap: started worker %s", workers[i].Name)
+		}
+
+		log.Printf("bootstrap: waiting for worker to join actor cluster")
+		if err := l.waitForWorker(ctx, clusterName, 60*time.Second); err != nil {
+			log.Printf("bootstrap: worker did not join in time: %v — builds will be local", err)
+		} else {
+			log.Printf("bootstrap: worker joined actor cluster")
+		}
+	}
+
+	// Phase 5: Create all leaders using the shared helios image.
+	for i := range leaders {
+		leaders[i].DependsOn = nil
+		leaders[i].Build = nil
+		leaders[i].Image = heliosImage
+		resolveVolumePaths(&leaders[i], hostDir)
+		created, err := l.core.CreateAndStartNode(ctx, leaders[i], networkName)
+		if err != nil {
+			return fmt.Errorf("bootstrap: leader %s: %w", leaders[i].Name, err)
+		}
+		createdNodes = append(createdNodes, created)
+		log.Printf("bootstrap: started %s", leaders[i].Name)
+	}
+
+	// Phase 7: Migrate state to consul KV, release bootstrap lock.
+	state.UpdateNodes(createdNodes)
+	consulStateStore := consulCtrl.StateStore()
+	if err := model.MigrateState(clstr.Name, stateStore, consulStateStore); err != nil {
+		log.Printf("bootstrap: state migration: %v", err)
+	} else {
+		log.Printf("bootstrap: state migrated to consul KV")
+	}
+	if err := consulStateStore.Save(state); err != nil {
+		log.Printf("bootstrap: save final state: %v", err)
+	}
+
+	if err := consulCtrl.ReleaseBootstrapLock(clstr.Name); err != nil {
+		return fmt.Errorf("bootstrap: releasing lock: %w", err)
+	}
+	log.Printf("bootstrap: lock released")
+
+	l.clusterCtrl.Shutdown()
+	log.Printf("bootstrap: complete — cluster %s is running, ephemeral leader exiting", clstr.Name)
+	return nil
+}
+
+// waitForWorker polls the actor cluster until a Worker grain responds to a
+// health check, confirming it has joined the cluster.
+func (l *LeaderService) waitForWorker(ctx context.Context, clusterName string, timeout time.Duration) error {
+	deadline := time.After(timeout)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline:
+			return fmt.Errorf("worker did not join within %s", timeout)
+		case <-ticker.C:
+			resp, err := l.clusterCtrl.Request(clusterName, "Worker",
+				&pb.HealthCheckRequest{CheckVal: "ping"},
+				cluster.WithTimeout(5*time.Second))
+			if err != nil {
+				continue
+			}
+			if hc, ok := resp.(*pb.HealthCheckResponse); ok && hc.CheckVal == "ping" {
+				return nil
+			}
+		}
+	}
+}
+
+// delegateBuild sends a BuildImageRequest to the worker and returns the built image tag.
+func (l *LeaderService) delegateBuild(clusterName string, svc model.HService) (string, error) {
+	if svc.Build == nil {
+		return "", fmt.Errorf("service %s has no build block", svc.Name)
+	}
+
+	contextPath := svc.Build.Context
+	if !filepath.IsAbs(contextPath) {
+		contextPath = filepath.Join("/helios/project", contextPath)
+	}
+
+	resp, err := l.clusterCtrl.Request(clusterName, "Worker", &pb.BuildImageRequest{
+		ServiceName: svc.Name,
+		Dockerfile:  svc.Build.Dockerfile,
+		ContextPath: contextPath,
+		BuildArgs:   svc.Build.Args,
+		Target:      svc.Build.Target,
+	}, cluster.WithTimeout(300*time.Second))
+	if err != nil {
+		return "", fmt.Errorf("worker request: %w", err)
+	}
+
+	result, ok := resp.(*pb.BuildImageResponse)
+	if !ok {
+		return "", fmt.Errorf("unexpected response type: %T", resp)
+	}
+	if !result.Success {
+		return "", fmt.Errorf("build failed: %s", result.Error)
+	}
+	return result.Image, nil
+}
+
+// WaitAndOrganize blocks until the ephemeral bootstrap leader releases its
+// Consul KV lock, then coordinates Raft cluster formation. Exactly one leader
+// wins the CAS race and calls BootstrapCluster; the others wait to be contacted.
+func (l *LeaderService) WaitAndOrganize(ctx context.Context) error {
+	clusterName := l.conf.ClusterName
+	if clusterName == "" {
+		clusterName = "helios"
+	}
+
+	locked, err := l.consulCtrl.IsBootstrapLocked(clusterName)
+	if err != nil {
+		return fmt.Errorf("checking bootstrap lock: %w", err)
+	}
+	if locked {
+		log.Printf("leader: bootstrap lock held, waiting for release...")
+		if err := l.waitForBootstrapRelease(ctx, clusterName, 300*time.Second); err != nil {
+			return fmt.Errorf("waiting for bootstrap: %w", err)
+		}
+		log.Printf("leader: bootstrap lock released, proceeding")
+	}
+
+	nodeID := l.conf.NodeID
+	if nodeID == "" {
+		nodeID = l.conf.Name
+	}
+
+	servers := []raft.Server{
+		{Suffrage: raft.Voter, ID: raft.ServerID(nodeID), Address: raft.ServerAddress(l.conf.RaftBind)},
+	}
+	for peerID, peerAddr := range l.conf.RaftPeers {
+		if peerID == nodeID {
+			continue
+		}
+		servers = append(servers, raft.Server{
+			Suffrage: raft.Voter,
+			ID:       raft.ServerID(peerID),
+			Address:  raft.ServerAddress(peerAddr),
+		})
+	}
+
+	casKey := fmt.Sprintf("helios/bootstrap/%s/raft-bootstrapped", clusterName)
+	won, err := l.consulCtrl.CASKey(casKey, nodeID)
+	if err != nil {
+		return fmt.Errorf("raft bootstrap CAS: %w", err)
+	}
+
+	if won {
+		log.Printf("leader: won raft bootstrap CAS, bootstrapping cluster with %d servers", len(servers))
+		if err := l.BootstrapRaft(servers); err != nil {
+			return fmt.Errorf("raft bootstrap: %w", err)
+		}
+	} else {
+		log.Printf("leader: another node bootstrapped raft, joining as follower")
+	}
+
+	return nil
+}
+
+func (l *LeaderService) waitForBootstrapRelease(ctx context.Context, cluster string, timeout time.Duration) error {
+	deadline := time.After(timeout)
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline:
+			return fmt.Errorf("bootstrap lock not released after %s", timeout)
+		case <-ticker.C:
+			locked, err := l.consulCtrl.IsBootstrapLocked(cluster)
+			if err != nil {
+				continue
+			}
+			if !locked {
+				return nil
+			}
+		}
+	}
+}
+
+// classifyServices splits manifest services into infrastructure (image-based),
+// workers (same Dockerfile as leaders + "worker" in name), and leaders (same
+// Dockerfile as the first leader-named service with a build block).
+func classifyServices(services []model.HService) (infra, workers, leaders []model.HService) {
+	var refDockerfile string
+	for _, svc := range services {
+		if svc.Build != nil && strings.Contains(svc.Name, "leader") {
+			refDockerfile = svc.Build.Dockerfile
+			break
+		}
+	}
+	if refDockerfile == "" {
+		for _, svc := range services {
+			if svc.Build != nil {
+				refDockerfile = svc.Build.Dockerfile
+				break
+			}
+		}
+	}
+
+	for _, svc := range services {
+		sameBuild := refDockerfile != "" && svc.Build != nil &&
+			svc.Build.Dockerfile == refDockerfile
+		if sameBuild && strings.Contains(svc.Name, "worker") {
+			workers = append(workers, svc)
+		} else if sameBuild {
+			leaders = append(leaders, svc)
+		} else {
+			infra = append(infra, svc)
+		}
+	}
+	return
+}
+
+// filterDeps returns a copy of services with depends_on entries removed
+// for any service not present in the slice.
+func filterDeps(services []model.HService) []model.HService {
+	names := make(map[string]bool, len(services))
+	for _, svc := range services {
+		names[svc.Name] = true
+	}
+	filtered := make([]model.HService, len(services))
+	for i, svc := range services {
+		filtered[i] = svc
+		var deps []string
+		for _, dep := range svc.DependsOn {
+			if names[dep] {
+				deps = append(deps, dep)
+			}
+		}
+		filtered[i].DependsOn = deps
+	}
+	return filtered
+}
+
+func resolveBuildContext(svc *model.HService) {
+	if svc.Build == nil || filepath.IsAbs(svc.Build.Context) {
+		return
+	}
+	svc.Build.Context = filepath.Join("/helios/project", svc.Build.Context)
+}
+
+func resolveVolumePaths(svc *model.HService, hostDir string) {
+	if hostDir == "" || len(svc.Volumes) == 0 {
+		return
+	}
+	resolved := make(map[string]string, len(svc.Volumes))
+	for src, dst := range svc.Volumes {
+		if !filepath.IsAbs(src) {
+			src = filepath.Join(hostDir, src)
+		}
+		resolved[src] = dst
+	}
+	svc.Volumes = resolved
+}
+
+func (l *LeaderService) findConsulAddr(services []model.HService) string {
+	for _, svc := range services {
+		if strings.Contains(svc.Name, "consul") && svc.Hostname != "" {
+			return svc.Hostname + ":8500"
+		}
+	}
+	return ""
+}
+
+func dirExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+func findServiceByName(services []model.HService, name string) *model.HService {
+	for i := range services {
+		if services[i].Name == name {
+			return &services[i]
+		}
+	}
+	return nil
+}
+
+func waitForConsul(ctx context.Context, addr string, timeout time.Duration) error {
+	deadline := time.After(timeout)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	url := fmt.Sprintf("http://%s/v1/status/leader", addr)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline:
+			return fmt.Errorf("consul at %s not healthy after %s", addr, timeout)
+		case <-ticker.C:
+			resp, err := client.Get(url)
+			if err != nil {
+				continue
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			// Consul returns a quoted string like "10.0.0.1:8300" when a leader exists
+			if resp.StatusCode == 200 && len(body) > 2 {
+				return nil
+			}
+		}
+	}
 }

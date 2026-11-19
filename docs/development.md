@@ -29,7 +29,7 @@ go test -v ./pkg/...
 # Run a single test
 go test -v -run TestCreateNodeSuccess ./pkg/controller/compute/
 
-# Run integration tests (requires Docker, 5min timeout)
+# Run integration tests (requires Docker, 10min timeout)
 make integration
 
 # Default make target passes -docker-path and -docker-file flags to go test
@@ -57,6 +57,8 @@ See `pkg/controller/compute/compute_test.go` for the full pattern.
 
 Similar approach — define small named stub types that embed `CompStub` (which itself embeds `ComputeController` interface) and override individual methods. Tests verify lifecycle success paths and error propagation.
 
+**Health monitor tests** use two stubs: `unhealthyStub` (extends `LifecycleStub` with a `restarted` map to track recreations) and `healthQuerierStub` (implements `HealthQuerier`, returns `"critical"` for names in its `unhealthy` map). The pattern: create a cluster, set all nodes to `Up` with `restart = "always"`, reset the `restarted` map (to ignore initial creation), wire the querier stub, then call `hm.check()` directly (not `Start`) for deterministic testing without timers. A separate test verifies the Docker-inspect fallback when no `HealthQuerier` is set.
+
 See `pkg/service/core/core_test.go`.
 
 ### Model Tests
@@ -68,7 +70,7 @@ Standard table-driven tests for config parsing, node construction, graph operati
 GitHub Actions (`.github/workflows/ci.yml`):
 
 - **Triggers:** push/PR to `master`
-- **Environment:** Go 1.24.1
+- **Environment:** Go 1.26.0
 - **Steps:** `go build -v ./...` → `go test -v ./...`
 - **Not in CI:** integration tests, proto generation, linting
 
@@ -76,7 +78,7 @@ GitHub Actions (`.github/workflows/ci.yml`):
 
 - `HELIOS_CONFIG_FILE` env var overrides the default config path for the CLI and TUI
 - Leader binary uses `--config` flag (default `/helios/config/config.hcl`)
-- Config files live in `bin/helios/` (e.g., `local.cluster.hcl`, `qa.cluster.hcl`, `integration.cluster.hcl`)
+- Config files live in `bin/helios/` (e.g., `local.cluster.hcl`, `local-dev.cluster.hcl`, `integration.cluster.hcl`)
 
 ## Integration Testing with the CLI
 
@@ -94,3 +96,21 @@ go run ./cmd/cli/ down bin/helios/integration.cluster.hcl
 ```
 
 This tests that the dependency graph correctly orders operations (level 0: redis + consul, level 1: api) and that the Docker shim can pull, create, start, stop, and remove containers.
+
+## Local-Dev Cluster Integration Test
+
+`test/integration/local_dev_cluster_test.go` (`TestLocalDevClusterLifecycle`) performs a full end-to-end test of the local-dev cluster bootstrap:
+
+1. Builds the CLI binary
+2. Runs `helios up` against the local-dev manifest (builds bootstrap leader image, starts it)
+3. Waits up to 5 minutes for all 9 containers to come up (vault, otel, 3 consul, 3 leaders, 1 worker)
+4. Runs post-startup validators:
+   - **AllContainersRunning** — all 9 containers in `running` state
+   - **ConsulHasLeader** — consul cluster has an elected leader
+   - **ConsulServicesRegistered** — helios-leader-1 registered in consul catalog
+   - **VaultHealthy** — vault responds 200 on health endpoint
+   - **BootstrapLeaderAlive** — helios-leader-1 is running without excessive restarts
+   - **StateFileExists** — cluster state exists in file or consul KV
+5. Runs `helios down` and verifies all containers are removed
+
+Skipped in `-short` mode. Requires Docker daemon access. Run via `make integration`.

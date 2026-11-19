@@ -4,18 +4,20 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/eval"
 	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/hashicorp/hcl/v2/gohcl"
+	"github.com/zclconf/go-cty/cty"
 )
 
-func readConfigFile(path string, target interface{}) error {
+func readConfigFile(path string, target interface{}, overrides ...map[string]cty.Value) error {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("Failed to read config file: %s", err)
 	}
 
-	ctx, body, err := eval.BuildEvalContext(src, path)
+	ctx, body, err := eval.BuildEvalContext(src, path, overrides...)
 	if err != nil {
 		return fmt.Errorf("Failed to build eval context: %s", err)
 	}
@@ -29,8 +31,8 @@ func readConfigFile(path string, target interface{}) error {
 	return nil
 }
 
-func parseConfig(conf string, target interface{}) error {
-	ctx, body, err := eval.BuildEvalContext([]byte(conf), "config.hcl")
+func parseConfig(conf string, target interface{}, overrides ...map[string]cty.Value) error {
+	ctx, body, err := eval.BuildEvalContext([]byte(conf), "config.hcl", overrides...)
 	if err != nil {
 		return fmt.Errorf("Unable to Parse Config => %s", err)
 	}
@@ -123,16 +125,16 @@ type HService struct {
 	Restart     string            `hcl:"restart,optional"`
 	Replicas    int               `hcl:"replicas,optional"`
 	Networks    []string          `hcl:"networks,optional"`
-	Healthcheck *Healthcheck      `hcl:"healthcheck,block"`
+	Healthchecks []Healthcheck     `hcl:"healthcheck,block"`
 	Resources   *Resources        `hcl:"resources,block"`
 }
 
-var validRestartPolicies = map[string]bool{
-	"":                true,
-	"no":              true,
-	"always":          true,
-	"on-failure":      true,
-	"unless-stopped":  true,
+var validRestartPolicies = map[compute.RestartPolicy]bool{
+	compute.RestartNone:          true,
+	compute.RestartNo:            true,
+	compute.RestartAlways:        true,
+	compute.RestartOnFailure:     true,
+	compute.RestartUnlessStopped: true,
 }
 
 func (svc HService) IsValid() (bool, error) {
@@ -144,7 +146,7 @@ func (svc HService) IsValid() (bool, error) {
 		return false, fmt.Errorf("Service %s cannot have both image and build configuration", svc.Name)
 	}
 
-	if !validRestartPolicies[svc.Restart] {
+	if !validRestartPolicies[compute.RestartPolicy(svc.Restart)] {
 		return false, fmt.Errorf("Service %s has invalid restart policy '%s'", svc.Name, svc.Restart)
 	}
 
@@ -163,11 +165,31 @@ type Build struct {
 }
 
 type Healthcheck struct {
-	Test        string `hcl:"test"`
-	Interval    string `hcl:"interval,optional"`
-	Timeout     string `hcl:"timeout,optional"`
+	Name     string `hcl:"name,label"`
+	Interval string `hcl:"interval,optional"`
+	Timeout  string `hcl:"timeout,optional"`
+
+	// Check type — exactly one should be set.
+	Test   string   `hcl:"test,optional"`
+	HTTP   string   `hcl:"http,optional"`
+	Method string   `hcl:"method,optional"`
+	TCP    string   `hcl:"tcp,optional"`
+	UDP    string   `hcl:"udp,optional"`
+	GRPC   string   `hcl:"grpc,optional"`
+	Args   []string `hcl:"args,optional"`
+
+	// TLS options for HTTP/TCP/gRPC checks.
+	TLSSkipVerify bool `hcl:"tls_skip_verify,optional"`
+	GRPCUseTLS    bool `hcl:"grpc_use_tls,optional"`
+
+	// Docker-specific — only used when Test is set.
 	Retries     int    `hcl:"retries,optional"`
 	StartPeriod string `hcl:"start_period,optional"`
+
+	// Thresholds and deregistration.
+	SuccessBeforePassing   int    `hcl:"success_before_passing,optional"`
+	FailuresBeforeCritical int    `hcl:"failures_before_critical,optional"`
+	DeregisterAfter        string `hcl:"deregister_after,optional"`
 }
 
 type Resources struct {
@@ -179,15 +201,20 @@ type Resources struct {
 
 type LeaderConfig struct {
 	HConfig
-	Name        string            `hcl:"name"`
-	ClusterName string            `hcl:"cluster_name,optional"`
-	Host        string            `hcl:"host"`
-	Port        int               `hcl:"port"`
-	NodeID      string            `hcl:"node_id,optional"`
-	RaftDir     string            `hcl:"raft_dir,optional"`
-	RaftBind    string            `hcl:"raft_bind,optional"`
-	Bootstrap   bool              `hcl:"bootstrap,optional"`
-	RaftPeers   map[string]string `hcl:"raft_peers,optional"`
+	Name         string            `hcl:"name"`
+	ClusterName  string            `hcl:"cluster_name,optional"`
+	Host         string            `hcl:"host"`
+	Port         int               `hcl:"port"`
+	NodeID       string            `hcl:"node_id,optional"`
+	RaftDir      string            `hcl:"raft_dir,optional"`
+	RaftBind     string            `hcl:"raft_bind,optional"`
+	Bootstrap    bool              `hcl:"bootstrap,optional"`
+	RaftPeers    map[string]string `hcl:"raft_peers,optional"`
+	OTLPEndpoint string            `hcl:"otlp_endpoint,optional"`
+	VaultAddr    string            `hcl:"vault_addr,optional"`
+	VaultToken   string            `hcl:"vault_token,optional"`
+	ManifestPath string            `hcl:"manifest_path,optional"`
+	Healthchecks []Healthcheck     `hcl:"healthcheck,block"`
 }
 
 func (cfg LeaderConfig) IsValid() (bool, error) {
@@ -205,29 +232,34 @@ func (cfg LeaderConfig) IsValid() (bool, error) {
 
 type WorkerConfig struct {
 	HConfig
+	Name         string `hcl:"name"`
+	ClusterName  string `hcl:"cluster_name,optional"`
+	Host         string `hcl:"host,optional"`
+	Port         int    `hcl:"port,optional"`
+	ProjectDir   string `hcl:"project_dir,optional"`
 }
 
-func ParseManifest(confStr string) (*HManifest, error) {
+func ParseManifest(confStr string, overrides ...map[string]cty.Value) (*HManifest, error) {
 	manifest := &HManifest{}
-	err := parseConfig(confStr, manifest)
+	err := parseConfig(confStr, manifest, overrides...)
 	if err != nil {
 		return nil, err
 	}
 	return manifest, nil
 }
 
-func ReadManifestFile(path string) (*HManifest, error) {
+func ReadManifestFile(path string, overrides ...map[string]cty.Value) (*HManifest, error) {
 	manifest := &HManifest{}
-	err := readConfigFile(path, manifest)
+	err := readConfigFile(path, manifest, overrides...)
 	if err != nil {
 		return nil, err
 	}
 	return manifest, nil
 }
 
-func ParseClusterConfig(confStr string) (*HCluster, error) {
+func ParseClusterConfig(confStr string, overrides ...map[string]cty.Value) (*HCluster, error) {
 	cluster := &HCluster{}
-	err := parseConfig(confStr, cluster)
+	err := parseConfig(confStr, cluster, overrides...)
 	if err != nil {
 		return nil, err
 	}
@@ -239,45 +271,45 @@ func ParseClusterConfig(confStr string) (*HCluster, error) {
 	return cluster, nil
 }
 
-func ReadClusterConfigFile(path string) (*HCluster, error) {
+func ReadClusterConfigFile(path string, overrides ...map[string]cty.Value) (*HCluster, error) {
 	cluster := &HCluster{}
-	err := readConfigFile(path, cluster)
+	err := readConfigFile(path, cluster, overrides...)
 	if err != nil {
 		return nil, err
 	}
 	return cluster, nil
 }
 
-func ParseLeaderConfig(confStr string) (*LeaderConfig, error) {
+func ParseLeaderConfig(confStr string, overrides ...map[string]cty.Value) (*LeaderConfig, error) {
 	leaderConf := &LeaderConfig{}
-	err := parseConfig(confStr, leaderConf)
+	err := parseConfig(confStr, leaderConf, overrides...)
 	if err != nil {
 		return nil, err
 	}
 	return leaderConf, nil
 }
 
-func ReadLeaderConfigFile(path string) (*LeaderConfig, error) {
+func ReadLeaderConfigFile(path string, overrides ...map[string]cty.Value) (*LeaderConfig, error) {
 	leaderConf := &LeaderConfig{}
-	err := readConfigFile(path, leaderConf)
+	err := readConfigFile(path, leaderConf, overrides...)
 	if err != nil {
 		return nil, err
 	}
 	return leaderConf, nil
 }
 
-func ParseWorkerConfig(confStr string) (*WorkerConfig, error) {
+func ParseWorkerConfig(confStr string, overrides ...map[string]cty.Value) (*WorkerConfig, error) {
 	workerConf := &WorkerConfig{}
-	err := parseConfig(confStr, workerConf)
+	err := parseConfig(confStr, workerConf, overrides...)
 	if err != nil {
 		return nil, err
 	}
 	return workerConf, nil
 }
 
-func ReadWorkerConfigFile(path string) (*WorkerConfig, error) {
+func ReadWorkerConfigFile(path string, overrides ...map[string]cty.Value) (*WorkerConfig, error) {
 	workerConf := &WorkerConfig{}
-	err := readConfigFile(path, workerConf)
+	err := readConfigFile(path, workerConf, overrides...)
 	if err != nil {
 		return nil, err
 	}

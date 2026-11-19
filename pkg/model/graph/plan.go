@@ -55,7 +55,7 @@ type DiffTarget struct {
 	Image      string
 	Command    string
 	Entrypoint string
-	Restart    string
+	Restart    compute.RestartPolicy
 	Replicas   int
 	DependsOn  []string
 }
@@ -151,7 +151,7 @@ func diffNode(desired DiffTarget, current *compute.Node) []string {
 	if desired.Entrypoint != "" && desired.Entrypoint != current.Entrypoint {
 		reasons = append(reasons, fmt.Sprintf("entrypoint: %s → %s", current.Entrypoint, desired.Entrypoint))
 	}
-	if desired.Restart != "" && desired.Restart != current.Restart {
+	if desired.Restart != compute.RestartNone && desired.Restart != current.Restart {
 		reasons = append(reasons, fmt.Sprintf("restart: %s → %s", current.Restart, desired.Restart))
 	}
 	if desired.Replicas != 0 && desired.Replicas != current.Replicas {

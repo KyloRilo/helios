@@ -3,14 +3,74 @@ syntax = "proto3";
 option go_package = "github.com/KyloRilo/helios/pkg/api/proto";
 package proto;
 
-service Helios {
-    rpc HealthCheck (HealthCheckReq) returns (HealthCheckResp) {}
+// Proto.Actor messages for cluster management.
+// These are sent to the leader grain via cluster.Request().
+
+message ClusterStatusRequest {}
+
+message ClusterStatusResponse {
+  string cluster_name = 1;
+  string network = 2;
+  repeated NodeStatus nodes = 3;
 }
 
-message HealthCheckReq {
-    string checkVal = 1;
+message NodeStatus {
+  string name = 1;
+  string id = 2;
+  string status = 3;
+  repeated string depends_on = 4;
 }
 
-message HealthCheckResp {
-    string checkVal = 1;
+message StopClusterRequest {}
+
+message TeardownClusterRequest {}
+
+message StartClusterRequest {}
+
+message PlanUpdateRequest {
+  string manifest_path = 1;
+}
+
+message PlanUpdateResponse {
+  bool has_changes = 1;
+  string summary = 2;
+  repeated PlanAction actions = 3;
+}
+
+message PlanAction {
+  string name = 1;
+  string op = 2;
+  string reason = 3;
+  int32 level = 4;
+}
+
+message ApplyPlanRequest {
+  string manifest_path = 1;
+}
+
+message OperationResponse {
+  bool success = 1;
+  string error = 2;
+}
+
+message BuildImageRequest {
+  string service_name = 1;
+  string dockerfile = 2;
+  string context_path = 3;
+  map<string, string> build_args = 4;
+  string target = 5;
+}
+
+message BuildImageResponse {
+  bool success = 1;
+  string image = 2;
+  string error = 3;
+}
+
+message HealthCheckRequest {
+  string check_val = 1;
+}
+
+message HealthCheckResponse {
+  string check_val = 1;
 }

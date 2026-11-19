@@ -6,26 +6,86 @@ Command-line interfaces to Helios.
 
 ## CLI (`cmd/cli/main.go`)
 
-Build: `make cli` → `bin/helios/helios`. All commands take positional args (no flags).
+Build: `make cli` → `bin/helios/helios`.
+
+### Variable Flags
+
+All commands that read manifests accept these optional flags:
+
+| Flag | Description |
+|------|-------------|
+| `-var 'key=value'` | Set a variable value (repeatable) |
+| `-var-file <path>` | Load variables from an `.hevars` file (repeatable) |
+
+Variables are also auto-loaded from `*.auto.hevars` files in the manifest directory and `HE_VAR_*` environment variables. See [HCL Configuration — Variables](hcl-config.md#variables) for full precedence rules.
 
 | Command | Args | What it does |
 |---------|------|--------------|
 | `validate` | `<manifest>` | Parse and validate a manifest, print service table |
 | `plan` | `<current> <desired>` | Diff two manifests, show execution plan with levels and ops |
 | `graph` | `<manifest>` | Show dependency graph with topological levels |
-| `up` | `<manifest>` | Create and start a cluster; write state file |
+| `up` | `<bootstrap-manifest>` | Bootstrap the helios cluster infrastructure via CoreService |
 | `down` | `<manifest>` | Stop and teardown a cluster using persisted state |
+| `apply` | `<manifest>` | Submit a workload manifest to a running cluster (requires running cluster) |
+| `status` | `<manifest>` | Query a running cluster's status via Proto.Actor (requires running cluster) |
 | `help` | — | Print usage |
 
-Internally, commands share a pipeline: `loadManifest` → `clusterFromManifest` → `buildClusterGraph` (converts HServices to compute Nodes, builds topology). `up`/`down` construct a `CoreService` with the Docker backend.
+### Two Command Paths
 
-### State File (`.helios/<cluster>.state.json`)
+Commands fall into two categories based on whether they require a running helios cluster:
 
-`up` persists a `ClusterState` (defined in `pkg/model/state.go`) after every operation — both `CreateCluster` and `StartCluster` — even on partial failure. The state records the cluster name, network name, manifest path, and each node's name, container ID, status, and dependencies.
+**Infrastructure commands** (`up`, `down`) manage the helios cluster itself. `up` bootstraps cluster infrastructure from a dedicated bootstrap manifest. `down` tears it down using persisted state from Consul KV.
 
-`down` reads this state to reconstruct the cluster graph with exact container IDs, so it only targets resources the orchestrator created. After teardown the state file is deleted. Guards: `up` refuses if state already exists (prevents orphaning); `down` refuses if no state is found.
+**Cluster commands** (`apply`, `status`) communicate with a running cluster via Proto.Actor. They require Consul to be reachable and the cluster to be running — if the cluster isn't found, they fail with an error (like `docker` or `kubectl` when their daemon/API server is unreachable). There is no direct-mode fallback.
 
-State files are gitignored via `.helios` in `.gitignore`.
+Internally, infrastructure commands share a pipeline: `loadManifest` → `clusterFromManifest` → `CoreService` orchestration. Cluster commands use `requireConsul` → `initClusterClient` → `leaderRequest` to talk to the leader grain.
+
+### Proto.Actor Client Commands
+
+`status` and `apply` communicate with the leader via Proto.Actor. The CLI joins the cluster as a read-only client using `ActorSysController.StartClient()` and sends protobuf messages via `cluster.Request()`.
+
+**`status`**: Connects to the cluster, sends `ClusterStatusRequest` to the `"Leader"` grain, prints the response table (node name, container ID, status).
+
+**`apply`**: Sends `PlanUpdateRequest` to get the diff, then `ApplyPlanRequest` to execute. Requires a running cluster — fails if Consul is unreachable or the leader grain is not responding.
+
+Helper functions:
+- `requireConsul()` — connects to Consul and returns an error if unavailable (used by `apply` and `status`)
+- `initClusterClient(cc, clusterName)` — creates an `ActorSysController` in client mode via Consul discovery, waits 2s for cluster membership to settle
+- `leaderRequest(client, clusterName, msg)` — sends a message to the leader grain with a 10s timeout
+
+### `up` — Ephemeral Bootstrap Flow
+
+`up` takes a bootstrap manifest — a helios config defining a single ephemeral bootstrap leader service. The bootstrap manifest is explicit and deterministic: it contains the build context, volumes (including the real cluster manifest mounted in), and environment. No service discovery or heuristics.
+
+The reference bootstrap manifest is `bin/helios/bootstrap.cluster.hcl`. It requires two variables:
+
+```sh
+helios up \
+  -var "host_dir=$(pwd)" \
+  -var "cluster_manifest=$(pwd)/bin/helios/local-dev.cluster.hcl" \
+  bin/helios/bootstrap.cluster.hcl
+```
+
+1. Loads and validates the bootstrap manifest
+2. Creates a `CoreService` with the bootstrap cluster config
+3. `CreateCluster` — creates the network and bootstrap container
+4. `StartCluster` — starts the bootstrap container
+5. `WaitForNodeExit` — blocks until the bootstrap leader finishes creating the real cluster
+6. Checks exit code: 0 = success, non-zero = error with log hint
+7. `TeardownCluster` — removes the ephemeral bootstrap container and its network
+
+The ephemeral bootstrap leader handles all real infrastructure creation internally (see `LeaderService.Bootstrap()` in service-orchestration.md). Once it releases the Consul KV bootstrap lock and exits, the real leaders self-organize via Raft. State is persisted to Consul KV by the bootstrap leader.
+
+### State Persistence
+
+State is persisted through the `model.StateStore` interface. The CLI's `initStateStore()` selects the backend:
+
+- **Consul KV** (primary) — used when Consul is reachable
+- **File-based** (fallback) — writes JSON to `.helios/{cluster}.state.json` for local/offline development
+
+The bootstrap leader saves cluster state to Consul KV during bootstrap. `down` reads this state to reconstruct the cluster graph with exact container IDs, so it only targets resources the orchestrator created. After teardown the state is deleted.
+
+File-based state files are gitignored via `.helios` in `.gitignore`.
 
 ---
 
@@ -47,7 +107,10 @@ Built via `bin/docker/leader.Dockerfile` (Go 1.24.2 base, exposes ports 6330 for
 
 **Flags:** `--config` (default `/helios/config/config.hcl`)
 
-**Flow:** Parse flags → read/validate `LeaderConfig` → derive Raft settings (bind, dir, node ID with defaults from config) → construct `LeaderService` (wires CoreService + Raft + Consul + Actor system) → `SpinUp` → bootstrap Raft if `config.Bootstrap == true` (reads peers from `config.RaftPeers`) → block on signal → `SpinDown`
+**Flow:** Parse flags → read/validate `LeaderConfig` → branch:
+
+- **Ephemeral bootstrap mode** (`ManifestPath` set): `NewLeader` creates a minimal leader (compute controller only, no consul/raft/actor). Calls `Bootstrap(ctx)` which creates all infrastructure, acquires/releases the Consul KV bootstrap lock, then returns. The process exits immediately — no signal wait.
+- **Normal mode** (`ManifestPath` empty): Derive Raft settings (bind, dir, node ID with defaults from config) → construct `LeaderService` (wires CoreService + Raft + Consul + Actor system) → `WaitAndOrganize` (polls bootstrap lock, CAS for Raft bootstrap coordination) → `SpinUp` → block on signal → `SpinDown`
 
 ---
 

@@ -2,23 +2,37 @@ package compute
 
 import (
 	"archive/tar"
+	"bufio"
 	"context"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 
 	"github.com/docker/go-connections/nat"
+	"github.com/docker/go-units"
 	dockerContainer "github.com/moby/moby/api/types/container"
+	dockerNetwork "github.com/moby/moby/api/types/network"
 	"github.com/docker/go-sdk/client"
 	"github.com/docker/go-sdk/image"
 	"github.com/docker/go-sdk/network"
 
 	"github.com/docker/go-sdk/container"
 	apiClient "github.com/moby/moby/client"
+)
+
+type dockerState string
+
+const (
+	dockerRunning dockerState = "running"
+	dockerCreated dockerState = "created"
+	dockerExited  dockerState = "exited"
+	dockerDead    dockerState = "dead"
 )
 
 type DockerCtrl struct {
@@ -91,7 +105,23 @@ func buildContextArchive(contextPath string) (*os.File, error) {
 func (d DockerCtrl) createNetwork(ctx context.Context, name string) error {
 	_, err := network.New(ctx, network.WithClient(d.client), network.WithName(name))
 	if err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			return nil
+		}
 		return fmt.Errorf("create network %s: %w", name, err)
+	}
+	return nil
+}
+
+func (d DockerCtrl) connectNetwork(ctx context.Context, containerNameOrID, networkName string) error {
+	_, err := d.client.NetworkConnect(ctx, networkName, apiClient.NetworkConnectOptions{
+		Container: containerNameOrID,
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "already exists") {
+			return nil
+		}
+		return fmt.Errorf("connect %s to network %s: %w", containerNameOrID, networkName, err)
 	}
 	return nil
 }
@@ -107,7 +137,7 @@ func (d DockerCtrl) removeNetwork(ctx context.Context, name string) error {
 func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
 	build := n.Context
 	if n.Image == "" {
-		n.Image = fmt.Sprintf("helios/%s:local", n.Name)
+		n.Image = "helios:local"
 	}
 
 	buildCtx, err := buildContextArchive(build.Path)
@@ -136,9 +166,13 @@ func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
 }
 
 func (d DockerCtrl) pullImage(ctx context.Context, n *compute.Node) error {
-	err := image.Pull(ctx, n.Image, image.WithPullClient(d.client))
-	if err != nil {
-		return fmt.Errorf("Failed to pull Image => %s", err)
+	_, err := d.client.ImageInspect(ctx, n.Image)
+	if err == nil {
+		return nil
+	}
+
+	if pullErr := image.Pull(ctx, n.Image, image.WithPullClient(d.client)); pullErr != nil {
+		return fmt.Errorf("Failed to pull Image => %s", pullErr)
 	}
 
 	return nil
@@ -226,11 +260,119 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 		}))
 	}
 
+	if n.Healthcheck != nil {
+		hc, err := buildHealthConfig(n.Healthcheck)
+		if err != nil {
+			return "", fmt.Errorf("invalid healthcheck for %s: %w", n.Name, err)
+		}
+		opts = append(opts, container.WithConfigModifier(func(cfg *dockerContainer.Config) {
+			cfg.Healthcheck = hc
+		}))
+	}
+
+	if n.WorkingDir != "" {
+		opts = append(opts, container.WithConfigModifier(func(cfg *dockerContainer.Config) {
+			cfg.WorkingDir = n.WorkingDir
+		}))
+	}
+
+	if n.User != "" {
+		opts = append(opts, container.WithConfigModifier(func(cfg *dockerContainer.Config) {
+			cfg.User = n.User
+		}))
+	}
+
+	if len(n.Labels) > 0 {
+		opts = append(opts, container.WithConfigModifier(func(cfg *dockerContainer.Config) {
+			cfg.Labels = n.Labels
+		}))
+	}
+
+	if len(n.Expose) > 0 {
+		exposePorts := make(dockerNetwork.PortSet, len(n.Expose))
+		for _, p := range n.Expose {
+			port, err := dockerNetwork.ParsePort(p + "/tcp")
+			if err != nil {
+				return "", fmt.Errorf("invalid expose port %q for %s: %w", p, n.Name, err)
+			}
+			exposePorts[port] = struct{}{}
+		}
+		opts = append(opts, container.WithConfigModifier(func(cfg *dockerContainer.Config) {
+			if cfg.ExposedPorts == nil {
+				cfg.ExposedPorts = exposePorts
+			} else {
+				for k, v := range exposePorts {
+					cfg.ExposedPorts[k] = v
+				}
+			}
+		}))
+	}
+
+	if n.Restart != "" {
+		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+			hc.RestartPolicy = parseRestartPolicy(n.Restart)
+		}))
+	}
+
+	if n.Resources != nil {
+		res, err := buildResourceConfig(n.Resources)
+		if err != nil {
+			return "", fmt.Errorf("invalid resources for %s: %w", n.Name, err)
+		}
+		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+			hc.Resources = res
+		}))
+	}
+
+	if n.EnvFile != "" {
+		envFromFile, err := loadEnvFile(n.EnvFile)
+		if err != nil {
+			return "", fmt.Errorf("loading env_file for %s: %w", n.Name, err)
+		}
+		opts = append(opts, container.WithEnv(envFromFile))
+	}
+
 	if ctr, err = container.Run(ctx, opts...); err != nil {
 		return "", err
 	}
 
 	return ctr.ID(), nil
+}
+
+func buildHealthConfig(hc *compute.Healthcheck) (*dockerContainer.HealthConfig, error) {
+	cfg := &dockerContainer.HealthConfig{
+		Retries: hc.Retries,
+	}
+
+	if hc.Test != "" {
+		cfg.Test = []string{"CMD-SHELL", hc.Test}
+	}
+
+	if hc.Interval != "" {
+		d, err := time.ParseDuration(hc.Interval)
+		if err != nil {
+			return nil, fmt.Errorf("interval: %w", err)
+		}
+		cfg.Interval = d
+	}
+
+	if hc.Timeout != "" {
+		d, err := time.ParseDuration(hc.Timeout)
+		if err != nil {
+			return nil, fmt.Errorf("timeout: %w", err)
+		}
+		cfg.Timeout = d
+	}
+
+	if hc.StartPeriod != "" {
+		d, err := time.ParseDuration(hc.StartPeriod)
+		if err != nil {
+			return nil, fmt.Errorf("start_period: %w", err)
+		}
+		cfg.StartPeriod = d
+	}
+
+	return cfg, nil
 }
 
 func (d DockerCtrl) startNode(ctx context.Context, n *compute.Node) error {
@@ -285,6 +427,118 @@ func (d DockerCtrl) removeNode(ctx context.Context, n *compute.Node) error {
 	}
 
 	return nil
+}
+
+func (d DockerCtrl) nodeStatus(ctx context.Context, n *compute.Node) (compute.Status, error) {
+	resp, err := d.client.ContainerInspect(ctx, n.Id, apiClient.ContainerInspectOptions{})
+	if err != nil {
+		return compute.Error, fmt.Errorf("inspect %s: %w", n.Name, err)
+	}
+
+	if resp.Container.State == nil {
+		return compute.Error, fmt.Errorf("no state for %s", n.Name)
+	}
+
+	switch dockerState(resp.Container.State.Status) {
+	case dockerRunning:
+		if resp.Container.State.Health != nil && resp.Container.State.Health.Status == dockerContainer.Unhealthy {
+			return compute.Error, nil
+		}
+		return compute.Up, nil
+	case dockerCreated:
+		return compute.Created, nil
+	case dockerExited, dockerDead:
+		return compute.Down, nil
+	default:
+		return compute.Error, nil
+	}
+}
+
+func (d DockerCtrl) waitForExit(ctx context.Context, n *compute.Node) (int64, error) {
+	result := d.client.ContainerWait(ctx, n.Id, apiClient.ContainerWaitOptions{
+		Condition: dockerContainer.WaitConditionNotRunning,
+	})
+
+	select {
+	case err := <-result.Error:
+		return -1, fmt.Errorf("waiting for container %s: %w", n.Name, err)
+	case resp := <-result.Result:
+		return resp.StatusCode, nil
+	}
+}
+
+func parseRestartPolicy(policy compute.RestartPolicy) dockerContainer.RestartPolicy {
+	switch policy {
+	case compute.RestartAlways:
+		return dockerContainer.RestartPolicy{Name: dockerContainer.RestartPolicyAlways}
+	case compute.RestartUnlessStopped:
+		return dockerContainer.RestartPolicy{Name: dockerContainer.RestartPolicyUnlessStopped}
+	case compute.RestartOnFailure:
+		return dockerContainer.RestartPolicy{Name: dockerContainer.RestartPolicyOnFailure}
+	default:
+		return dockerContainer.RestartPolicy{Name: dockerContainer.RestartPolicyDisabled}
+	}
+}
+
+func buildResourceConfig(res *compute.Resources) (dockerContainer.Resources, error) {
+	var dr dockerContainer.Resources
+
+	if res.MemoryLimit != "" {
+		mem, err := units.RAMInBytes(res.MemoryLimit)
+		if err != nil {
+			return dr, fmt.Errorf("memory_limit: %w", err)
+		}
+		dr.Memory = mem
+	}
+
+	if res.MemoryReservation != "" {
+		mem, err := units.RAMInBytes(res.MemoryReservation)
+		if err != nil {
+			return dr, fmt.Errorf("memory_reservation: %w", err)
+		}
+		dr.MemoryReservation = mem
+	}
+
+	if res.CPULimit != "" {
+		cpus, err := strconv.ParseFloat(res.CPULimit, 64)
+		if err != nil {
+			return dr, fmt.Errorf("cpu_limit: %w", err)
+		}
+		dr.NanoCPUs = int64(cpus * 1e9)
+	}
+
+	if res.CPUReservation != "" {
+		cpus, err := strconv.ParseFloat(res.CPUReservation, 64)
+		if err != nil {
+			return dr, fmt.Errorf("cpu_reservation: %w", err)
+		}
+		dr.CPUShares = int64(cpus * 1024)
+	}
+
+	return dr, nil
+}
+
+func loadEnvFile(path string) (map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	env := make(map[string]string)
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		env[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return env, scanner.Err()
 }
 
 func newDockerCtrl(ctx context.Context) (CtrlShim, error) {

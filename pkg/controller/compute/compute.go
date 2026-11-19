@@ -2,6 +2,7 @@ package compute
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -78,22 +79,30 @@ func isValidStatus(n *compute.Node, act NodeAction) error {
 type CtrlShim interface {
 	createNetwork(context.Context, string) error
 	removeNetwork(context.Context, string) error
+	connectNetwork(ctx context.Context, containerNameOrID, networkName string) error
+	buildImage(context.Context, *compute.Node) error
 	createNode(context.Context, *compute.Node) (string, error)
 	startNode(context.Context, *compute.Node) error
 	listNodes(context.Context) ([]*compute.Node, error)
 	stopNode(context.Context, *compute.Node) error
 	removeNode(context.Context, *compute.Node) error
+	nodeStatus(context.Context, *compute.Node) (compute.Status, error)
+	waitForExit(context.Context, *compute.Node) (int64, error)
 }
 
 type ComputeController interface {
 	GetProvider() Provider
 	CreateNetwork(ctx context.Context, name string) error
 	RemoveNetwork(ctx context.Context, name string) error
+	ConnectNetwork(ctx context.Context, containerNameOrID, networkName string) error
+	BuildImage(ctx context.Context, n *compute.Node) (string, error)
 	CreateNode(context.Context, *compute.Node) (string, error)
 	StartNode(context.Context, *compute.Node) error
 	ListNodes(context.Context) ([]*compute.Node, error)
 	StopNode(context.Context, *compute.Node) error
 	RemoveNode(context.Context, *compute.Node) error
+	NodeStatus(context.Context, *compute.Node) (compute.Status, error)
+	WaitForExit(context.Context, *compute.Node) (int64, error)
 }
 
 type CompImpl struct {
@@ -111,6 +120,20 @@ func (c CompImpl) CreateNetwork(ctx context.Context, name string) error {
 
 func (c CompImpl) RemoveNetwork(ctx context.Context, name string) error {
 	return c.CtrlShim.removeNetwork(ctx, name)
+}
+
+func (c CompImpl) ConnectNetwork(ctx context.Context, containerNameOrID, networkName string) error {
+	return c.CtrlShim.connectNetwork(ctx, containerNameOrID, networkName)
+}
+
+func (c CompImpl) BuildImage(ctx context.Context, n *compute.Node) (string, error) {
+	if n.Context == nil {
+		return "", fmt.Errorf("node %s has no build context", n.Name)
+	}
+	if err := c.CtrlShim.buildImage(ctx, n); err != nil {
+		return "", err
+	}
+	return n.Image, nil
 }
 
 func (c CompImpl) CreateNode(ctx context.Context, n *compute.Node) (string, error) {
@@ -178,6 +201,14 @@ func (c CompImpl) RemoveNode(ctx context.Context, n *compute.Node) error {
 
 	n.Status = compute.Destroyed
 	return nil
+}
+
+func (c CompImpl) NodeStatus(ctx context.Context, n *compute.Node) (compute.Status, error) {
+	return c.CtrlShim.nodeStatus(ctx, n)
+}
+
+func (c CompImpl) WaitForExit(ctx context.Context, n *compute.Node) (int64, error) {
+	return c.CtrlShim.waitForExit(ctx, n)
 }
 
 func isECR(image string) bool {

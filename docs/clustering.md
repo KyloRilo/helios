@@ -1,6 +1,6 @@
 # Clustering & Infrastructure
 
-Distributed systems layer: Proto.Actor clustering, Consul discovery, Raft consensus, deployment topology.
+Distributed systems layer: Proto.Actor clustering, Consul discovery and state persistence, Raft consensus, deployment topology.
 
 ---
 
@@ -8,36 +8,143 @@ Distributed systems layer: Proto.Actor clustering, Consul discovery, Raft consen
 
 **`pkg/controller/actor/actor.go`**
 
-Manages the Proto.Actor cluster. `ClusterConfig` defines the cluster name, host/port, Consul config, and a `SrvcGens` factory that produces `ActorService` implementations to register as cluster Kinds. All leaders must share the same `Name` so Consul groups them under one service for mutual discovery — `LeaderService` defaults this to `"helios"` via `LeaderConfig.ClusterName`. `ActorSysController` wraps the cluster instance and provides `Start()`, `Shutdown()`, `LogClusterEvents()`, and `LogMembers()`. Uses Consul as the cluster provider and distributed hash for identity lookup. No interface — concrete struct only.
+Manages the Proto.Actor cluster. `ClusterConfig` defines the cluster name, host/port, a `*consul.ConsulController` reference, `MetricsPort int` (defaults to 2222), `OTLPEndpoint string` (optional OTLP gRPC endpoint for telemetry export), and a `SrvcGens` factory that produces `ActorService` implementations to register as cluster Kinds. All leaders must share the same `Name` so Consul groups them under one service for mutual discovery — `LeaderService` defaults this to `"helios"` via `LeaderConfig.ClusterName`.
+
+`NewActorSysController` returns `(*ActorSysController, error)` — it initializes OpenTelemetry via `initOtel()` (`otel.go`), which creates a `MeterProvider` with both a Prometheus reader (serving on `MetricsPort`) and an optional OTLP metric exporter, plus a `TracerProvider` with OTLP trace export when `OTLPEndpoint` is set. The OpenTracing-to-OTel bridge (`go.opentelemetry.io/otel/bridge/opentracing`) maps Proto.Actor's native `opentracing-go` middleware to OTel spans. Actor Kinds are registered with `opentracing.TracingMiddleware()` as spawn middleware, which auto-propagates trace context through the actor hierarchy (sender injects, receiver extracts span context from message envelopes). The Consul cluster provider uses TTL-based health checks (3s TTL, 1s refresh) as the native health mechanism for the actor system. `Shutdown()` flushes and shuts down the TracerProvider before stopping the cluster. Methods: `Start()`, `Shutdown()`, `LogClusterEvents()`, `LogMembers()`.
 
 ## Consul Controller
 
 **`pkg/controller/consul/consul.go`**
 
-Thin wrapper around the HashiCorp Consul API client. `NewConsulController()` reads `CONSUL_HTTP_ADDR` from the environment and creates a client — calls `log.Fatalf` on failure (should return error). Provides `GetConfig()` and `GetServices()` (logs services but doesn't return them). No interface.
+Single owner of the Consul API client. `NewConsulController()` reads `CONSUL_HTTP_ADDR` from the environment and returns `(*ConsulController, error)`. All Consul capabilities are accessed through the controller — no external package should import `consul/api` to build clients (see [Design Principles](design.md#architecture-principles)).
+
+Capabilities exposed:
+- `IsAvailable()` — health-checks the Consul cluster
+- `StateStore()` — returns a `*ConsulStateStore` implementing `model.StateStore` backed by Consul KV
+- `CatalogServices()` — queries the Consul service catalog
+- `ClusterProviderConfig()` — provides config for the Proto.Actor cluster provider (used by `ActorSysController`)
+- `RegisterService(ServiceRegistration)` — registers a service with Consul including optional health checks and Connect sidecar proxy with upstream declarations
+- `DeregisterService(serviceID)` — removes a service from Consul's catalog
+- `ServiceHealth(serviceName)` — queries health entries for a named service
+- `EnsureIntention(src, dst, action)` — upserts a Connect service intention (allow/deny)
+- `SetBootstrapLock(cluster)` — writes `helios/bootstrap/{cluster}/lock` to Consul KV, signaling that bootstrap is in progress
+- `ReleaseBootstrapLock(cluster)` — deletes the bootstrap lock key, unblocking real leaders
+- `IsBootstrapLocked(cluster)` — checks whether the bootstrap lock key exists
+- `CASKey(key, value)` — compare-and-swap write that only succeeds if the key does not already exist (`ModifyIndex == 0`). Used for Raft bootstrap coordination among leaders.
+
+### Consul Service Registration
+
+**`pkg/controller/consul/service_registration.go`**
+
+Domain types for service registration that don't leak Consul API types across package boundaries:
+
+- `ServiceRegistration` — ID, Name, Address, Port, Tags, Meta, `Healthchecks []ServiceHealthcheck`, `Connect *ConnectConfig`
+- `ConnectConfig` — optional Connect sidecar proxy config with `Upstreams []Upstream`
+- `Upstream` — declares a service dependency: `DestinationName` and `LocalBindPort`
+- `ServiceHealthcheck` — supports all Consul `AgentServiceCheck` types: `HTTP`, `TCP`, `UDP`, `GRPC` (with `GRPCUseTLS`), `Args` (script), `DockerContainerID`+`Shell` (Docker exec). Also includes `Method`, `TLSSkipVerify`, `SuccessBeforePassing`, `FailuresBeforeCritical`, `DeregisterAfter`.
+- `ServiceHealthEntry` — read-only health status for a service instance (ServiceID, ServiceName, Address, Port, Status, Output)
+
+`RegisterService` converts domain types to Consul `AgentServiceRegistration` via `toAgentCheck()`. For a single check it uses `svc.Check`; for multiple it uses `svc.Checks` (Consul's plural field). When `Connect` is set, it registers a sidecar proxy with upstream declarations — this enables the Consul UI topology view to render service-to-service dependency graphs. `DeregisterService` removes by service ID. `ServiceHealth` returns parsed health entries from the Consul health API.
+
+### Consul KV State Store
+
+**`pkg/controller/consul/state_store.go`**, **`consul_state.go`**
+
+Implements `model.StateStore` using Consul KV for durable cluster/node state persistence. Key schema:
+
+```
+helios/clusters/{cluster}/state          → ClusterMeta (cluster name, network, manifest path)
+helios/clusters/{cluster}/nodes/{name}   → NodeState (name, container ID, status, dependencies)
+```
+
+Each node is stored as a separate key to stay well under Consul's 512KB value limit and to enable per-node reads/writes. `ConsulStateStore` bridges between the KV layer types (`ClusterMeta`, `NodeState`) and the domain types (`model.ClusterState`, `model.NodeState`).
+
+The `StateStore` (lower-level KV wrapper) is package-private — external code accesses it only through `ConsulController.StateStore()`.
 
 ## Raft Controller
 
 **`pkg/controller/raft/raft.go`**
 
-Handles Raft consensus for leader election. `InitRaftService(RaftConfig)` returns `(*RaftService, error)` — sets up BoltDB log/stable stores, file snapshots, and TCP transport on port 6330. All errors are returned, not panicked. Key methods: `IsLeader()`, `LeaderAddress()`, `AddVoter(id, address)`, `RemoveServer(id)`, `BootstrapCluster(servers)`. The FSM (`RaftServiceState`) is mutex-protected and supports snapshot/restore. Currently used for election only — FSM will track cluster state in a future phase. No interface.
+Handles Raft consensus for leader election. `InitRaftService(RaftConfig)` returns `(*RaftService, error)` — sets up BoltDB log/stable stores, file snapshots, and TCP transport on port 6330. All errors are returned, not panicked. Key methods: `IsLeader()`, `LeaderAddress()`, `AddVoter(id, address)`, `RemoveServer(id)`, `BootstrapCluster(servers)`. The FSM (`RaftServiceState`) is mutex-protected and supports snapshot/restore. Used for election only — Consul KV handles state persistence (see [State Store Decision](../CLAUDE.md) / Path A).
+
+**Raft bootstrap coordination:** Only one node should call `BootstrapCluster` with the full server list. With all leaders identical, they coordinate via Consul KV CAS: `LeaderService.WaitAndOrganize` attempts `CASKey("helios/bootstrap/{cluster}/raft-bootstrapped", nodeID)`. The first writer wins and calls `BootstrapCluster` with all peers. Losers skip — they are contacted by the winner via the Raft protocol and join as followers. On leader restart (key already exists), all nodes skip bootstrap since their Raft state is already established.
 
 **Port allocation:** Raft TCP transport uses port 6330; Proto.Actor remote uses port 6331. These must not overlap — the original single-port setup caused `bind: address already in use` panics.
 
+## State Persistence
+
+State flows through the `model.StateStore` interface, selected at the entry point:
+
+- **Consul KV** (primary) — used when `CONSUL_HTTP_ADDR` is set and the cluster is reachable
+- **File-based** (fallback) — writes JSON to `.helios/{cluster}.state.json` for local/offline development
+
+The CLI's `initStateStore()` probes Consul availability and falls back gracefully. See `pkg/model/state.go` for the interface definition and `FileStateStore` implementation.
+
 ## Storage Controller
 
-**`pkg/controller/storage/`** — fully commented out. Contains a planned `StorageService` interface and AWS S3 implementation as comments only.
+**`pkg/controller/storage/`** — fully commented out. Contains a planned `StorageService` interface and AWS S3 implementation as comments only. This was designed for object/blob storage, not key-value state — Consul KV now fills the state persistence role.
 
 ## Deployment Topology
 
-**QA cluster** (`bin/helios/qa.cluster.hcl`) defines the integration test topology: 3 Consul servers + 1 client, 3 Helios leaders. Brought up via `helios up`, which creates a `helios-qa` user-defined Docker network (enabling DNS between containers). Leaders mount per-node config from `bin/config/leader-{1,2,3}.hcl` and the Docker socket (`/var/run/docker.sock`). Leader-1 bootstraps the Raft cluster with peers 2 and 3. Consul configs live in `bin/consul/` (datacenter `dc1`, retry-join across all 3 servers). The legacy `docker-compose.yml` has been removed — all orchestration is handled by the CLI.
+**Local-dev cluster** (`bin/helios/local-dev.cluster.hcl`) defines the local development topology: 1 Vault + 1 OTel Collector + 3 Consul servers + 3 Helios leaders + 2 Workers (10 services). All helios containers (bootstrap, leaders, workers) share a single `helios:local` Docker image built once from `bin/docker/leader.Dockerfile` — differentiation happens via entrypoints, config mounts, and environment variables.
+
+Brought up via `helios up`, which builds the `helios:local` image and starts an ephemeral `helios-bootstrap` container (distinct name/hostname from the real leaders). The bootstrap creates all infrastructure, registers services with Consul, sets Connect intentions, then exits. The CLI cleans up the ephemeral container afterward. All 3 leaders are defined in a single `dynamic "service"` block — they are identical. Each mounts its own config generated by the `leader_cfg` object block. Consul configs are generated by the `consul_cfg` object block (datacenter `dc1`, retry-join across `consul-1`, `consul-2`, `consul-3`, telemetry with Prometheus retention enabled). Worker configs are generated by the `worker_cfg` object block. No static config files exist — all configs are generated from the manifest at deploy time via HCL object blocks. The legacy `docker-compose.yml` has been removed — all orchestration is handled by the CLI.
+
+Each leader container runs an embedded Consul agent in client mode (via `leader-entrypoint.sh`) so it appears as its own Consul node. The entrypoint starts `consul agent` with `-node`, `-bind`, `-client`, `-grpc-port=8502`, `-retry-join`, waits for the agent to join, then execs the leader binary. Environment variables `CONSUL_RETRY_JOIN` and `CONSUL_NODE_NAME` are passed from the HCL config. This ensures Proto.Actor's TTL checks and the leader's HTTP healthcheck register under the correct node identity. The ephemeral bootstrap leader bypasses this entrypoint path — when `HELIOS_BOOTSTRAP=true`, the entrypoint immediately execs the leader binary without starting a Consul agent.
+
+Leaders expose three port ranges: `633x` (Raft), `634x` (Proto.Actor remote), `222x` (Prometheus metrics). Each leader has two Consul health checks: an HTTP check on the Prometheus endpoint (`http://localhost:2222/`) and a TTL check from Proto.Actor's consul cluster provider.
+
+The OTel Collector (`otel/opentelemetry-collector-contrib`) receives OTLP metrics and traces from leaders on `:4317` (gRPC) and `:4318` (HTTP), scrapes Consul Prometheus metrics from all 3 servers via `/v1/agent/metrics?format=prometheus` (authenticated with `consul_token`), re-exports all metrics via Prometheus on `:8889`, and logs trace data via the debug exporter. Config is generated by the `otel_cfg` object block in the manifest. Leaders depend on both the Consul servers and the collector.
+
+### Consul Connect (Service Mesh)
+
+Consul Connect is enabled on all servers (`"connect": {"enabled": true}` in server configs, gRPC on port 8502). With ACLs enabled (`default_policy: "deny"`), Connect intentions are enforced — service-to-service traffic is denied unless an explicit allow intention exists.
+
+#### Intention Security Model
+
+Intentions are configured once during bootstrap by `ensureIntentions(consulCtrl, clusterName)` — a package-level function in `leader.go` called after the Consul controller is initialized and the bootstrap lock is acquired. Individual leaders do not set intentions on startup. Three intentions are created, evaluated most-specific-first by Consul's precedence rules:
+
+| Precedence | Source | Destination | Action | Purpose |
+|---|---|---|---|---|
+| 8 | `*` | `helios` | deny | No external service can reach helios — blocks customer-deployed workloads |
+| 6 | `helios` | `*` | allow | Helios can observe and manage all services in the cluster |
+| 5 | `*` | `*` | deny | Default deny — nothing communicates unless explicitly allowed |
+
+This means customer services deployed later into the mesh can talk to each other only if helios creates explicit allow intentions for them, but they can never initiate connections to helios infrastructure. Helios retains full outbound access for observability and workload management.
+
+#### Service Registration
+
+All Consul service registrations are config-driven. When the bootstrap (or any CoreService lifecycle operation) creates and starts a node, `CoreService.registerNode` calls `RegistrationFromService(svc, node, clusterName)` to build a `ServiceRegistration` from the HService config — hostname as address, healthchecks from HCL blocks, cluster name as metadata. No hardcoded service names or magic strings. Infra services (consul, vault, otel) created before Consul is available are retroactively registered once the Consul controller is initialized. Leaders no longer self-register — `registerSelf`, `registerUpstreamServices`, and `ensureIntentions` have been removed from `LeaderService`.
+
+The QA cluster dogfoods healthchecks: Consul servers have an HTTP check against `/v1/status/leader`, Helios leaders have an HTTP check against the Proto.Actor Prometheus endpoint (`http://localhost:2222/`), the OTel Collector has an HTTP check on its health extension (`http://localhost:13133/`), and Vault has an HTTP check on `/v1/sys/health`. All service types set `restart = "always"` for automatic recovery.
+
+## Vault (Secrets Management)
+
+**`pkg/controller/vault/vault.go`**
+
+Single owner of the Vault API client. `NewVaultController(addr, token)` creates a client configured with the given address and token (falls back to `VAULT_ADDR`/`VAULT_TOKEN` env vars). Capabilities: `IsAvailable()` (health check — initialized and unsealed), `ReadSecret(path)` (reads KV v2 data, unwraps the nested `data` envelope), `WriteSecret(path, data)` (writes KV v2 with `data` wrapper).
+
+In the QA cluster, Vault runs in dev mode (`server -dev`) with an in-memory backend — no manual unseal required. The dev root token is set via `VAULT_DEV_ROOT_TOKEN_ID=helios-root-token` for deterministic access during development. Vault listens on `:8200` (exposed to the host).
+
+### Consul ACL Token Flow
+
+Consul servers have ACLs enabled (`default_policy: "deny"`, `enable_token_persistence: true`). The `initial_management` token (`00000000-0000-0000-0000-000000000001`) is set in all server configs and used as the agent token for both servers and embedded client agents.
+
+The token flow on startup:
+1. Leader entrypoint starts the embedded consul agent with an ACL config referencing the management token
+2. After consul joins, the entrypoint writes the token to Vault at `secret/data/helios/consul` (idempotent)
+3. The leader Go binary connects to Vault via `VaultController`, reads the token from `secret/data/helios/consul`
+4. `ConsulController.SetToken()` reconfigures the Consul API client with the retrieved token
+5. All subsequent Consul operations (service registration, intentions, KV, health queries) use the authenticated client
+
+`LeaderConfig` has `vault_addr` and `vault_token` HCL fields. The QA cluster passes `VAULT_ADDR` and `VAULT_TOKEN` as container env vars for the entrypoint, and sets the HCL fields for the leader binary.
 
 ## Dockerfiles
 
-**`bin/docker/`** contains three Dockerfiles (Go 1.24.2 base):
+**`bin/docker/`** contains three Dockerfiles (Go 1.26.0 base):
 
-- **leader.Dockerfile** — builds `cmd/leader`, creates empty Docker config for SDK init, exposes 6330 (Raft) and 6331 (Proto.Actor)
-- **worker.Dockerfile** — builds `cmd/worker` (produces empty binary)
+- **leader.Dockerfile** — the canonical `helios:local` image. Multi-stage build copying `consul` binary from `hashicorp/consul:latest`, builds both `cmd/leader` and `cmd/worker`, copies both entrypoint scripts. Used for bootstrap, leader, and worker containers — differentiated by entrypoint and config mounts. Exposes 6330 (Raft), 6331 (Proto.Actor), 8301 (Consul Serf LAN), 8500 (Consul HTTP), 2222 (Prometheus metrics)
+- **worker.Dockerfile** — standalone worker build (Go 1.26.0), used for isolated worker-only images if needed
 - **api.dockerfile** — **broken**: references `cmd/api/` which doesn't exist
 
 ## Proto Definition
@@ -46,8 +153,7 @@ Handles Raft consensus for leader election. `InitRaftService(RaftConfig)` return
 
 ## Known Issues
 
-- No interfaces for actor/consul/raft controllers — prevents mocking and testing
-- No test coverage for any clustering controller
-- Consul controller uses `log.Fatalf` instead of returning errors
+- No interfaces for actor/raft controllers — prevents mocking and testing
+- No test coverage for actor or raft controllers
 - Storage controller fully dormant (all commented out)
 - `api.dockerfile` references nonexistent `cmd/api/`

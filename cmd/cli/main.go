@@ -4,14 +4,23 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
+	pb "github.com/KyloRilo/helios/pkg/api/proto"
+	actorCtrl "github.com/KyloRilo/helios/pkg/controller/actor"
 	compCtrl "github.com/KyloRilo/helios/pkg/controller/compute"
+	"github.com/KyloRilo/helios/pkg/controller/consul"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/model/eval"
 	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/KyloRilo/helios/pkg/service/core"
+	"github.com/asynkron/protoactor-go/cluster"
+	"github.com/zclconf/go-cty/cty"
 )
 
 const usage = `helios - AI-first Docker/compute orchestrator
@@ -23,8 +32,20 @@ Commands:
   validate <manifest>           Validate a cluster manifest file
   plan <current> <desired>      Show execution plan between two manifests
   graph <manifest>              Show the service dependency graph
-  up <manifest>                 Create and start a cluster
+  up <bootstrap-manifest>       Bootstrap the helios cluster infrastructure
   down <manifest>               Stop and teardown a running cluster
+  apply <manifest>              Submit a workload manifest to a running cluster
+  status <manifest>             Show cluster status via the leader
+
+Variable Options (apply to all commands that read manifests):
+  -var 'key=value'              Set a variable value (can be repeated)
+  -var-file <path>              Load variable values from an .hevars file (can be repeated)
+
+Variables are also loaded from:
+  - *.auto.hevars files in the manifest directory (alphabetical order)
+  - HE_VAR_<name> environment variables (name is lowercased)
+
+Precedence (highest to lowest): -var flag, HE_VAR_ env, -var-file, *.auto.hevars, default
 `
 
 func main() {
@@ -36,18 +57,24 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 
+	varFlags, varFileFlags, remaining := parseVarFlags(args)
+
 	var err error
 	switch cmd {
 	case "validate":
-		err = runValidate(args)
+		err = runValidate(remaining, varFlags, varFileFlags)
 	case "plan":
-		err = runPlan(args)
+		err = runPlan(remaining, varFlags, varFileFlags)
 	case "graph":
-		err = runGraph(args)
+		err = runGraph(remaining, varFlags, varFileFlags)
 	case "up":
-		err = runUp(args)
+		err = runUp(remaining, varFlags, varFileFlags)
 	case "down":
-		err = runDown(args)
+		err = runDown(remaining, varFlags, varFileFlags)
+	case "apply":
+		err = runApply(remaining, varFlags, varFileFlags)
+	case "status":
+		err = runStatus(remaining, varFlags, varFileFlags)
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return
@@ -63,8 +90,73 @@ func main() {
 	}
 }
 
-func loadManifest(path string) (*model.HManifest, error) {
-	manifest, err := model.ReadManifestFile(path)
+func parseVarFlags(args []string) (vars []string, varFiles []string, remaining []string) {
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "-var" && i+1 < len(args):
+			vars = append(vars, args[i+1])
+			i++
+		case strings.HasPrefix(args[i], "-var="):
+			vars = append(vars, strings.TrimPrefix(args[i], "-var="))
+		case args[i] == "-var-file" && i+1 < len(args):
+			varFiles = append(varFiles, args[i+1])
+			i++
+		case strings.HasPrefix(args[i], "-var-file="):
+			varFiles = append(varFiles, strings.TrimPrefix(args[i], "-var-file="))
+		default:
+			remaining = append(remaining, args[i])
+		}
+	}
+	return
+}
+
+func buildOverrides(manifestPath string, varFlags []string, varFileFlags []string) ([]map[string]cty.Value, error) {
+	var layers []map[string]cty.Value
+
+	autoFiles, _ := filepath.Glob(filepath.Join(filepath.Dir(manifestPath), "*.auto.hevars"))
+	sort.Strings(autoFiles)
+	for _, f := range autoFiles {
+		vals, err := eval.LoadVarFile(f)
+		if err != nil {
+			return nil, err
+		}
+		layers = append(layers, vals)
+	}
+
+	for _, f := range varFileFlags {
+		vals, err := eval.LoadVarFile(f)
+		if err != nil {
+			return nil, err
+		}
+		layers = append(layers, vals)
+	}
+
+	envVars := eval.CollectEnvVars()
+	if len(envVars) > 0 {
+		layers = append(layers, envVars)
+	}
+
+	if len(varFlags) > 0 {
+		cliVars := map[string]cty.Value{}
+		for _, v := range varFlags {
+			k, val, ok := strings.Cut(v, "=")
+			if !ok {
+				return nil, fmt.Errorf("invalid -var format %q, expected key=value", v)
+			}
+			cliVars[k] = cty.StringVal(val)
+		}
+		layers = append(layers, cliVars)
+	}
+
+	return layers, nil
+}
+
+func loadManifest(path string, varFlags []string, varFileFlags []string) (*model.HManifest, error) {
+	overrides, err := buildOverrides(path, varFlags, varFileFlags)
+	if err != nil {
+		return nil, fmt.Errorf("loading variables: %w", err)
+	}
+	manifest, err := model.ReadManifestFile(path, overrides...)
 	if err != nil {
 		return nil, fmt.Errorf("reading manifest %s: %w", path, err)
 	}
@@ -81,12 +173,12 @@ func clusterFromManifest(manifest *model.HManifest) (*model.HCluster, error) {
 	return &manifest.Clusters[0], nil
 }
 
-func runValidate(args []string) error {
+func runValidate(args []string, varFlags []string, varFileFlags []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: helios validate <manifest>")
 	}
 
-	manifest, err := loadManifest(args[0])
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return err
 	}
@@ -122,12 +214,12 @@ func runValidate(args []string) error {
 	return nil
 }
 
-func runGraph(args []string) error {
+func runGraph(args []string, varFlags []string, varFileFlags []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: helios graph <manifest>")
 	}
 
-	manifest, err := loadManifest(args[0])
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return err
 	}
@@ -201,12 +293,12 @@ func buildClusterGraph(cluster *model.HCluster) (*graph.ClusterGraph, error) {
 	return graph.NewClusterGraph(topo, nodes)
 }
 
-func runPlan(args []string) error {
+func runPlan(args []string, varFlags []string, varFileFlags []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: helios plan <current-manifest> <desired-manifest>")
 	}
 
-	currentManifest, err := loadManifest(args[0])
+	currentManifest, err := loadManifest(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return fmt.Errorf("current: %w", err)
 	}
@@ -215,7 +307,7 @@ func runPlan(args []string) error {
 		return fmt.Errorf("current: %w", err)
 	}
 
-	desiredManifest, err := loadManifest(args[1])
+	desiredManifest, err := loadManifest(args[1], varFlags, varFileFlags)
 	if err != nil {
 		return fmt.Errorf("desired: %w", err)
 	}
@@ -237,7 +329,7 @@ func runPlan(args []string) error {
 			Image:      svc.Image,
 			Command:    svc.Command,
 			Entrypoint: svc.Entrypoint,
-			Restart:    svc.Restart,
+			Restart:    compute.RestartPolicy(svc.Restart),
 			Replicas:   svc.Replicas,
 			DependsOn:  svc.DependsOn,
 		}
@@ -272,93 +364,160 @@ func runPlan(args []string) error {
 	return nil
 }
 
-func newCoreService(cluster *model.HCluster) (core.CoreService, error) {
+type cliRegistrar struct {
+	ctrl *consul.ConsulController
+}
+
+func (a *cliRegistrar) RegisterService(reg core.ServiceRegistration) error {
+	cr := consul.ServiceRegistration{
+		ID:      reg.ID,
+		Name:    reg.Name,
+		Address: reg.Address,
+		Port:    reg.Port,
+		Tags:    reg.Tags,
+		Meta:    reg.Meta,
+	}
+	for _, hc := range reg.Healthchecks {
+		cr.Healthchecks = append(cr.Healthchecks, consul.ServiceHealthcheck{
+			Name:                   hc.Name,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			Args:                   hc.Args,
+			DockerContainerID:      hc.DockerContainerID,
+			Shell:                  hc.Shell,
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
+		})
+	}
+	if reg.Connect != nil {
+		cc := &consul.ConnectConfig{}
+		for _, u := range reg.Connect.Upstreams {
+			cc.Upstreams = append(cc.Upstreams, consul.Upstream{
+				DestinationName: u.DestinationName,
+				LocalBindPort:   u.LocalBindPort,
+			})
+		}
+		cr.Connect = cc
+	}
+	return a.ctrl.RegisterService(cr)
+}
+
+func (a *cliRegistrar) DeregisterService(serviceID string) error {
+	return a.ctrl.DeregisterService(serviceID)
+}
+
+func initConsul() *consul.ConsulController {
+	cc, err := consul.NewConsulController()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: consul unavailable (%s)\n", err)
+		return nil
+	}
+	if !cc.IsAvailable() {
+		fmt.Fprintf(os.Stderr, "warning: consul unreachable\n")
+		return nil
+	}
+	return cc
+}
+
+func newCoreService(cluster *model.HCluster, cc *consul.ConsulController) (core.CoreService, error) {
 	ctx := context.Background()
 	cs := core.NewCoreService(ctx, core.CoreArgs{
 		Conf:       cluster,
 		ScalerArgs: compCtrl.ControllerArgs{},
 	})
+	if cc != nil {
+		cs.SetRegistrar(&cliRegistrar{ctrl: cc})
+	}
 	return cs, nil
 }
 
-func saveState(state *model.ClusterState, nodes []*compute.Node) {
+func initStateStore(cc *consul.ConsulController) model.StateStore {
+	if cc == nil {
+		fmt.Fprintf(os.Stderr, "warning: no consul, falling back to file state\n")
+		return model.NewFileStateStore()
+	}
+	return cc.StateStore()
+}
+
+func saveState(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) {
 	state.UpdateNodes(nodes)
-	if err := state.Save(); err != nil {
+	if err := store.Save(state); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: failed to save state: %s\n", err)
 	}
 }
 
-func runUp(args []string) error {
+func cleanObjectTmpDir() {
+	os.RemoveAll(filepath.Join(".helios", "tmp"))
+}
+
+func runUp(args []string, varFlags []string, varFileFlags []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: helios up <manifest>")
+		return fmt.Errorf("usage: helios up <bootstrap-manifest>")
 	}
 
-	manifest, err := loadManifest(args[0])
+	cleanObjectTmpDir()
+
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return err
 	}
 
 	cluster, err := clusterFromManifest(manifest)
-	if err != nil {
-		return err
-	}
-
-	if _, err := model.LoadState(cluster.Name); err == nil {
-		return fmt.Errorf("cluster %q already has state — run 'helios down %s' first", cluster.Name, args[0])
-	}
-
-	cs, err := newCoreService(cluster)
 	if err != nil {
 		return err
 	}
 
 	ctx := context.Background()
+	cc := initConsul()
 
-	state := &model.ClusterState{
-		Cluster:  cluster.Name,
-		Network:  "helios-" + cluster.Name,
-		Manifest: args[0],
+	cs, err := newCoreService(cluster, cc)
+	if err != nil {
+		return err
 	}
 
-	fmt.Printf("Creating cluster %q...\n", cluster.Name)
-	createErr := cs.CreateCluster(ctx)
-	if cs.GetNodes() != nil {
-		saveState(state, cs.GetNodes())
-	}
-	if createErr != nil {
-		return fmt.Errorf("creating cluster: %w", createErr)
+	fmt.Printf("Creating bootstrap cluster %q...\n", cluster.Name)
+	if err := cs.CreateCluster(ctx); err != nil {
+		return fmt.Errorf("creating bootstrap cluster: %w", err)
 	}
 
-	fmt.Printf("Starting cluster %q...\n", cluster.Name)
-	startErr := cs.StartCluster(ctx)
-	saveState(state, cs.GetNodes())
-	if startErr != nil {
-		return fmt.Errorf("starting cluster: %w", startErr)
+	fmt.Printf("Starting bootstrap cluster %q...\n", cluster.Name)
+	if err := cs.StartCluster(ctx); err != nil {
+		return fmt.Errorf("starting bootstrap cluster: %w", err)
 	}
 
-	nodes := cs.GetNodes()
-	fmt.Printf("Cluster %q is up (%d nodes)\n", cluster.Name, len(nodes))
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NODE\tID\tSTATUS")
-	for _, n := range nodes {
-		id := n.Id
-		if len(id) > 12 {
-			id = id[:12]
-		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", n.Name, id, n.Status)
+	bootstrapName := cluster.Services[0].Name
+	fmt.Printf("Waiting for %s to complete...\n", bootstrapName)
+	exitCode, err := cs.WaitForNodeExit(ctx, bootstrapName)
+	if err != nil {
+		return fmt.Errorf("waiting for bootstrap: %w", err)
 	}
-	w.Flush()
+	if exitCode != 0 {
+		return fmt.Errorf("bootstrap exited with code %d — check logs: docker logs %s", exitCode, bootstrapName)
+	}
 
+	fmt.Printf("Bootstrap complete. Tearing down ephemeral cluster...\n")
+	if err := cs.TeardownCluster(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: bootstrap teardown: %s\n", err)
+	}
+
+	fmt.Printf("Cluster is running.\n")
 	return nil
 }
 
-func runDown(args []string) error {
+func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("usage: helios down <manifest>")
 	}
 
-	manifest, err := loadManifest(args[0])
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return err
 	}
@@ -368,7 +527,10 @@ func runDown(args []string) error {
 		return err
 	}
 
-	state, err := model.LoadState(cluster.Name)
+	cc := initConsul()
+	store := initStateStore(cc)
+
+	state, err := store.Load(cluster.Name)
 	if err != nil {
 		return fmt.Errorf("no state found for cluster %q — nothing to tear down", cluster.Name)
 	}
@@ -395,7 +557,7 @@ func runDown(args []string) error {
 		return fmt.Errorf("rebuilding graph from state: %w", err)
 	}
 
-	cs, err := newCoreService(cluster)
+	cs, err := newCoreService(cluster, cc)
 	if err != nil {
 		return err
 	}
@@ -407,18 +569,185 @@ func runDown(args []string) error {
 	if err := cs.StopCluster(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "warning during stop: %s\n", err)
 	}
-	saveState(state, cs.GetNodes())
+	saveState(store, state, cs.GetNodes())
 
 	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
 	if err := cs.TeardownCluster(ctx); err != nil {
-		saveState(state, cs.GetNodes())
+		saveState(store, state, cs.GetNodes())
 		return fmt.Errorf("tearing down cluster: %w", err)
 	}
 
-	if err := model.RemoveState(cluster.Name); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to remove state file: %s\n", err)
+	if err := store.Remove(cluster.Name); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to remove state: %s\n", err)
 	}
 
+	cleanObjectTmpDir()
+
 	fmt.Printf("Cluster %q is down\n", cluster.Name)
+	return nil
+}
+
+func initClusterClient(cc *consul.ConsulController, clusterName string) (*actorCtrl.ActorSysController, error) {
+	if cc == nil {
+		return nil, fmt.Errorf("consul not available — cannot connect to cluster")
+	}
+
+	client, err := actorCtrl.NewActorClientController(&actorCtrl.ClientConfig{
+		Consul: cc,
+		Name:   clusterName,
+		Host:   "127.0.0.1",
+		Port:   0,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("creating cluster client: %w", err)
+	}
+	client.StartClient()
+	time.Sleep(2 * time.Second)
+	return client, nil
+}
+
+func leaderRequest(client *actorCtrl.ActorSysController, clusterName string, msg interface{}) (interface{}, error) {
+	return client.Request(clusterName, "Leader", msg, cluster.WithTimeout(10*time.Second))
+}
+
+func runStatus(args []string, varFlags []string, varFileFlags []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: helios status <manifest>")
+	}
+
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	if err != nil {
+		return err
+	}
+
+	clstr, err := clusterFromManifest(manifest)
+	if err != nil {
+		return err
+	}
+
+	cc, err := requireConsul()
+	if err != nil {
+		return err
+	}
+	client, err := initClusterClient(cc, clstr.Name)
+	if err != nil {
+		return err
+	}
+	defer client.Shutdown()
+
+	resp, err := leaderRequest(client, clstr.Name, &pb.ClusterStatusRequest{})
+	if err != nil {
+		return fmt.Errorf("requesting cluster status: %w", err)
+	}
+
+	status, ok := resp.(*pb.ClusterStatusResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp)
+	}
+
+	fmt.Printf("Cluster: %s\n", status.ClusterName)
+	fmt.Printf("Network: %s\n", status.Network)
+	fmt.Printf("Nodes:   %d\n\n", len(status.Nodes))
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "NODE\tID\tSTATUS")
+	for _, n := range status.Nodes {
+		id := n.Id
+		if len(id) > 12 {
+			id = id[:12]
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\n", n.Name, id, n.Status)
+	}
+	w.Flush()
+
+	return nil
+}
+
+func requireConsul() (*consul.ConsulController, error) {
+	cc, err := consul.NewConsulController()
+	if err != nil {
+		return nil, fmt.Errorf("consul unavailable: %w", err)
+	}
+	if !cc.IsAvailable() {
+		return nil, fmt.Errorf("consul unreachable — is the helios cluster running?")
+	}
+	return cc, nil
+}
+
+func runApply(args []string, varFlags []string, varFileFlags []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: helios apply <manifest>")
+	}
+
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	if err != nil {
+		return err
+	}
+
+	desired, err := clusterFromManifest(manifest)
+	if err != nil {
+		return err
+	}
+
+	cc, err := requireConsul()
+	if err != nil {
+		return err
+	}
+
+	client, err := initClusterClient(cc, desired.Name)
+	if err != nil {
+		return err
+	}
+	defer client.Shutdown()
+
+	absPath, err := filepath.Abs(args[0])
+	if err != nil {
+		return err
+	}
+
+	planResp, err := leaderRequest(client, desired.Name, &pb.PlanUpdateRequest{ManifestPath: absPath})
+	if err != nil {
+		return fmt.Errorf("requesting plan: %w", err)
+	}
+
+	plan, ok := planResp.(*pb.PlanUpdateResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", planResp)
+	}
+
+	if !plan.HasChanges {
+		fmt.Println("No changes detected. Cluster is up to date.")
+		return nil
+	}
+
+	fmt.Printf("Plan: %s\n\n", plan.Summary)
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "LEVEL\tSERVICE\tOP\tREASON")
+	for _, action := range plan.Actions {
+		reason := action.Reason
+		if reason == "" {
+			reason = "-"
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", action.Level, action.Name, action.Op, reason)
+	}
+	w.Flush()
+
+	fmt.Printf("\nApplying changes to cluster %q...\n", desired.Name)
+	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{ManifestPath: absPath})
+	if err != nil {
+		return fmt.Errorf("applying plan: %w", err)
+	}
+
+	result, ok := applyResp.(*pb.OperationResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", applyResp)
+	}
+
+	if !result.Success {
+		return fmt.Errorf("apply failed: %s", result.Error)
+	}
+
+	fmt.Printf("Cluster %q updated successfully\n", desired.Name)
 	return nil
 }
