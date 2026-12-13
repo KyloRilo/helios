@@ -47,7 +47,7 @@ go test ./pkg/... ./cmd/...
 
 ## Composition-root failure tests
 
-CLI and leader startup depend on `provider.RegistryFactory` rather than calling `NewDefaultRegistry` directly. Tests replace the factory to prove that provider initialization failure is wrapped with the `provider registry initialization` phase and prevents `CoreService`/`LeaderService` construction in both leader modes. A subprocess test also verifies that `helios up` exits non-zero on registry failure.
+CLI and leader startup depend on `provider.RegistryFactory` rather than calling `NewDefaultRegistry` directly. Tests replace the factory to prove that provider initialization failure is wrapped with the `provider registry initialization` phase and prevents `CoreService`/`LeaderService` construction in both leader modes. A subprocess test also verifies that `helios up` exits non-zero on registry failure. Provider initialization errors preserve `Unwrap` for `errors.Is`/`errors.As`, while the display string redacts common secret assignments and AWS access key IDs before reaching the CLI or logs.
 
 ## Testing Patterns
 

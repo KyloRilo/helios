@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
 
 	"github.com/KyloRilo/helios/pkg/infra"
 	dockerprovider "github.com/KyloRilo/helios/pkg/provider/docker"
@@ -27,19 +28,42 @@ func NewRegistry(providers ...infra.Provider) (*infra.Registry, error) {
 // requiring a live Docker daemon.
 type RegistryFactory func(ctx context.Context) (*infra.Registry, error)
 
+var secretPattern = regexp.MustCompile(`(?i)(secret|token|password|passwd|api[_-]?key|access[_-]?key(?:[_-]?id)?|session[_-]?token)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
+var awsAccessKeyPattern = regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`)
+
+// safeError keeps the original error available to errors.Is/errors.As while
+// redacting common secret assignments from the text emitted to logs and CLIs.
+type safeError struct {
+	err error
+}
+
+func (e *safeError) Error() string {
+	msg := secretPattern.ReplaceAllString(e.err.Error(), "$1$2[REDACTED]")
+	return awsAccessKeyPattern.ReplaceAllString(msg, "[REDACTED]")
+}
+
+func (e *safeError) Unwrap() error { return e.err }
+
+func sanitizeProviderError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &safeError{err: err}
+}
+
 // NewRegistryFromFactory invokes a RegistryFactory and guarantees a non-nil
 // registry on success. A nil factory or a nil registry is treated as an
 // initialization failure so composition roots fail closed.
 func NewRegistryFromFactory(ctx context.Context, factory RegistryFactory) (*infra.Registry, error) {
 	if factory == nil {
-		return nil, fmt.Errorf("provider registry initialization: nil factory")
+		return nil, fmt.Errorf("provider registry initialization: no registry factory configured")
 	}
 	registry, err := factory(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("provider registry initialization: %w", err)
+		return nil, fmt.Errorf("provider registry initialization: %w", sanitizeProviderError(err))
 	}
 	if registry == nil {
-		return nil, fmt.Errorf("provider registry initialization: factory returned nil registry")
+		return nil, fmt.Errorf("provider registry initialization: factory returned nil registry without error")
 	}
 	return registry, nil
 }
