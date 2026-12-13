@@ -287,9 +287,16 @@ func (e *PlanExecutor) executeAction(
 	}
 
 	node := &compute.Node{
-		Name:         action.ResourceName,
+		Name:         action.ResourceID.Name,
 		ResourceType: action.ResourceType,
 		Status:       compute.Ready,
+		Scope:        action.ResourceID.Scope,
+	}
+	if node.Name == "" {
+		node.Name = action.ResourceID.Name
+	}
+	if node.Name == "" {
+		node.Name = action.ResourceName
 	}
 
 	rs := clusterState.ResourceByName(action.ResourceName)

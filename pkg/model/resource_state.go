@@ -57,9 +57,9 @@ func IsValidResourceTransition(from, to ResourceStatus) bool {
 
 // OperationRef is a lightweight reference to an operation that last touched a resource.
 type OperationRef struct {
-	OperationID string `json:"operation_id"`
-	Type        OpType `json:"type"`
-	Revision    string `json:"revision,omitempty"`
+	OperationID string    `json:"operation_id"`
+	Type        OpType    `json:"type"`
+	Revision    string    `json:"revision,omitempty"`
 	Timestamp   time.Time `json:"timestamp"`
 }
 
@@ -71,8 +71,8 @@ type ResourceState struct {
 	ProviderID   string               `json:"provider_id,omitempty"`
 	ResourceType compute.ResourceType `json:"resource_type,omitempty"`
 
-	Status       ResourceStatus `json:"status"`
-	DesiredRev   string         `json:"desired_rev,omitempty"`
+	Status     ResourceStatus `json:"status"`
+	DesiredRev string         `json:"desired_rev,omitempty"`
 
 	// Managed indicates whether Helios created and owns this resource.
 	// true = Helios-managed (safe to delete when removed from desired state).
@@ -167,21 +167,33 @@ type ClusterResourceState struct {
 	UpdatedAt   time.Time       `json:"updated_at"`
 }
 
-// ResourceByName returns the state for a named resource, or nil if not found.
+// ResourceByName returns the state for a canonical resource key, or nil if
+// not found. For compatibility, an unambiguous bare name is also accepted.
 func (crs *ClusterResourceState) ResourceByName(name string) *ResourceState {
 	for i := range crs.Resources {
-		if crs.Resources[i].ID.Name == name {
+		if crs.Resources[i].ID.Key() == name {
 			return &crs.Resources[i]
 		}
 	}
-	return nil
+	var match *ResourceState
+	for i := range crs.Resources {
+		rs := &crs.Resources[i]
+		if rs.ID.Name != name {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = rs
+	}
+	return match
 }
 
-// ResourceMap returns resources indexed by name.
+// ResourceMap returns resources indexed by canonical scoped key.
 func (crs *ClusterResourceState) ResourceMap() map[string]*ResourceState {
 	m := make(map[string]*ResourceState, len(crs.Resources))
 	for i := range crs.Resources {
-		m[crs.Resources[i].ID.Name] = &crs.Resources[i]
+		m[crs.Resources[i].ID.Key()] = &crs.Resources[i]
 	}
 	return m
 }
@@ -209,10 +221,10 @@ func (crs *ClusterResourceState) FailedResources() []*ResourceState {
 }
 
 // UpsertResource adds or updates a resource in the cluster state.
-// If a resource with the same name exists, it is replaced.
+// If a resource with the same canonical scoped key exists, it is replaced.
 func (crs *ClusterResourceState) UpsertResource(rs ResourceState) {
 	for i := range crs.Resources {
-		if crs.Resources[i].ID.Name == rs.ID.Name {
+		if crs.Resources[i].ID.Key() == rs.ID.Key() {
 			crs.Resources[i] = rs
 			crs.UpdatedAt = time.Now().UTC()
 			return

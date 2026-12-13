@@ -18,6 +18,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/eval"
 	"github.com/KyloRilo/helios/pkg/model/graph"
+	"github.com/KyloRilo/helios/pkg/provider"
 	awsprov "github.com/KyloRilo/helios/pkg/provider/aws"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	"github.com/asynkron/protoactor-go/cluster"
@@ -463,8 +464,13 @@ func initConsul() *consul.ConsulController {
 
 func newCoreService(cluster *model.HCluster, cc *consul.ConsulController) (core.CoreService, error) {
 	ctx := context.Background()
+	registry, err := provider.NewDefaultRegistry(ctx)
+	if err != nil {
+		return core.CoreService{}, err
+	}
 	cs := core.NewCoreService(ctx, core.CoreArgs{
-		Conf: cluster,
+		Conf:     cluster,
+		Registry: registry,
 	})
 	if cc != nil {
 		cs.SetRegistrar(&cliRegistrar{ctrl: cc})

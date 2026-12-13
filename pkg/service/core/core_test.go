@@ -469,7 +469,7 @@ func TestHealthMonitorCircuitBreaker(t *testing.T) {
 }
 
 func TestHealthMonitorResetRestarts(t *testing.T) {
-	svc, _ := initRunningCluster(t)
+	svc, tp := initRunningCluster(t)
 	svc.SetHealthQuerier(&healthQuerierStub{
 		unhealthy: map[string]bool{"api": true},
 	})
@@ -480,15 +480,12 @@ func TestHealthMonitorResetRestarts(t *testing.T) {
 		hm.check(t.Context())
 	}
 
+	generationBeforeReset := tp.Generation("api")
+
 	hm.ResetRestarts("api")
-
-	apiRS := svc.ResourceState().ResourceByName("api")
-	currentID := apiRS.ProviderID
-
 	hm.check(t.Context())
 
-	apiRS = svc.ResourceState().ResourceByName("api")
-	if apiRS.ProviderID == currentID {
+	if tp.Generation("api") <= generationBeforeReset {
 		t.Error("expected restart to succeed after ResetRestarts")
 	}
 }
@@ -509,17 +506,15 @@ func TestHealthMonitorPersistsStateAfterRestart(t *testing.T) {
 }
 
 func TestHealthMonitorWarningStatusTriggersRestart(t *testing.T) {
-	svc, _ := initRunningCluster(t)
+	svc, tp := initRunningCluster(t)
 	svc.SetHealthQuerier(&warningQuerierStub{})
 
-	apiRS := svc.ResourceState().ResourceByName("api")
-	origID := apiRS.ProviderID
+	generationBefore := tp.Generation("api")
 
 	hm := NewHealthMonitor(svc, 50*time.Millisecond)
 	hm.check(t.Context())
 
-	apiRS = svc.ResourceState().ResourceByName("api")
-	if apiRS.ProviderID == origID {
+	if tp.Generation("api") <= generationBefore {
 		t.Error("expected warning status to trigger restart")
 	}
 }

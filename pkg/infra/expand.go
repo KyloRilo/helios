@@ -78,14 +78,32 @@ func ExpandServices(state *model.DesiredState, registry *ExpanderRegistry) (*mod
 		}
 
 		for _, node := range nodes {
-			expandedResources = append(expandedResources, desiredResourceFromNode(state.ClusterID, node))
+			expandedResources = append(expandedResources, desiredResourceFromNode(state.ClusterName, node))
 		}
 	}
 
 	expandedResources = append(expandedResources, passthrough...)
 
+	// Service-level expansion should preserve the service's identity. A
+	// top-level construct named after the service must not add a redundant
+	// scope segment (e.g. web -> prod/web/web). Child constructs keep their
+	// scopes so same-named resources in separate constructs remain distinct.
+	serviceScopes := make(map[string]bool)
+	for _, resource := range state.Resources {
+		serviceScopes[state.ClusterName+"/"+resource.ID.Name] = true
+	}
+	for i := range expandedResources {
+		id := &expandedResources[i].ID
+		if id.Scope == "" {
+			continue
+		}
+		if serviceScopes[id.Scope] {
+			id.Scope = ""
+		}
+	}
+
 	sort.Slice(expandedResources, func(i, j int) bool {
-		return expandedResources[i].ID.Name < expandedResources[j].ID.Name
+		return expandedResources[i].ID.Key() < expandedResources[j].ID.Key()
 	})
 
 	return &model.DesiredState{
@@ -104,35 +122,72 @@ func desiredResourceFromNode(clusterID string, node *compute.Node) model.Desired
 			Name:    node.Name,
 			Scope:   node.Scope,
 		},
+		Provider:     providerForExpandedNode(node),
 		ResourceType: node.ResourceType,
 		DependsOn:    node.DependsOn,
 		Properties:   node.Properties,
 	}
 
-	if node.Image != "" || node.Cmd != "" || node.Hostname != "" {
-		r.Service = model.ServiceSpec{
-			Image:      node.Image,
-			Command:    node.Cmd,
-			Entrypoint: node.Entrypoint,
-			WorkingDir: node.WorkingDir,
-			User:       node.User,
-			Hostname:   node.Hostname,
-			Restart:    string(node.Restart),
-			Ports:      node.Ports,
-			Volumes:    node.Volumes,
-			Labels:     node.Labels,
-			Expose:     node.Expose,
-			Networks:   node.Networks,
+	r.Service = model.ServiceSpec{
+		Image:       node.Image,
+		Command:     node.Cmd,
+		Entrypoint:  node.Entrypoint,
+		WorkingDir:  node.WorkingDir,
+		User:        node.User,
+		Hostname:    node.Hostname,
+		Restart:     string(node.Restart),
+		Replicas:    node.Replicas,
+		Ports:       node.Ports,
+		Volumes:     node.Volumes,
+		Labels:      node.Labels,
+		Expose:      node.Expose,
+		Networks:    node.Networks,
+		EnvFile:     node.EnvFile,
+		Environment: node.Env,
+	}
+	if node.Context != nil {
+		r.Service.Build = &model.BuildSpec{
+			Context:    node.Context.Path,
+			Dockerfile: node.Context.File,
+			Args:       node.Context.Args,
+			Target:     node.Context.Target,
 		}
-		if node.EnvFile != "" {
-			r.Service.EnvFile = node.EnvFile
-		}
-		if node.Env != nil {
-			r.Service.Environment = node.Env
+	}
+	if node.Healthcheck != nil {
+		r.Service.Healthchecks = []model.HealthcheckSpec{{
+			Test:        node.Healthcheck.Test,
+			Interval:    node.Healthcheck.Interval,
+			Timeout:     node.Healthcheck.Timeout,
+			Retries:     node.Healthcheck.Retries,
+			StartPeriod: node.Healthcheck.StartPeriod,
+		}}
+	}
+	if node.Resources != nil {
+		r.Service.Resources = &model.ResourcesSpec{
+			CPULimit:          node.Resources.CPULimit,
+			MemoryLimit:       node.Resources.MemoryLimit,
+			CPUReservation:    node.Resources.CPUReservation,
+			MemoryReservation: node.Resources.MemoryReservation,
 		}
 	}
 
 	return r
+}
+
+func providerForExpandedNode(node *compute.Node) string {
+	if node.Properties != nil {
+		if provider, ok := node.Properties["provider"].(string); ok {
+			return provider
+		}
+	}
+	switch node.ResourceType {
+	case compute.ResVPC, compute.ResSubnet, compute.ResSecurityGroup, compute.ResRouteTable,
+		compute.ResInstance, compute.ResEBSVolume, compute.ResNetInterface,
+		compute.ResIAMRole, compute.ResIAMProfile:
+		return "aws"
+	default:
+		return "docker"
+	}
 }
 
 // DockerExpander converts a service spec into Docker container and network resources.

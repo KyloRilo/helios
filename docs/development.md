@@ -7,8 +7,11 @@ Technical reference for building, testing, and CI workflows.
 ## Build Commands
 
 ```bash
-# Build everything (tidy, build, run unit tests)
+# Build everything and run unit tests
 make
+
+# Build only
+make build
 
 # Build CLI binary to bin/helios/helios
 make cli
@@ -23,16 +26,23 @@ make gen-proto
 ## Test Commands
 
 ```bash
-# Run unit tests only (no Docker required — tests use stub controllers)
-go test -v ./pkg/...
+# Unit tests (no Docker required)
+make unit
+
+# Unit tests with the race detector
+make race
+
+# Compile Docker integration tests without running them
+make integration-compile
 
 # Run a single test
 go test -v -run TestCreateNodeSuccess ./pkg/controller/compute/
 
-# Run integration tests (requires Docker, 10min timeout)
+# Run Docker integration tests (requires Docker, 10min timeout)
 make integration
 
-# Default make target passes -docker-path and -docker-file flags to go test
+# Equivalent to `make unit`
+go test ./pkg/... ./cmd/...
 ```
 
 ## Testing Patterns
@@ -53,6 +63,14 @@ Tests drive through lifecycle stages (create → start → stop → remove) veri
 
 See `pkg/controller/compute/compute_test.go` for the full pattern.
 
+### Provider Tests
+
+`pkg/provider/docker/provider_test.go` uses a fake legacy compute controller for adapter translation and lifecycle tests. A real Docker lifecycle test is opt-in so the default unit suite does not require a daemon:
+
+```bash
+HELIOS_DOCKER_TESTS=1 go test ./pkg/provider/docker -run TestProviderDockerLifecycle -count=1
+```
+
 ### Service Tests
 
 Similar approach — define small named stub types that embed `CompStub` (which itself embeds `ComputeController` interface) and override individual methods. Tests verify lifecycle success paths and error propagation.
@@ -69,10 +87,11 @@ Standard table-driven tests for config parsing, node construction, graph operati
 
 GitHub Actions (`.github/workflows/ci.yml`):
 
-- **Triggers:** push/PR to `master`
+- **Triggers:** push/PR to `master`, plus manual `workflow_dispatch` for Docker integration
 - **Environment:** Go 1.26.0
-- **Steps:** `go build -v ./...` → `go test -v ./...`
-- **Not in CI:** integration tests, proto generation, linting
+- **Jobs:** `build` → `go build ./...`; `unit` → `go test ./pkg/... ./cmd/...`; `race` → `go test -race ./pkg/... ./cmd/...`; `integration-compile` → compile-only for `./test/integration/...`
+- **Docker integration:** runs only on manual `workflow_dispatch` via `make integration`
+- **Not in CI:** proto generation, linting
 
 ## Config Loading
 

@@ -299,3 +299,34 @@ func TestClusterResourceState_RoundTrip(t *testing.T) {
 		t.Errorf("operation ID: got %s", r.LastOperation.OperationID)
 	}
 }
+
+func TestClusterResourceState_ScopedIdentityCollision(t *testing.T) {
+	crs := &ClusterResourceState{ClusterName: "prod"}
+	a := NewResourceState(ResourceID{Cluster: "prod", Scope: "a", Name: "db"}, "docker", compute.ResContainer, "rev1")
+	b := NewResourceState(ResourceID{Cluster: "prod", Scope: "b", Name: "db"}, "docker", compute.ResContainer, "rev1")
+
+	crs.UpsertResource(*a)
+	crs.UpsertResource(*b)
+	if len(crs.Resources) != 2 {
+		t.Fatalf("expected two scoped resources, got %d", len(crs.Resources))
+	}
+	if got := crs.ResourceByName("a/db"); got == nil || got.ID.Scope != "a" {
+		t.Fatalf("a/db not found: %#v", got)
+	}
+	if got := crs.ResourceByName("b/db"); got == nil || got.ID.Scope != "b" {
+		t.Fatalf("b/db not found: %#v", got)
+	}
+	if got := crs.ResourceByName("db"); got != nil {
+		t.Fatal("ambiguous bare name should not resolve")
+	}
+
+	updated := *a
+	updated.ProviderID = "a-id"
+	crs.UpsertResource(updated)
+	if len(crs.Resources) != 2 {
+		t.Fatalf("upsert should replace only matching scoped resource, got %d", len(crs.Resources))
+	}
+	if crs.ResourceByName("b/db").ProviderID != "" {
+		t.Fatal("upsert of a/db must not affect b/db")
+	}
+}

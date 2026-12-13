@@ -39,6 +39,30 @@ func (id ResourceID) QualifiedName() string {
 	return id.Name
 }
 
+// Key returns the canonical key for this resource within a cluster.
+// It is the value used by graph, state, plan, and observation lookups.
+func (id ResourceID) Key() string {
+	return id.QualifiedName()
+}
+
+// ResourceKeyFromNode builds the canonical key for a compute node.
+func ResourceKeyFromNode(n *compute.Node) string {
+	return compute.ResourceKey(n)
+}
+
+// ResolveDependencyKey resolves a dependency reference from the perspective of
+// a resource. Scoped resources may reference a sibling by bare name, while
+// unscoped resources continue to use bare names. Already-qualified references
+// ("scope/name" or "cluster/scope/name") are preserved.
+func ResolveDependencyKey(id ResourceID, dep string) string {
+	return compute.ResolveDependencyKey(id.Cluster, id.Scope, dep)
+}
+
+// ResolveDependencyKeys resolves a list of dependency references.
+func ResolveDependencyKeys(id ResourceID, deps []string) []string {
+	return compute.ResolveDependencyKeys(id.Cluster, id.Scope, deps)
+}
+
 type DesiredResource struct {
 	ID           ResourceID           `json:"id"`
 	Provider     string               `json:"provider"`
@@ -123,7 +147,7 @@ func NewDesiredState(cluster HCluster) *DesiredState {
 	}
 
 	sort.Slice(ds.Resources, func(i, j int) bool {
-		return ds.Resources[i].ID.Name < ds.Resources[j].ID.Name
+		return ds.Resources[i].ID.Key() < ds.Resources[j].ID.Key()
 	})
 
 	return ds
@@ -207,22 +231,44 @@ func (r *DesiredResource) EffectiveType() compute.ResourceType {
 	return r.ResourceType
 }
 
-// ResourceMap returns resources indexed by name for fast lookup.
+// ResourceMap returns resources indexed by their canonical scoped key.
 func (ds *DesiredState) ResourceMap() map[string]*DesiredResource {
 	m := make(map[string]*DesiredResource, len(ds.Resources))
 	for i := range ds.Resources {
-		m[ds.Resources[i].ID.Name] = &ds.Resources[i]
+		m[ds.Resources[i].ID.Key()] = &ds.Resources[i]
 	}
 	return m
 }
 
-// DependencyMap returns the dependency graph as name → []dependency-name.
+// DependencyMap returns the dependency graph as canonical key → []dependency-key.
 func (ds *DesiredState) DependencyMap() map[string][]string {
 	deps := make(map[string][]string, len(ds.Resources))
 	for _, r := range ds.Resources {
-		deps[r.ID.Name] = r.DependsOn
+		deps[r.ID.Key()] = ResolveDependencyKeys(r.ID, r.DependsOn)
 	}
 	return deps
+}
+
+// Lookup returns a resource by canonical key. For backward compatibility it
+// also accepts a bare name when that name is unambiguous.
+func (ds *DesiredState) Lookup(key string) *DesiredResource {
+	for i := range ds.Resources {
+		if ds.Resources[i].ID.Key() == key {
+			return &ds.Resources[i]
+		}
+	}
+	var match *DesiredResource
+	for i := range ds.Resources {
+		r := &ds.Resources[i]
+		if r.ID.Name != key {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = r
+	}
+	return match
 }
 
 // DiffTargets produces the DiffTarget slice consumed by graph.Diff,
@@ -231,13 +277,13 @@ func (ds *DesiredState) DiffTargets() []graph.DiffTarget {
 	targets := make([]graph.DiffTarget, len(ds.Resources))
 	for i, r := range ds.Resources {
 		targets[i] = graph.DiffTarget{
-			Name:       r.ID.Name,
+			Name:       r.ID.Key(),
 			Image:      r.Service.Image,
 			Command:    r.Service.Command,
 			Entrypoint: r.Service.Entrypoint,
 			Restart:    compute.RestartPolicy(r.Service.Restart),
 			Replicas:   r.Service.Replicas,
-			DependsOn:  r.DependsOn,
+			DependsOn:  ResolveDependencyKeys(r.ID, r.DependsOn),
 		}
 	}
 	return targets

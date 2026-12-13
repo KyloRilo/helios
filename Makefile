@@ -1,9 +1,18 @@
 
 
-default: 
-	go mod tidy
-	go build -v ./...
-	go test -v -cover ./pkg/...
+default: build unit
+
+build:
+	go build ./...
+
+unit:
+	go test ./pkg/... ./cmd/...
+
+race:
+	go test -race ./pkg/... ./cmd/...
+
+integration-compile:
+	go test -run '^$$' ./test/integration/...
 
 gen-proto:
 	protoc --go_out=. --go_opt=paths=source_relative \
@@ -26,6 +35,6 @@ validate:
 	go run ./cmd/cli/ validate bin/helios/local-dev.cluster.hcl
 
 ui: export HELIOS_CONFIG_FILE = ./bin/helios/local.cluster.hcl
-ui: default
+ui: unit
 	go run ./cmd/ui/
 

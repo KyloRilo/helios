@@ -81,6 +81,28 @@ func TestPlanner_AllUnchanged(t *testing.T) {
 	}
 }
 
+func TestPlanner_PendingResourceWithoutProviderIDIsCreated(t *testing.T) {
+	planner := NewInfraPlanner()
+	desired := desiredState(
+		desiredResource("web", "docker", compute.ResContainer),
+	)
+	current := clusterState(
+		resourceState("web", "docker", compute.ResContainer, "rev2", model.ResStatusPending),
+	)
+
+	plan := planner.Plan(desired, current, nil)
+	a := plan.ActionByName("web")
+	if a == nil {
+		t.Fatal("expected web action")
+	}
+	if a.Op != InfraOpCreate {
+		t.Fatalf("expected create for pending resource, got %s", a.Op)
+	}
+	if !plan.HasChanges() {
+		t.Fatal("pending resource creation must be treated as a change")
+	}
+}
+
 func TestPlanner_RevisionChanged(t *testing.T) {
 	planner := NewInfraPlanner()
 	desired := desiredState(

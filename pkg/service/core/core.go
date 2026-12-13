@@ -138,7 +138,7 @@ func (cs *CoreService) GetNodes() []*compute.Node {
 	nodes := make([]*compute.Node, 0, len(cs.state.Resources))
 	for _, rs := range cs.state.Resources {
 		var node *compute.Node
-		if svc := cs.findService(rs.ID.Name); svc != nil {
+		if svc := cs.findService(rs.ID.Key()); svc != nil {
 			node = NodeFromService(*svc)
 		} else {
 			node = compute.NewNode(
@@ -316,6 +316,7 @@ func initResourceState(desired *model.DesiredState) *model.ClusterResourceState 
 	}
 	for _, dr := range desired.Resources {
 		rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
+		rs.DependsOn = append([]string(nil), dr.DependsOn...)
 		crs.Resources = append(crs.Resources, *rs)
 	}
 	return crs
@@ -489,8 +490,9 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 
 	// Add new resources to state tracking
 	for _, dr := range desired.Resources {
-		if cs.state.ResourceByName(dr.ID.Name) == nil {
+		if cs.state.ResourceByName(dr.ID.Key()) == nil {
 			rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
+			rs.DependsOn = append([]string(nil), dr.DependsOn...)
 			cs.state.UpsertResource(*rs)
 		}
 	}
@@ -571,7 +573,7 @@ func (cs *CoreService) registerAllActiveNodes() {
 		if rs.Status != model.ResStatusActive || rs.ProviderID == "" {
 			continue
 		}
-		svc := cs.findService(rs.ID.Name)
+		svc := cs.findService(rs.ID.Key())
 		if svc == nil {
 			continue
 		}
@@ -590,7 +592,19 @@ func (cs *CoreService) findService(name string) *model.HService {
 			return &cs.conf.Services[i]
 		}
 	}
-	return nil
+	var match *model.HService
+	for i := range cs.conf.Services {
+		svc := &cs.conf.Services[i]
+		key := model.ResourceID{Cluster: cs.conf.Name, Name: svc.Name}.Key()
+		if key != name {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = svc
+	}
+	return match
 }
 
 func (cs *CoreService) deregisterNode(node *compute.Node) {

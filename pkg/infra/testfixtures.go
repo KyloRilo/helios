@@ -15,9 +15,10 @@ import (
 type FakeProvider struct {
 	ProviderName string
 
-	mtx        sync.Mutex
-	resources  map[string]*FakeResource
-	createDelay time.Duration
+	mtx          sync.Mutex
+	resources    map[string]*FakeResource
+	generations  map[string]int
+	createDelay  time.Duration
 	inspectDelay time.Duration
 }
 
@@ -42,6 +43,7 @@ func NewFakeProvider(name string) *FakeProvider {
 	return &FakeProvider{
 		ProviderName: name,
 		resources:    make(map[string]*FakeResource),
+		generations:  make(map[string]int),
 	}
 }
 
@@ -50,6 +52,13 @@ func (p *FakeProvider) AddResource(r *FakeResource) {
 	p.mtx.Lock()
 	defer p.mtx.Unlock()
 	p.resources[r.Name] = r
+}
+
+// Generation returns the number of successful Create calls for a resource.
+func (p *FakeProvider) Generation(name string) int {
+	p.mtx.Lock()
+	defer p.mtx.Unlock()
+	return p.generations[name]
 }
 
 // SetCreateDelay adds artificial latency to Create calls.
@@ -88,6 +97,7 @@ func (p *FakeProvider) Create(ctx context.Context, node *compute.Node) (string, 
 		return "", r.CreateErr
 	}
 
+	p.generations[node.Name]++
 	id := fmt.Sprintf("fake-%s", node.Name)
 	if r == nil {
 		p.resources[node.Name] = &FakeResource{

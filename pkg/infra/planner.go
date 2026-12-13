@@ -30,6 +30,7 @@ func (op InfraOp) IsMutating() bool {
 // InfraAction describes a single planned resource change.
 type InfraAction struct {
 	ResourceName string               `json:"resource_name"`
+	ResourceID   model.ResourceID     `json:"resource_id,omitempty"`
 	ResourceType compute.ResourceType `json:"resource_type,omitempty"`
 	Provider     string               `json:"provider"`
 	Op           InfraOp              `json:"op"`
@@ -83,7 +84,22 @@ func (p *InfraPlan) ActionByName(name string) *InfraAction {
 			return &p.Actions[i]
 		}
 	}
-	return nil
+	var match *InfraAction
+	for i := range p.Actions {
+		a := &p.Actions[i]
+		bare := a.ResourceID.Name
+		if bare == "" {
+			bare = a.ResourceName
+		}
+		if bare != name {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = a
+	}
+	return match
 }
 
 // Levels groups plan actions into dependency-respecting execution levels.
@@ -147,16 +163,17 @@ func (ip *InfraPlanner) Plan(
 
 	desiredNames := make(map[string]bool, len(desired.Resources))
 	for _, dr := range desired.Resources {
-		desiredNames[dr.ID.Name] = true
-		rs := currentMap[dr.ID.Name]
-		obs := obsMap[dr.ID.Name]
+		key := dr.ID.Key()
+		desiredNames[key] = true
+		rs := currentMap[key]
+		obs := obsMap[key]
 		action := ip.planResource(dr, rs, obs, desired.Revision)
 		plan.Actions = append(plan.Actions, action)
 	}
 
 	if current != nil {
 		for _, rs := range current.Resources {
-			if desiredNames[rs.ID.Name] {
+			if desiredNames[rs.ID.Key()] {
 				continue
 			}
 			if rs.Status.IsTerminal() {
@@ -166,13 +183,14 @@ func (ip *InfraPlanner) Plan(
 				continue
 			}
 			plan.Actions = append(plan.Actions, InfraAction{
-				ResourceName: rs.ID.Name,
+				ResourceName: rs.ID.Key(),
+				ResourceID:   rs.ID,
 				ResourceType: rs.ResourceType,
 				Provider:     rs.Provider,
 				Op:           InfraOpDelete,
 				Reason:       "resource removed from desired state",
 				CurrentRev:   rs.DesiredRev,
-				DependsOn:    rs.DependsOn,
+				DependsOn:    model.ResolveDependencyKeys(rs.ID, rs.DependsOn),
 			})
 		}
 	}
@@ -196,13 +214,14 @@ func (ip *InfraPlanner) DestroyPlan(current *model.ClusterResourceState) *InfraP
 			continue
 		}
 		plan.Actions = append(plan.Actions, InfraAction{
-			ResourceName: rs.ID.Name,
+			ResourceName: rs.ID.Key(),
+			ResourceID:   rs.ID,
 			ResourceType: rs.ResourceType,
 			Provider:     rs.Provider,
 			Op:           InfraOpDelete,
 			Reason:       "cluster teardown",
 			CurrentRev:   rs.DesiredRev,
-			DependsOn:    rs.DependsOn,
+			DependsOn:    model.ResolveDependencyKeys(rs.ID, rs.DependsOn),
 		})
 	}
 
@@ -220,14 +239,14 @@ func OrphanedResources(
 	desiredNames := make(map[string]bool)
 	if desired != nil {
 		for _, r := range desired.Resources {
-			desiredNames[r.ID.Name] = true
+			desiredNames[r.ID.Key()] = true
 		}
 	}
 
 	currentNames := make(map[string]bool)
 	if current != nil {
 		for _, r := range current.Resources {
-			currentNames[r.ID.Name] = true
+			currentNames[r.ID.Key()] = true
 		}
 	}
 
@@ -237,7 +256,7 @@ func OrphanedResources(
 			if r.Status != model.ObsFound {
 				continue
 			}
-			if desiredNames[r.ID.Name] || currentNames[r.ID.Name] {
+			if desiredNames[r.ID.Key()] || currentNames[r.ID.Key()] {
 				continue
 			}
 			orphans = append(orphans, r)
@@ -253,11 +272,12 @@ func (ip *InfraPlanner) planResource(
 	desiredRev string,
 ) InfraAction {
 	action := InfraAction{
-		ResourceName: dr.ID.Name,
+		ResourceName: dr.ID.Key(),
+		ResourceID:   dr.ID,
 		ResourceType: dr.EffectiveType(),
 		Provider:     dr.Provider,
 		DesiredRev:   desiredRev,
-		DependsOn:    dr.DependsOn,
+		DependsOn:    model.ResolveDependencyKeys(dr.ID, dr.DependsOn),
 	}
 
 	if rs == nil {
@@ -283,6 +303,12 @@ func (ip *InfraPlanner) planResource(
 	if rs.Status == model.ResStatusFailed {
 		action.Op = InfraOpReplace
 		action.Reason = "previous operation failed"
+		return action
+	}
+
+	if (rs.Status == model.ResStatusPending || rs.Status == model.ResStatusCreating) && rs.ProviderID == "" {
+		action.Op = InfraOpCreate
+		action.Reason = "resource has not been created"
 		return action
 	}
 

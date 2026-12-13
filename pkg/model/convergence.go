@@ -10,22 +10,22 @@ import (
 type ConvergenceStatus string
 
 const (
-	ConvergenceConverged   ConvergenceStatus = "converged"
-	ConvergenceDrifted     ConvergenceStatus = "drifted"
-	ConvergenceIncomplete  ConvergenceStatus = "incomplete"
-	ConvergenceUnknown     ConvergenceStatus = "unknown"
+	ConvergenceConverged  ConvergenceStatus = "converged"
+	ConvergenceDrifted    ConvergenceStatus = "drifted"
+	ConvergenceIncomplete ConvergenceStatus = "incomplete"
+	ConvergenceUnknown    ConvergenceStatus = "unknown"
 )
 
 // ResourceConvergence describes how a single resource compares between desired and observed state.
 type ResourceConvergence string
 
 const (
-	ResConverged  ResourceConvergence = "converged"
-	ResMissing    ResourceConvergence = "missing"
-	ResChanged    ResourceConvergence = "changed"
-	ResUnhealthy  ResourceConvergence = "unhealthy"
-	ResOrphaned   ResourceConvergence = "orphaned"
-	ResUnknown    ResourceConvergence = "unknown"
+	ResConverged ResourceConvergence = "converged"
+	ResMissing   ResourceConvergence = "missing"
+	ResChanged   ResourceConvergence = "changed"
+	ResUnhealthy ResourceConvergence = "unhealthy"
+	ResOrphaned  ResourceConvergence = "orphaned"
+	ResUnknown   ResourceConvergence = "unknown"
 )
 
 // StalenessThreshold is how old an observation can be before it's flagged as stale.
@@ -34,6 +34,7 @@ const StalenessThreshold = 5 * time.Minute
 // ResourceConvergenceDetail holds convergence info for a single resource.
 type ResourceConvergenceDetail struct {
 	Name       string              `json:"name"`
+	ResourceID ResourceID          `json:"resource_id,omitempty"`
 	Provider   string              `json:"provider"`
 	Status     ResourceConvergence `json:"status"`
 	ProviderID string              `json:"provider_id,omitempty"`
@@ -47,12 +48,12 @@ type ResourceConvergenceDetail struct {
 type ConvergenceReport struct {
 	ClusterName       string                      `json:"cluster_name"`
 	DesiredRevision   string                      `json:"desired_revision"`
-	Status            ConvergenceStatus            `json:"status"`
-	Resources         []ResourceConvergenceDetail  `json:"resources"`
-	ObservationTime   time.Time                    `json:"observation_time"`
-	ObservationSource string                       `json:"observation_source,omitempty"`
-	ObservationError  string                       `json:"observation_error,omitempty"`
-	Summary           ConvergenceSummary           `json:"summary"`
+	Status            ConvergenceStatus           `json:"status"`
+	Resources         []ResourceConvergenceDetail `json:"resources"`
+	ObservationTime   time.Time                   `json:"observation_time"`
+	ObservationSource string                      `json:"observation_source,omitempty"`
+	ObservationError  string                      `json:"observation_error,omitempty"`
+	Summary           ConvergenceSummary          `json:"summary"`
 }
 
 // ConvergenceSummary holds counts by convergence status.
@@ -86,7 +87,7 @@ func ComputeConvergence(clusterName string, desired *DesiredState, resources *Cl
 	desiredMap := make(map[string]*DesiredResource)
 	if desired != nil {
 		for i := range desired.Resources {
-			desiredMap[desired.Resources[i].ID.Name] = &desired.Resources[i]
+			desiredMap[desired.Resources[i].ID.Key()] = &desired.Resources[i]
 		}
 	}
 
@@ -94,7 +95,7 @@ func ComputeConvergence(clusterName string, desired *DesiredState, resources *Cl
 	if resources != nil {
 		report.ObservationTime = resources.UpdatedAt
 		for i := range resources.Resources {
-			resourceMap[resources.Resources[i].ID.Name] = &resources.Resources[i]
+			resourceMap[resources.Resources[i].ID.Key()] = &resources.Resources[i]
 		}
 	}
 
@@ -103,13 +104,15 @@ func ComputeConvergence(clusterName string, desired *DesiredState, resources *Cl
 	// Check all desired resources against resource state.
 	if desired != nil {
 		for _, dr := range desired.Resources {
-			seen[dr.ID.Name] = true
+			key := dr.ID.Key()
+			seen[key] = true
 			detail := ResourceConvergenceDetail{
-				Name:     dr.ID.Name,
-				Provider: dr.Provider,
+				Name:       key,
+				ResourceID: dr.ID,
+				Provider:   dr.Provider,
 			}
 
-			rs, exists := resourceMap[dr.ID.Name]
+			rs, exists := resourceMap[key]
 			if !exists {
 				detail.Status = ResMissing
 			} else {
@@ -153,14 +156,15 @@ func ComputeConvergence(clusterName string, desired *DesiredState, resources *Cl
 	// Check resource state for orphans (resources not in desired state).
 	if resources != nil {
 		for _, rs := range resources.Resources {
-			if seen[rs.ID.Name] {
+			if seen[rs.ID.Key()] {
 				continue
 			}
 			if rs.Status.IsTerminal() {
 				continue
 			}
 			detail := ResourceConvergenceDetail{
-				Name:       rs.ID.Name,
+				Name:       rs.ID.Key(),
+				ResourceID: rs.ID,
 				Provider:   rs.Provider,
 				ProviderID: rs.ProviderID,
 				Status:     ResOrphaned,

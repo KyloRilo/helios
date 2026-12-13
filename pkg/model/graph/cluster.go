@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 )
@@ -18,15 +19,19 @@ type ClusterGraph struct {
 func NewClusterGraph(topo *Graph, nodeList []*compute.Node) (*ClusterGraph, error) {
 	nodes := make(map[string]*compute.Node, len(nodeList))
 	for _, n := range nodeList {
-		if !topo.HasNode(n.Name) {
-			return nil, fmt.Errorf("node %q not found in topology", n.Name)
+		key := compute.ResourceKey(n)
+		if !topo.HasNode(key) {
+			return nil, fmt.Errorf("node %q not found in topology", key)
 		}
-		nodes[n.Name] = n
+		if _, exists := nodes[key]; exists {
+			return nil, fmt.Errorf("duplicate resource identity %q", key)
+		}
+		nodes[key] = n
 	}
 
-	for _, name := range topo.NodeNames() {
-		if _, ok := nodes[name]; !ok {
-			return nil, fmt.Errorf("topology node %q has no matching compute node", name)
+	for _, key := range topo.NodeNames() {
+		if _, ok := nodes[key]; !ok {
+			return nil, fmt.Errorf("topology node %q has no matching compute node", key)
 		}
 	}
 
@@ -34,7 +39,28 @@ func NewClusterGraph(topo *Graph, nodeList []*compute.Node) (*ClusterGraph, erro
 }
 
 func (cg *ClusterGraph) Get(name string) *compute.Node {
-	return cg.nodes[name]
+	key, ok := cg.resolveKey(name)
+	if !ok {
+		return nil
+	}
+	return cg.nodes[key]
+}
+
+func (cg *ClusterGraph) resolveKey(name string) (string, bool) {
+	if cg.topology.HasNode(name) {
+		return name, true
+	}
+	match := ""
+	for key, n := range cg.nodes {
+		if n.Name != name {
+			continue
+		}
+		if match != "" {
+			return "", false
+		}
+		match = key
+	}
+	return match, match != ""
 }
 
 func (cg *ClusterGraph) Topology() *Graph {
@@ -77,7 +103,11 @@ func (cg *ClusterGraph) Roots() []*compute.Node {
 }
 
 func (cg *ClusterGraph) Dependents(name string) []*compute.Node {
-	depNames := cg.topology.Dependents(name)
+	key, ok := cg.resolveKey(name)
+	if !ok {
+		return nil
+	}
+	depNames := cg.topology.Dependents(key)
 	result := make([]*compute.Node, 0, len(depNames))
 	for _, n := range depNames {
 		result = append(result, cg.nodes[n])
@@ -133,9 +163,21 @@ func ValidateGraph(cg *ClusterGraph, validators ...NodeValidator) error {
 }
 
 func FromNodes(nodes []*compute.Node) (*ClusterGraph, error) {
+	keysByName := make(map[string][]string, len(nodes))
+	keySet := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		key := compute.ResourceKey(n)
+		if keySet[key] {
+			return nil, fmt.Errorf("duplicate resource identity %q", key)
+		}
+		keySet[key] = true
+		keysByName[n.Name] = append(keysByName[n.Name], key)
+	}
+
 	deps := make(map[string][]string, len(nodes))
 	for _, n := range nodes {
-		deps[n.Name] = n.DependsOn
+		key := compute.ResourceKey(n)
+		deps[key] = resolveNodeDependencies(n, keysByName, keySet)
 	}
 
 	topo, err := New(deps)
@@ -174,7 +216,11 @@ func (cg *ClusterGraph) ByScope(scope string) []*compute.Node {
 
 // Dependencies returns the direct dependencies of the named node.
 func (cg *ClusterGraph) Dependencies(name string) []*compute.Node {
-	edges, ok := cg.topology.edges[name]
+	key, ok := cg.resolveKey(name)
+	if !ok {
+		return nil
+	}
+	edges, ok := cg.topology.edges[key]
 	if !ok {
 		return nil
 	}
@@ -213,15 +259,17 @@ func (cg *ClusterGraph) mapLevels(stringLevels [][]string) [][]*compute.Node {
 		for j, name := range sl {
 			level[j] = cg.nodes[name]
 		}
-		sort.Slice(level, func(a, b int) bool { return level[a].Name < level[b].Name })
+		sort.Slice(level, func(a, b int) bool {
+			return compute.ResourceKey(level[a]) < compute.ResourceKey(level[b])
+		})
 		levels[i] = level
 	}
 	return levels
 }
 
 type serializedGraph struct {
-	SchemaVersion int              `json:"schema_version"`
-	Nodes         []*compute.Node  `json:"nodes"`
+	SchemaVersion int                 `json:"schema_version"`
+	Nodes         []*compute.Node     `json:"nodes"`
 	Dependencies  map[string][]string `json:"dependencies"`
 }
 
@@ -229,14 +277,14 @@ type serializedGraph struct {
 // that includes a schema version for forward compatibility.
 func (cg *ClusterGraph) MarshalJSON() ([]byte, error) {
 	deps := make(map[string][]string, len(cg.nodes))
-	for name := range cg.nodes {
-		edges := cg.topology.edges[name]
+	for key := range cg.nodes {
+		edges := cg.topology.edges[key]
 		depList := make([]string, 0, len(edges))
 		for dep := range edges {
 			depList = append(depList, dep)
 		}
 		sort.Strings(depList)
-		deps[name] = depList
+		deps[key] = depList
 	}
 
 	return json.Marshal(serializedGraph{
@@ -271,10 +319,82 @@ func (cg *ClusterGraph) UnmarshalJSON(data []byte) error {
 
 	nodeMap := make(map[string]*compute.Node, len(sg.Nodes))
 	for _, n := range sg.Nodes {
-		nodeMap[n.Name] = n
+		key := compute.ResourceKey(n)
+		if _, exists := nodeMap[key]; exists {
+			return fmt.Errorf("duplicate resource identity %q", key)
+		}
+		nodeMap[key] = n
+	}
+
+	for _, key := range topo.NodeNames() {
+		if _, ok := nodeMap[key]; !ok {
+			return fmt.Errorf("topology node %q has no matching compute node", key)
+		}
+	}
+	if len(nodeMap) != len(topo.NodeNames()) {
+		return fmt.Errorf("node count %d does not match topology count %d", len(nodeMap), len(topo.NodeNames()))
 	}
 
 	cg.topology = topo
 	cg.nodes = nodeMap
 	return nil
+}
+
+// resolveNodeDependencies resolves bare dependency references against the
+// nodes in the graph. If a bare name is unique, it resolves to that node's
+// canonical scoped key even across scopes. Ambiguous bare references fall back
+// to the referring node's scope and are reported by validation if unresolved.
+func resolveNodeDependencies(n *compute.Node, keysByName map[string][]string, keySet map[string]bool) []string {
+	resolved := make([]string, 0, len(n.DependsOn))
+	for _, dep := range n.DependsOn {
+		if dep == "" {
+			continue
+		}
+		if keySet[dep] {
+			resolved = append(resolved, dep)
+			continue
+		}
+		if keys, ok := keysByName[dep]; ok && len(keys) == 1 {
+			resolved = append(resolved, keys[0])
+			continue
+		}
+
+		scoped := compute.ResolveDependencyKey("", n.Scope, dep)
+		if keySet[scoped] {
+			resolved = append(resolved, scoped)
+			continue
+		}
+
+		if n.Scope != "" {
+			parent := n.Scope
+			if idx := strings.LastIndex(parent, "/"); idx >= 0 {
+				parent = parent[:idx]
+			} else {
+				parent = ""
+			}
+			candidate := compute.ResolveDependencyKey("", parent, dep)
+			if keySet[candidate] {
+				resolved = append(resolved, candidate)
+				continue
+			}
+		}
+
+		// Preserve the dependency so graph construction reports a precise
+		// missing-dependency error instead of silently dropping the edge.
+		resolved = append(resolved, scoped)
+	}
+	return dedupeStrings(resolved)
+}
+
+func dedupeStrings(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		if seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
 }
