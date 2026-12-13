@@ -235,37 +235,56 @@ Implement this story in its own branch and pull request assigned to the backlog 
 def existing_stories(repo):
     """Return every issue keyed by story marker or canonical title."""
     found = {}
-    for page in range(1, sys.maxsize):
-        output = run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "GET",
-                f"repos/{repo}/issues",
-                "-f",
-                "state=all",
-                "-F",
-                "per_page=100",
-                "-F",
-                f"page={page}",
-            ]
-        )
-        issues = json.loads(output)
-        if not issues:
-            break
-        for issue in issues:
-            if "pull_request" in issue:
-                continue
-            issue["node_id"] = issue.get("node_id") or issue.get("id")
+    cursor = None
+    owner, name = repo.split("/", 1)
+    query = """
+query($owner:String!, $repo:String!, $cursor:String) {
+  repository(owner:$owner, name:$repo) {
+    issues(first:100, after:$cursor, states:[OPEN,CLOSED], orderBy:{field:CREATED_AT, direction:ASC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        id
+        number
+        title
+        body
+        state
+        url
+        issueType { name }
+        milestone { number title }
+        labels(first:100) { nodes { name } }
+      }
+    }
+  }
+}
+"""
+    while True:
+        args = [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            f"query={query}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"repo={name}",
+        ]
+        if cursor:
+            args.extend(["-f", f"cursor={cursor}"])
+        else:
+            args.extend(["-f", "cursor="])
+        page = json.loads(run(args))["data"]["repository"]["issues"]
+        for issue in page["nodes"]:
+            issue["node_id"] = issue["id"]
             ids = set(MARKER.findall(issue.get("body") or ""))
             title_match = TITLE_ID.match(issue.get("title") or "")
             if title_match:
                 ids.add(title_match.group(1))
             for story_id in ids:
                 found.setdefault(story_id, []).append(issue)
-        if len(issues) < 100:
+        if not page["pageInfo"]["hasNextPage"]:
             break
+        cursor = page["pageInfo"]["endCursor"]
     return found
 
 
@@ -342,7 +361,7 @@ def set_issue_milestone(repo, issue, milestone_number, dry_run):
 
 def sync_issue_labels(repo, issue, stories, dry_run):
     desired = {label for story in stories for label in story.labels}
-    current = {label["name"] for label in issue.get("labels") or []}
+    current = {label["name"] for label in (issue.get("labels") or {}).get("nodes", [])}
     type_labels = {config[1] for config in ISSUE_TYPES.values()}
     stale = sorted(current & type_labels - desired)
     missing = sorted(desired - current)
