@@ -25,7 +25,7 @@ The workflow never creates duplicate issues for a story ID already present in an
 
 ## Manual recovery
 
-Run the workflow manually from GitHub Actions to synchronize all batches, or run locally:
+Run the workflow manually from GitHub Actions while targeting `master` to synchronize all batches, or run locally:
 
 ```bash
 python3 scripts/backlog/sync_issues.py --all --dry-run

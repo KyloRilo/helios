@@ -11,12 +11,15 @@ permissions:
   contents: read
   issues: write
 
+# Queue rather than cancel: interrupting issue creation can leave a partially
+# applied batch. The next run remains safe because story IDs are idempotent.
 concurrency:
   group: backlog-issue-sync
   cancel-in-progress: false
 
 jobs:
   sync:
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

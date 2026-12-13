@@ -68,10 +68,18 @@ class Story:
 
 
 def run(args):
-    result = subprocess.run(args, text=True, capture_output=True)
+    """Run a command without a shell and surface failures with context."""
+    try:
+        result = subprocess.run(args, text=True, capture_output=True, check=False, shell=False)
+    except FileNotFoundError as error:
+        raise RuntimeError(f"required command not found: {args[0]}") from error
+    except OSError as error:
+        raise RuntimeError(f"could not execute {' '.join(args)}: {error}") from error
     if result.returncode != 0:
-        message = result.stderr.strip() or result.stdout.strip()
-        raise RuntimeError(f"command failed: {' '.join(args)}\n{message}")
+        message = result.stderr.strip() or result.stdout.strip() or "no output"
+        raise RuntimeError(
+            f"command failed with exit code {result.returncode}: {' '.join(args)}\n{message}"
+        )
     return result.stdout.strip()
 
 
@@ -186,29 +194,38 @@ Implement this story in its own branch and pull request assigned to the backlog 
 
 
 def existing_stories(repo):
-    output = run(
-        [
-            "gh",
-            "issue",
-            "list",
-            "--repo",
-            repo,
-            "--state",
-            "all",
-            "--limit",
-            "1000",
-            "--json",
-            "number,title,body,state,url",
-        ]
-    )
+    """Return every issue keyed by story marker or canonical title."""
     found = {}
-    for issue in json.loads(output):
-        ids = set(MARKER.findall(issue.get("body") or ""))
-        title_match = TITLE_ID.match(issue.get("title") or "")
-        if title_match:
-            ids.add(title_match.group(1))
-        for story_id in ids:
-            found.setdefault(story_id, []).append(issue)
+    for page in range(1, sys.maxsize):
+        output = run(
+            [
+                "gh",
+                "api",
+                "--method",
+                "GET",
+                f"repos/{repo}/issues",
+                "-f",
+                "state=all",
+                "-F",
+                "per_page=100",
+                "-F",
+                f"page={page}",
+            ]
+        )
+        issues = json.loads(output)
+        if not issues:
+            break
+        for issue in issues:
+            if "pull_request" in issue:
+                continue
+            ids = set(MARKER.findall(issue.get("body") or ""))
+            title_match = TITLE_ID.match(issue.get("title") or "")
+            if title_match:
+                ids.add(title_match.group(1))
+            for story_id in ids:
+                found.setdefault(story_id, []).append(issue)
+        if len(issues) < 100:
+            break
     return found
 
 
