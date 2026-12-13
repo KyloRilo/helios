@@ -29,7 +29,7 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 
 **Partial failure:** `CreateCluster` always sets the graph even when some nodes fail, so callers can inspect node statuses and persist state. All lifecycle methods collect failures rather than short-circuiting.
 
-**Plan/update:** `PlanUpdate` and `ApplyPlan` accept `*model.DesiredState` (not raw `HCluster`). The leader's proto handlers convert `HCluster → DesiredState` via `NewDesiredState()` at the boundary and persist it to Consul KV before planning. `PlanUpdate` uses `DesiredState.DiffTargets()` and `DesiredState.DependencyMap()` to feed `graph.Diff`. `ApplyPlan` uses `DesiredState.ToHServices()` to bridge back to `NodeFromService` for execution:
+**Plan/update:** `PlanUpdate` and `ApplyPlan` accept `*model.DesiredState` (not raw `HCluster`). The CLI evaluates the manifest (including variable overrides), serializes it once, and sends that snapshot to both `PlanUpdateRequest` and `ApplyPlanRequest`. Requests also carry the desired revision and a SHA-256 digest of the exact snapshot bytes. The leader treats a supplied snapshot as authoritative and never re-reads the manifest on that path, so plan and apply cannot silently diverge or lose CLI overrides. Snapshot shape, revision, and digest are validated before planning; `handleApplyPlan` plans before persisting desired state. Legacy path-only callers remain supported, but are still subject to revision checks. `PlanUpdate` expands and validates provider resources before diffing, then uses `DesiredState.DiffTargets()` and `DesiredState.DependencyMap()` to feed `graph.Diff`. `ApplyPlan` uses `DesiredState.ToHServices()` to bridge back to `NodeFromService` for execution:
 
 | Op | What ApplyPlan does |
 |---|---|
@@ -40,7 +40,7 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 
 After applying, `ApplyPlan` rebuilds the cluster graph from the desired state's services and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config (`HCluster`) is derived from the desired state for backward compatibility with `findService` and service registration.
 
-**CLI integration:** `helios apply <manifest>` loads the desired manifest, diffs against the persisted state, prints the plan, then applies it. State is persisted after apply via the `StateStore` interface.
+**CLI integration:** `helios apply <manifest>` loads the desired manifest, sends the evaluated snapshot for plan, prints the plan, then sends the same snapshot to apply. Planning errors (`PlanUpdateResponse.error`), revision mismatches, and snapshot digest mismatches return non-zero before any apply request; “No changes” is printed only for a successful plan with no mutating actions. State is persisted after apply via the `StateStore` interface.
 
 **Service registration:** CoreService defines a `ServiceRegistrar` interface with `RegisterService(ServiceRegistration)` and `DeregisterService(serviceID)` methods using its own domain types (`ServiceRegistration`, `ServiceHealthcheck`). When a registrar is set via `SetRegistrar`, lifecycle operations automatically register/deregister nodes with the service discovery layer:
 
@@ -137,7 +137,7 @@ After `Bootstrap()` returns, the ephemeral leader process exits. The real leader
 
 **Proto.Actor message handlers:** The leader's `Receive` method dispatches:
 - `ClusterStatusRequest` → node list from in-memory graph
-- `PlanUpdateRequest`/`ApplyPlanRequest` → plan computation and apply via CoreService
+- `PlanUpdateRequest`/`ApplyPlanRequest` → explicit error/revision/snapshot-bound plan computation and apply via CoreService
 - `ListOperationsRequest`/`GetOperationRequest` → operation inspection from Raft FSM
 - `ConvergenceRequest` → reads desired state and resource state from Consul KV, runs `model.ComputeConvergence()`, returns `ConvergenceResponse` with cluster-level status (converged/drifted/incomplete/unknown), per-resource details (status, provider, health, stale flag, error), and summary counts. Handles nil Consul gracefully (returns error), and missing state keys gracefully (empty desired or resource state).
 
