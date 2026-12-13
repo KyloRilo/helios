@@ -22,6 +22,28 @@ func NewRegistry(providers ...infra.Provider) (*infra.Registry, error) {
 	return reg, nil
 }
 
+// RegistryFactory constructs the production provider registry. Composition
+// roots depend on this seam so initialization failures can be tested without
+// requiring a live Docker daemon.
+type RegistryFactory func(ctx context.Context) (*infra.Registry, error)
+
+// NewRegistryFromFactory invokes a RegistryFactory and guarantees a non-nil
+// registry on success. A nil factory or a nil registry is treated as an
+// initialization failure so composition roots fail closed.
+func NewRegistryFromFactory(ctx context.Context, factory RegistryFactory) (*infra.Registry, error) {
+	if factory == nil {
+		return nil, fmt.Errorf("provider registry initialization: nil factory")
+	}
+	registry, err := factory(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("provider registry initialization: %w", err)
+	}
+	if registry == nil {
+		return nil, fmt.Errorf("provider registry initialization: factory returned nil registry")
+	}
+	return registry, nil
+}
+
 // NewDefaultRegistry builds the production provider set for the current
 // Helios deployment. Docker is required for container workloads.
 func NewDefaultRegistry(ctx context.Context) (*infra.Registry, error) {

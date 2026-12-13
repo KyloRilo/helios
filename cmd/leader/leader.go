@@ -43,17 +43,7 @@ func main() {
 	// Ephemeral bootstrap mode: create all infrastructure from the manifest,
 	// then exit. The real leaders will self-organize once the lock is released.
 	if conf.ManifestPath != "" {
-		registry, err := provider.NewDefaultRegistry(ctx)
-		if err != nil {
-			log.Fatalf("failed to initialize providers: %v", err)
-		}
-		l, err := leader.NewLeader(ctx, leader.LeaderArgs{
-			Conf: conf,
-			CoreArgs: core.CoreArgs{
-				Registry:  registry,
-				Expanders: provider.NewDefaultExpanderRegistry(),
-			},
-		})
+		l, err := newLeaderService(ctx, conf, nil)
 		if err != nil {
 			log.Fatalf("failed to create bootstrap leader: %v", err)
 		}
@@ -82,23 +72,10 @@ func main() {
 		raftDir = "/tmp/helios-raft/" + nodeID
 	}
 
-	registry, err := provider.NewDefaultRegistry(ctx)
-	if err != nil {
-		log.Fatalf("failed to initialize providers: %v", err)
-	}
-
-	l, err := leader.NewLeader(ctx, leader.LeaderArgs{
-		Conf: conf,
-		CoreArgs: core.CoreArgs{
-			Conf:      nil,
-			Registry:  registry,
-			Expanders: provider.NewDefaultExpanderRegistry(),
-		},
-		RaftCfg: &heliosRaft.RaftConfig{
-			NodeID:  nodeID,
-			RaftDir: raftDir,
-			Bind:    raftBind,
-		},
+	l, err := newLeaderService(ctx, conf, &heliosRaft.RaftConfig{
+		NodeID:  nodeID,
+		RaftDir: raftDir,
+		Bind:    raftBind,
 	})
 	if err != nil {
 		log.Fatalf("failed to create leader: %v", err)
@@ -118,4 +95,22 @@ func main() {
 
 	<-ctx.Done()
 	log.Println("Shutting down leader")
+}
+
+var newProviderRegistry provider.RegistryFactory = provider.NewDefaultRegistry
+
+func newLeaderService(ctx context.Context, conf *model.LeaderConfig, raftCfg *heliosRaft.RaftConfig) (*leader.LeaderService, error) {
+	registry, err := provider.NewRegistryFromFactory(ctx, newProviderRegistry)
+	if err != nil {
+		return nil, err
+	}
+	return leader.NewLeader(ctx, leader.LeaderArgs{
+		Conf: conf,
+		CoreArgs: core.CoreArgs{
+			Conf:      nil,
+			Registry:  registry,
+			Expanders: provider.NewDefaultExpanderRegistry(),
+		},
+		RaftCfg: raftCfg,
+	})
 }

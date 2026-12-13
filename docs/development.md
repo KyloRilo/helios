@@ -45,6 +45,10 @@ make integration
 go test ./pkg/... ./cmd/...
 ```
 
+## Composition-root failure tests
+
+CLI and leader startup depend on `provider.RegistryFactory` rather than calling `NewDefaultRegistry` directly. Tests replace the factory to prove that provider initialization failure is wrapped with the `provider registry initialization` phase and prevents `CoreService`/`LeaderService` construction in both leader modes. A subprocess test also verifies that `helios up` exits non-zero on registry failure.
+
 ## Testing Patterns
 
 Tests use Go's standard `testing` package — no testify or assertion libraries.

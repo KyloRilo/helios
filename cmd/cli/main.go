@@ -462,9 +462,11 @@ func initConsul() *consul.ConsulController {
 	return cc
 }
 
+var newProviderRegistry provider.RegistryFactory = provider.NewDefaultRegistry
+
 func newCoreService(cluster *model.HCluster, cc *consul.ConsulController) (core.CoreService, error) {
 	ctx := context.Background()
-	registry, err := provider.NewDefaultRegistry(ctx)
+	registry, err := provider.NewRegistryFromFactory(ctx, newProviderRegistry)
 	if err != nil {
 		return core.CoreService{}, err
 	}

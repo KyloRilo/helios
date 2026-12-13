@@ -58,7 +58,7 @@ During bootstrap, infra services (consul, vault, otel) are created before Consul
 
 **Health querying:** CoreService also defines a `HealthQuerier` interface (`ServiceHealth(name) → []ServiceHealthEntry`) and a `ServiceHealthEntry` type (ServiceID, ServiceName, Status). Set via `SetHealthQuerier`. Used by the health monitor to read Consul's aggregated health state instead of polling Docker directly.
 
-**Construction:** `NewCoreService(ctx, CoreArgs)` accepts an `infra.Registry`. Production CLI and leader composition roots build it with `provider.NewDefaultRegistry(ctx)`, which registers the Docker `infra.Provider` adapter; tests may inject a registry containing fakes. Docker initialization failures are returned/fatal at the composition root rather than silently leaving an empty registry.
+**Construction:** `NewCoreService(ctx, CoreArgs)` accepts an `infra.Registry`. Production CLI and leader composition roots build it through the injectable `provider.RegistryFactory` seam (default `provider.NewDefaultRegistry(ctx)`), which registers the Docker `infra.Provider` adapter. Tests may inject a registry containing fakes or a failing factory. Docker initialization failures are wrapped with the `provider registry initialization` phase and returned/fatal before Core or leader construction, so no partially initialized service, goroutine, listener, or cluster registration is left behind.
 
 ---
 
