@@ -129,6 +129,9 @@ func (f *OperationFSM) applyCreateOperation(data json.RawMessage) interface{} {
 		return fmt.Errorf("unmarshal create_operation: %w", err)
 	}
 	op := p.Operation
+	if op.ID == "" {
+		return fmt.Errorf("create_operation: operation ID is required")
+	}
 
 	if op.IdempotencyKey != "" {
 		if existingID, ok := f.idempotencyIdx[op.IdempotencyKey]; ok {
@@ -140,11 +143,19 @@ func (f *OperationFSM) applyCreateOperation(data json.RawMessage) interface{} {
 				return CreateOperationResult{OperationID: existingID, Existing: true}
 			}
 		}
+	}
+
+	if _, exists := f.operations[op.ID]; exists {
+		return fmt.Errorf("operation ID already exists: %s", op.ID)
+	}
+
+	if op.IdempotencyKey != "" {
 		f.idempotencyIdx[op.IdempotencyKey] = op.ID
 	}
 
-	f.operations[op.ID] = &op
-	return CreateOperationResult{OperationID: op.ID, Existing: false}
+	clone := op.Clone()
+	f.operations[clone.ID] = clone
+	return CreateOperationResult{OperationID: clone.ID, Existing: false}
 }
 
 func (f *OperationFSM) applyUpdateOperation(data json.RawMessage) interface{} {
@@ -243,7 +254,7 @@ func (f *OperationFSM) Snapshot() (raft.FSMSnapshot, error) {
 		ActiveOps:     make(map[string]ActiveOp, len(f.activeOps)),
 	}
 	for k, v := range f.operations {
-		snap.Operations[k] = *v
+		snap.Operations[k] = *v.Clone()
 	}
 	for k, v := range f.activeOps {
 		snap.ActiveOps[k] = *v
@@ -262,25 +273,101 @@ func (f *OperationFSM) Restore(r io.ReadCloser) error {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return fmt.Errorf("OperationFSM.Restore: unmarshal: %w", err)
 	}
+	if snap.SchemaVersion != fsmSchemaVersion {
+		return fmt.Errorf("OperationFSM.Restore: unsupported schema version %d (supported: %d)", snap.SchemaVersion, fsmSchemaVersion)
+	}
+
+	operations := make(map[string]*model.Operation, len(snap.Operations))
+	idempotencyIdx := make(map[string]string, len(snap.Operations))
+	for key, op := range snap.Operations {
+		if err := validateSnapshotOperation(key, &op); err != nil {
+			return fmt.Errorf("OperationFSM.Restore: %w", err)
+		}
+		if _, exists := operations[op.ID]; exists {
+			return fmt.Errorf("OperationFSM.Restore: duplicate operation ID %q", op.ID)
+		}
+		operations[op.ID] = op.Clone()
+		if op.IdempotencyKey != "" {
+			if existingID, exists := idempotencyIdx[op.IdempotencyKey]; exists && existingID != op.ID {
+				return fmt.Errorf("OperationFSM.Restore: idempotency key %q maps to both %q and %q", op.IdempotencyKey, existingID, op.ID)
+			}
+			idempotencyIdx[op.IdempotencyKey] = op.ID
+		}
+	}
+
+	activeOps := make(map[string]*ActiveOp, len(snap.ActiveOps))
+	for clusterName, active := range snap.ActiveOps {
+		if clusterName == "" {
+			return fmt.Errorf("OperationFSM.Restore: active op has empty cluster name")
+		}
+		if active.OperationID == "" {
+			return fmt.Errorf("OperationFSM.Restore: active op for cluster %q has empty operation ID", clusterName)
+		}
+		clone := active
+		activeOps[clusterName] = &clone
+	}
 
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 
-	f.operations = make(map[string]*model.Operation, len(snap.Operations))
-	f.idempotencyIdx = make(map[string]string, len(snap.Operations))
-	for k, v := range snap.Operations {
-		op := v
-		f.operations[k] = &op
-		if op.IdempotencyKey != "" {
-			f.idempotencyIdx[op.IdempotencyKey] = op.ID
+	f.operations = operations
+	f.idempotencyIdx = idempotencyIdx
+	f.activeOps = activeOps
+	return nil
+}
+
+func validateSnapshotOperation(key string, op *model.Operation) error {
+	if key == "" || op.ID == "" {
+		return fmt.Errorf("operation has empty ID")
+	}
+	if key != op.ID {
+		return fmt.Errorf("operation map key %q does not match operation ID %q", key, op.ID)
+	}
+	if op.SchemaVersion > 1 {
+		return fmt.Errorf("operation %q has unsupported schema version %d", op.ID, op.SchemaVersion)
+	}
+	if !validOpStatus(op.Status) {
+		return fmt.Errorf("operation %q has invalid status %q", op.ID, op.Status)
+	}
+
+	taskIDs := make(map[string]struct{}, len(op.Tasks))
+	for _, task := range op.Tasks {
+		if task.ID == "" {
+			return fmt.Errorf("operation %q has a task with empty ID", op.ID)
+		}
+		if _, exists := taskIDs[task.ID]; exists {
+			return fmt.Errorf("operation %q has duplicate task ID %q", op.ID, task.ID)
+		}
+		taskIDs[task.ID] = struct{}{}
+		if task.OperationID != "" && task.OperationID != op.ID {
+			return fmt.Errorf("task %q belongs to operation %q, not %q", task.ID, task.OperationID, op.ID)
+		}
+		if !validTaskStatus(task.Status) {
+			return fmt.Errorf("task %q has invalid status %q", task.ID, task.Status)
 		}
 	}
-	f.activeOps = make(map[string]*ActiveOp, len(snap.ActiveOps))
-	for k, v := range snap.ActiveOps {
-		a := v
-		f.activeOps[k] = &a
-	}
 	return nil
+}
+
+func validOpStatus(status model.OpStatus) bool {
+	switch status {
+	case model.OpPending, model.OpAccepted, model.OpRunning, model.OpSucceeded,
+		model.OpFailed, model.OpInterrupted, model.OpNeedsIntervention,
+		model.OpRejected, model.OpSuperseded:
+		return true
+	default:
+		return false
+	}
+}
+
+func validTaskStatus(status model.TaskStatus) bool {
+	switch status {
+	case model.TaskPending, model.TaskDispatched, model.TaskRunning,
+		model.TaskSucceeded, model.TaskFailed, model.TaskUnknown, model.TaskSkipped:
+		return true
+	default:
+		return false
+	}
 }
 
 // Persist implements raft.FSMSnapshot.
@@ -309,8 +396,7 @@ func (f *OperationFSM) GetOperation(id string) *model.Operation {
 	if op == nil {
 		return nil
 	}
-	clone := *op
-	return &clone
+	return op.Clone()
 }
 
 func (f *OperationFSM) GetOperationByIdempotencyKey(key string) *model.Operation {
@@ -324,8 +410,7 @@ func (f *OperationFSM) GetOperationByIdempotencyKey(key string) *model.Operation
 	if op == nil {
 		return nil
 	}
-	clone := *op
-	return &clone
+	return op.Clone()
 }
 
 func (f *OperationFSM) GetActiveOp(clusterName string) *ActiveOp {
@@ -345,7 +430,7 @@ func (f *OperationFSM) ListOperations(clusterName string) []model.Operation {
 	var result []model.Operation
 	for _, op := range f.operations {
 		if op.ClusterName == clusterName {
-			result = append(result, *op)
+			result = append(result, *op.Clone())
 		}
 	}
 	return result
@@ -357,21 +442,10 @@ func (f *OperationFSM) NonTerminalOperations() []model.Operation {
 	var result []model.Operation
 	for _, op := range f.operations {
 		if !op.Status.IsTerminal() {
-			result = append(result, *op)
+			result = append(result, *op.Clone())
 		}
 	}
 	return result
-}
-
-// InsertOperation directly inserts an operation for testing.
-func (f *OperationFSM) InsertOperation(op model.Operation) {
-	f.mtx.Lock()
-	defer f.mtx.Unlock()
-	clone := op
-	f.operations[op.ID] = &clone
-	if op.IdempotencyKey != "" {
-		f.idempotencyIdx[op.IdempotencyKey] = op.ID
-	}
 }
 
 func (f *OperationFSM) CurrentFencingToken(clusterName string) uint64 {
