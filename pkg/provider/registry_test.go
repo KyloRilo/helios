@@ -37,6 +37,10 @@ func TestNewRegistryFromFactoryRedactsSecretsFromMessage(t *testing.T) {
 		{name: "quoted assignment", input: `token="two word secret"`, secret: "two word secret"},
 		{name: "case insensitive key", input: "API_KEY=apikey", secret: "apikey"},
 		{name: "aws access key id", input: "AKIA1234567890ABCDEF", secret: "AKIA1234567890ABCDEF"},
+		{name: "json double quoted", input: `{"password":"json secret"}`, secret: "json secret"},
+		{name: "json single quoted", input: `{'token':'json token'}`, secret: "json token"},
+		{name: "json aws access key", input: `{"aws_access_key_id":"AKIA1234567890ABCDEF"}`, secret: "AKIA1234567890ABCDEF"},
+		{name: "json secret access key", input: `{"secret_access_key":"json aws secret"}`, secret: "json aws secret"},
 	}
 
 	for _, tc := range cases {
