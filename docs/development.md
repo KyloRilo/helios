@@ -76,7 +76,7 @@ GitHub Actions (`.github/workflows/ci.yml`):
 
 ### Backlog Issue Synchronization
 
-`.github/workflows/backlog-issues.yml` synchronizes reviewed story batches from `docs/backlog/` into GitHub issues after they merge to `master`. It runs on `docs/backlog/**` changes and supports manual `workflow_dispatch` recovery when dispatched against `master`.
+`.github/workflows/backlog-issues.yml` synchronizes reviewed story batches from `docs/backlog/` into GitHub issues after they merge to `master`. It runs on `docs/backlog/**` changes and supports manual `workflow_dispatch` recovery when dispatched against `master`. Each run reconciles all batches so a newer queued push cannot cause an earlier batch to be skipped.
 
 The parser and synchronizer live in `scripts/backlog/sync_issues.py`:
 

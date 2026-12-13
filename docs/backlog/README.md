@@ -19,7 +19,7 @@ Backlog batches are reviewed documents that become GitHub issues after they merg
 3. Open a pull request labeled `backlog` and `P0`, `P1`, or `P2` as appropriate. Assign it to the backlog owner.
 4. Review scope, acceptance criteria, dependencies, and cross-references in that pull request. Both the native OpenAI reviewer and the Helios review application review these changes.
 5. Merge the reviewed batch to `master`.
-6. The `Backlog issues` workflow detects changes under `docs/backlog/`, parses the merged batch, and creates one issue per new story.
+6. The `Backlog issues` workflow detects changes under `docs/backlog/` and reconciles all batches. Reconciling all batches on every run prevents a newer queued push from dropping a backlog batch when GitHub coalesces pending workflow runs.
 
 The workflow never creates duplicate issues for a story ID already present in an issue title or issue-body marker. It assigns new issues to the configured backlog owner and applies `story`, priority, and phase labels. Stories already marked `Done` in the tracker are created closed with the `completed` label. Every story in a batch is assigned to the batch milestone, including stories that already existed before milestone automation was introduced.
 

@@ -122,7 +122,7 @@ def phase_for(text, position):
 
 
 def section_end(text, start, next_story):
-    candidates = [next_story] if next_story is not None else []
+    candidates = [next_story if next_story is not None else len(text), len(text)]
     next_phase = re.search(r"^#\s+Phase\s+\d+\b", text[start:], re.MULTILINE)
     if next_phase:
         candidates.append(start + next_phase.start())
@@ -360,7 +360,7 @@ def create_issue(repo, assignee, story, milestone_number, dry_run):
     for label in story.labels:
         command.extend(["--label", label])
     if milestone_number is not None:
-        command.extend(["--milestone", str(milestone_number)])
+        command.extend(["--milestone", story.milestone_title])
     url = run(command)
     print(f"created {story.story_id}: {url}")
 

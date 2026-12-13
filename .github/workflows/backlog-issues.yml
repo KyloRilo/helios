@@ -40,29 +40,6 @@ jobs:
           BACKLOG_ASSIGNEE: KyloRilo
         shell: bash
         run: |
-          before="${{ github.event.before }}"
-          after="${{ github.sha }}"
-          if [[ -z "$before" || "$before" =~ ^0+$ ]] || ! git cat-file -e "$before^{commit}" 2>/dev/null; then
-            changed=$(git diff-tree --no-commit-id --name-status -r --diff-filter=AMR "$after" -- docs/backlog)
-          else
-            changed=$(git diff --name-status --find-renames --diff-filter=AMR "$before" "$after" -- docs/backlog)
-          fi
-
-          files=()
-          while IFS=$'\t' read -r status first second; do
-            if [[ "$status" == R* ]]; then
-              file="$second"
-            else
-              file="$first"
-            fi
-            if [[ "$file" == *.md && -f "$file" ]]; then
-              files+=("$file")
-            fi
-          done <<< "$changed"
-
-          if [[ ${#files[@]} -eq 0 ]]; then
-            echo "No added, modified, or renamed backlog batches to synchronize."
-            exit 0
-          fi
-
-          python3 scripts/backlog/sync_issues.py "${files[@]}"
+          # Reconcile every batch. GitHub keeps only one pending run per
+          # concurrency group, so a per-push diff can drop an earlier batch.
+          python3 scripts/backlog/sync_issues.py --all
