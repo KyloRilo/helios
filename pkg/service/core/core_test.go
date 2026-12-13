@@ -639,6 +639,38 @@ func TestStartCluster_MissingProviderIsNotSkipped(t *testing.T) {
 	}
 }
 
+func TestStartCluster_SkipsCreateStartedResources(t *testing.T) {
+	tp := &createStartedProvider{
+		FakeProvider: infra.NewFakeProvider("aws"),
+		resourceType: compute.ResInstance,
+	}
+	reg := infra.NewRegistry()
+	if err := reg.Register(tp); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewCoreService(t.Context(), CoreArgs{
+		Conf: &model.HCluster{
+			Name:     "aws-cluster",
+			Services: []model.HService{{Name: "web", Image: "ami-123"}},
+		},
+		Registry: reg,
+	})
+	rs := model.NewResourceState(model.ResourceID{Cluster: "aws-cluster", Name: "web"}, "aws", compute.ResInstance, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "i-123"
+	svc.SetResourceState(&model.ClusterResourceState{
+		ClusterName: "aws-cluster",
+		Resources:   []model.ResourceState{*rs},
+	})
+
+	if err := svc.StartCluster(t.Context()); err != nil {
+		t.Fatalf("StartCluster: %v", err)
+	}
+	if tp.startCalls != 0 {
+		t.Fatalf("create-started instance should not be started again, got %d calls", tp.startCalls)
+	}
+}
+
 func TestNewCoreService_ConfiguresReconcilerExpanders(t *testing.T) {
 	tp := newTestProvider()
 	reg := buildRegistry(tp)
