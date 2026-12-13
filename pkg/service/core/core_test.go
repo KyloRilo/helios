@@ -550,8 +550,13 @@ func TestApplyPlanReplanIsNoop(t *testing.T) {
 	if webRS.ProviderID == "" {
 		t.Fatal("expected web provider ID")
 	}
-	if webRS.DesiredRev != desired.Revision {
-		t.Fatalf("desired revision = %q, want %q", webRS.DesiredRev, desired.Revision)
+	webDesired := desired.Lookup("web")
+	if webDesired == nil {
+		t.Fatal("web desired resource missing")
+	}
+	wantRev := model.ResourceRevisionForDesired(*webDesired)
+	if webRS.DesiredRev != wantRev {
+		t.Fatalf("desired revision = %q, want %q", webRS.DesiredRev, wantRev)
 	}
 	if webRS.LastOperation == nil || webRS.LastOperation.OperationID == "" {
 		t.Fatalf("last operation not recorded: %#v", webRS.LastOperation)

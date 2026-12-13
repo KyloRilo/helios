@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/google/uuid"
@@ -33,26 +34,26 @@ type normalizedCluster struct {
 }
 
 type normalizedService struct {
-	Name         string              `json:"name"`
-	Image        string              `json:"image,omitempty"`
-	Build        *normalizedBuild    `json:"build,omitempty"`
-	Command      string              `json:"command,omitempty"`
-	Entrypoint   string              `json:"entrypoint,omitempty"`
-	WorkingDir   string              `json:"working_dir,omitempty"`
-	User         string              `json:"user,omitempty"`
-	Hostname     string              `json:"hostname,omitempty"`
-	Restart      string              `json:"restart,omitempty"`
-	Replicas     int                 `json:"replicas,omitempty"`
-	EnvFile      string              `json:"env_file,omitempty"`
-	Ports        [][2]string         `json:"ports,omitempty"`
-	Volumes      [][2]string         `json:"volumes,omitempty"`
-	Environment  [][2]string         `json:"environment,omitempty"`
-	Labels       [][2]string         `json:"labels,omitempty"`
-	Expose       []string            `json:"expose,omitempty"`
-	Networks     []string            `json:"networks,omitempty"`
-	DependsOn    []string            `json:"depends_on,omitempty"`
-	Healthchecks []normalizedHC      `json:"healthchecks,omitempty"`
-	Resources    *normalizedRes      `json:"resources,omitempty"`
+	Name         string           `json:"name"`
+	Image        string           `json:"image,omitempty"`
+	Build        *normalizedBuild `json:"build,omitempty"`
+	Command      string           `json:"command,omitempty"`
+	Entrypoint   string           `json:"entrypoint,omitempty"`
+	WorkingDir   string           `json:"working_dir,omitempty"`
+	User         string           `json:"user,omitempty"`
+	Hostname     string           `json:"hostname,omitempty"`
+	Restart      string           `json:"restart,omitempty"`
+	Replicas     int              `json:"replicas,omitempty"`
+	EnvFile      string           `json:"env_file,omitempty"`
+	Ports        [][2]string      `json:"ports,omitempty"`
+	Volumes      [][2]string      `json:"volumes,omitempty"`
+	Environment  [][2]string      `json:"environment,omitempty"`
+	Labels       [][2]string      `json:"labels,omitempty"`
+	Expose       []string         `json:"expose,omitempty"`
+	Networks     []string         `json:"networks,omitempty"`
+	DependsOn    []string         `json:"depends_on,omitempty"`
+	Healthchecks []normalizedHC   `json:"healthchecks,omitempty"`
+	Resources    *normalizedRes   `json:"resources,omitempty"`
 }
 
 type normalizedBuild struct {
@@ -63,23 +64,23 @@ type normalizedBuild struct {
 }
 
 type normalizedHC struct {
-	Name                   string `json:"name"`
-	Interval               string `json:"interval,omitempty"`
-	Timeout                string `json:"timeout,omitempty"`
-	Test                   string `json:"test,omitempty"`
-	HTTP                   string `json:"http,omitempty"`
-	Method                 string `json:"method,omitempty"`
-	TCP                    string `json:"tcp,omitempty"`
-	UDP                    string `json:"udp,omitempty"`
-	GRPC                   string `json:"grpc,omitempty"`
+	Name                   string   `json:"name"`
+	Interval               string   `json:"interval,omitempty"`
+	Timeout                string   `json:"timeout,omitempty"`
+	Test                   string   `json:"test,omitempty"`
+	HTTP                   string   `json:"http,omitempty"`
+	Method                 string   `json:"method,omitempty"`
+	TCP                    string   `json:"tcp,omitempty"`
+	UDP                    string   `json:"udp,omitempty"`
+	GRPC                   string   `json:"grpc,omitempty"`
 	Args                   []string `json:"args,omitempty"`
-	TLSSkipVerify          bool   `json:"tls_skip_verify,omitempty"`
-	GRPCUseTLS             bool   `json:"grpc_use_tls,omitempty"`
-	Retries                int    `json:"retries,omitempty"`
-	StartPeriod            string `json:"start_period,omitempty"`
-	SuccessBeforePassing   int    `json:"success_before_passing,omitempty"`
-	FailuresBeforeCritical int    `json:"failures_before_critical,omitempty"`
-	DeregisterAfter        string `json:"deregister_after,omitempty"`
+	TLSSkipVerify          bool     `json:"tls_skip_verify,omitempty"`
+	GRPCUseTLS             bool     `json:"grpc_use_tls,omitempty"`
+	Retries                int      `json:"retries,omitempty"`
+	StartPeriod            string   `json:"start_period,omitempty"`
+	SuccessBeforePassing   int      `json:"success_before_passing,omitempty"`
+	FailuresBeforeCritical int      `json:"failures_before_critical,omitempty"`
+	DeregisterAfter        string   `json:"deregister_after,omitempty"`
 }
 
 type normalizedRes struct {
@@ -100,23 +101,23 @@ func normalizeCluster(c HCluster) normalizedCluster {
 
 func normalizeService(s HService) normalizedService {
 	ns := normalizedService{
-		Name:       s.Name,
-		Image:      s.Image,
-		Command:    s.Command,
-		Entrypoint: s.Entrypoint,
-		WorkingDir: s.WorkingDir,
-		User:       s.User,
-		Hostname:   s.Hostname,
-		Restart:    s.Restart,
-		Replicas:   s.Replicas,
-		EnvFile:    s.EnvFile,
-		Ports:      sortedMap(s.Ports),
-		Volumes:    sortedMap(s.Volumes),
+		Name:        s.Name,
+		Image:       s.Image,
+		Command:     s.Command,
+		Entrypoint:  s.Entrypoint,
+		WorkingDir:  s.WorkingDir,
+		User:        s.User,
+		Hostname:    s.Hostname,
+		Restart:     s.Restart,
+		Replicas:    s.Replicas,
+		EnvFile:     s.EnvFile,
+		Ports:       sortedMap(s.Ports),
+		Volumes:     sortedMap(s.Volumes),
 		Environment: sortedMap(s.Environment),
-		Labels:     sortedMap(s.Labels),
-		Expose:     sortedStrings(s.Expose),
-		Networks:   sortedStrings(s.Networks),
-		DependsOn:  sortedStrings(s.DependsOn),
+		Labels:      sortedMap(s.Labels),
+		Expose:      sortedStrings(s.Expose),
+		Networks:    sortedStrings(s.Networks),
+		DependsOn:   sortedStrings(s.DependsOn),
 	}
 
 	if s.Build != nil {
@@ -167,6 +168,73 @@ func normalizeService(s HService) normalizedService {
 	return ns
 }
 
+type normalizedNode struct {
+	Name         string               `json:"name"`
+	ResourceType string               `json:"resource_type"`
+	Scope        string               `json:"scope,omitempty"`
+	Image        string               `json:"image,omitempty"`
+	Cmd          string               `json:"cmd,omitempty"`
+	Entrypoint   string               `json:"entrypoint,omitempty"`
+	WorkingDir   string               `json:"working_dir,omitempty"`
+	User         string               `json:"user,omitempty"`
+	Hostname     string               `json:"hostname,omitempty"`
+	Restart      string               `json:"restart,omitempty"`
+	Replicas     int                  `json:"replicas,omitempty"`
+	EnvFile      string               `json:"env_file,omitempty"`
+	Ports        [][2]string          `json:"ports,omitempty"`
+	Volumes      [][2]string          `json:"volumes,omitempty"`
+	Env          [][2]string          `json:"env,omitempty"`
+	Labels       [][2]string          `json:"labels,omitempty"`
+	Expose       []string             `json:"expose,omitempty"`
+	Networks     []string             `json:"networks,omitempty"`
+	DependsOn    []string             `json:"depends_on,omitempty"`
+	Context      *compute.Context     `json:"context,omitempty"`
+	Healthcheck  *compute.Healthcheck `json:"healthcheck,omitempty"`
+	Resources    *compute.Resources   `json:"resources,omitempty"`
+	Tags         []string             `json:"tags,omitempty"`
+	Properties   [][2]json.RawMessage `json:"properties,omitempty"`
+}
+
+func normalizeNode(n *compute.Node) normalizedNode {
+	return normalizedNode{
+		Name:         n.Name,
+		ResourceType: string(n.EffectiveType()),
+		Scope:        n.Scope,
+		Image:        n.Image,
+		Cmd:          n.Cmd,
+		Entrypoint:   n.Entrypoint,
+		WorkingDir:   n.WorkingDir,
+		User:         n.User,
+		Hostname:     n.Hostname,
+		Restart:      string(n.Restart),
+		Replicas:     n.Replicas,
+		EnvFile:      n.EnvFile,
+		Ports:        sortedMap(portsToMap(n.Ports)),
+		Volumes:      sortedMap(n.Volumes),
+		Env:          sortedMap(n.Env),
+		Labels:       sortedMap(n.Labels),
+		Expose:       sortedStrings(n.Expose),
+		Networks:     sortedStrings(n.Networks),
+		DependsOn:    sortedStrings(n.DependsOn),
+		Context:      n.Context,
+		Healthcheck:  n.Healthcheck,
+		Resources:    n.Resources,
+		Tags:         sortedStrings(n.Tags),
+		Properties:   canonicalProperties(n.Properties),
+	}
+}
+
+func portsToMap(p compute.Ports) map[string]string {
+	if p == nil {
+		return nil
+	}
+	m := make(map[string]string, len(p))
+	for k, v := range p {
+		m[k] = v
+	}
+	return m
+}
+
 func sortedMap(m map[string]string) [][2]string {
 	if len(m) == 0 {
 		return nil
@@ -193,67 +261,7 @@ func sortedStrings(s []string) []string {
 	return out
 }
 
-type normalizedNode struct {
-	Name         string              `json:"name"`
-	ResourceType string              `json:"resource_type"`
-	Image        string              `json:"image,omitempty"`
-	Cmd          string              `json:"cmd,omitempty"`
-	Entrypoint   string              `json:"entrypoint,omitempty"`
-	WorkingDir   string              `json:"working_dir,omitempty"`
-	User         string              `json:"user,omitempty"`
-	Hostname     string              `json:"hostname,omitempty"`
-	Restart      string              `json:"restart,omitempty"`
-	Replicas     int                 `json:"replicas,omitempty"`
-	EnvFile      string              `json:"env_file,omitempty"`
-	Scope        string              `json:"scope,omitempty"`
-	Ports        [][2]string         `json:"ports,omitempty"`
-	Volumes      [][2]string         `json:"volumes,omitempty"`
-	Env          [][2]string         `json:"env,omitempty"`
-	Labels       [][2]string         `json:"labels,omitempty"`
-	Properties   [][2]string         `json:"properties,omitempty"`
-	Expose       []string            `json:"expose,omitempty"`
-	Networks     []string            `json:"networks,omitempty"`
-	DependsOn    []string            `json:"depends_on,omitempty"`
-}
-
-func normalizeNode(n *compute.Node) normalizedNode {
-	nn := normalizedNode{
-		Name:         n.Name,
-		ResourceType: string(n.EffectiveType()),
-		Image:        n.Image,
-		Cmd:          n.Cmd,
-		Entrypoint:   n.Entrypoint,
-		WorkingDir:   n.WorkingDir,
-		User:         n.User,
-		Hostname:     n.Hostname,
-		Restart:      string(n.Restart),
-		Replicas:     n.Replicas,
-		EnvFile:      n.EnvFile,
-		Scope:        n.Scope,
-		Ports:        sortedMap(portsToMap(n.Ports)),
-		Volumes:      sortedMap(n.Volumes),
-		Env:          sortedMap(n.Env),
-		Labels:       sortedMap(n.Labels),
-		Properties:   sortedAnyMap(n.Properties),
-		Expose:       sortedStrings(n.Expose),
-		Networks:     sortedStrings(n.Networks),
-		DependsOn:    sortedStrings(n.DependsOn),
-	}
-	return nn
-}
-
-func portsToMap(p compute.Ports) map[string]string {
-	if p == nil {
-		return nil
-	}
-	m := make(map[string]string, len(p))
-	for k, v := range p {
-		m[k] = v
-	}
-	return m
-}
-
-func sortedAnyMap(m map[string]any) [][2]string {
+func canonicalProperties(m map[string]any) [][2]json.RawMessage {
 	if len(m) == 0 {
 		return nil
 	}
@@ -262,9 +270,15 @@ func sortedAnyMap(m map[string]any) [][2]string {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	pairs := make([][2]string, len(keys))
-	for i, k := range keys {
-		pairs[i] = [2]string{k, fmt.Sprintf("%v", m[k])}
+	pairs := make([][2]json.RawMessage, 0, len(keys))
+	for _, k := range keys {
+		data, err := json.Marshal(m[k])
+		if err != nil {
+			// Keep an explicit error marker so non-JSON values cannot
+			// silently compare equal.
+			data = []byte(fmt.Sprintf("\"unmarshalable:%T\"", m[k]))
+		}
+		pairs = append(pairs, [2]json.RawMessage{json.RawMessage(strconv.Quote(k)), data})
 	}
 	return pairs
 }
@@ -277,4 +291,11 @@ func ResourceRevision(n *compute.Node) string {
 	data, _ := json.Marshal(norm)
 	sum := sha256.Sum256(data)
 	return fmt.Sprintf("sha256:%x", sum)
+}
+
+// ResourceRevisionForDesired computes a content hash for a normalized desired
+// resource. It uses the same canonical node representation as provider
+// translation, ensuring every deployment-relevant field is covered.
+func ResourceRevisionForDesired(r DesiredResource) string {
+	return ResourceRevision(r.CanonicalNode())
 }

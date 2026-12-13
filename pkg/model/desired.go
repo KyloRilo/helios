@@ -315,6 +315,69 @@ func cloneAny(v any) any {
 	}
 }
 
+// ToNode converts a desired resource into its canonical compute-node
+// representation. This is the single source used by translation and revision
+// hashing so planning, provider execution, and persistence agree on identity
+// and definition fields.
+func (r DesiredResource) ToNode() *compute.Node {
+	opts := []compute.NodeOption{
+		compute.WithName(r.ID.Name),
+		compute.WithScope(r.ID.Scope),
+		compute.WithResourceType(r.EffectiveType()),
+		compute.WithCmd(r.Service.Command),
+		compute.WithEntrypoint(r.Service.Entrypoint),
+		compute.WithPorts(r.Service.Ports),
+		compute.WithExpose(r.Service.Expose),
+		compute.WithVolumes(r.Service.Volumes),
+		compute.WithEnv(r.Service.Environment),
+		compute.WithEnvFile(r.Service.EnvFile),
+		compute.WithHostname(r.Service.Hostname),
+		compute.WithWorkingDir(r.Service.WorkingDir),
+		compute.WithUser(r.Service.User),
+		compute.WithLabels(r.Service.Labels),
+		compute.WithDependsOn(r.DependsOn),
+		compute.WithRestart(compute.RestartPolicy(r.Service.Restart)),
+		compute.WithReplicas(r.Service.Replicas),
+		compute.WithNetworks(r.Service.Networks),
+		compute.WithProperties(r.Properties),
+	}
+	if r.Service.Build != nil {
+		opts = append(opts, compute.WithContext(&compute.Context{
+			Path:   r.Service.Build.Context,
+			File:   r.Service.Build.Dockerfile,
+			Args:   r.Service.Build.Args,
+			Target: r.Service.Build.Target,
+		}))
+	} else if r.Service.Image != "" {
+		opts = append(opts, compute.WithImage(r.Service.Image))
+	}
+	for _, hc := range r.Service.Healthchecks {
+		opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
+			Test:        hc.Test,
+			Interval:    hc.Interval,
+			Timeout:     hc.Timeout,
+			Retries:     hc.Retries,
+			StartPeriod: hc.StartPeriod,
+		}))
+		break
+	}
+	if r.Service.Resources != nil {
+		opts = append(opts, compute.WithResources(&compute.Resources{
+			CPULimit:          r.Service.Resources.CPULimit,
+			MemoryLimit:       r.Service.Resources.MemoryLimit,
+			CPUReservation:    r.Service.Resources.CPUReservation,
+			MemoryReservation: r.Service.Resources.MemoryReservation,
+		}))
+	}
+	return compute.NewNode(opts...)
+}
+
+// CanonicalNode returns a deep-copied compute node for revision hashing or
+// provider execution. Mutation of the result cannot alter the desired resource.
+func (r DesiredResource) CanonicalNode() *compute.Node {
+	return r.Clone().ToNode()
+}
+
 // EffectiveType returns the resource type, defaulting to "container" when unset.
 func (r *DesiredResource) EffectiveType() compute.ResourceType {
 	if r.ResourceType == "" {

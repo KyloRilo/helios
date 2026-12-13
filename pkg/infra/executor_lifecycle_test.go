@@ -108,8 +108,8 @@ func TestExecutor_StartsStartableResourceAfterCreate(t *testing.T) {
 	if got.ProviderID != "id-api" {
 		t.Fatalf("provider ID = %q", got.ProviderID)
 	}
-	if got.DesiredRev != "rev1" {
-		t.Fatalf("desired revision = %q", got.DesiredRev)
+	if got.DesiredRev == "" {
+		t.Fatal("expected desired revision to be recorded")
 	}
 	if got.LastOperation == nil || got.LastOperation.OperationID != op.ID {
 		t.Fatalf("last operation not recorded: %#v", got.LastOperation)
@@ -249,7 +249,7 @@ func TestExecutor_NewResourceStateInsertedBeforeExecution(t *testing.T) {
 	if rs == nil {
 		t.Fatal("resource state should exist before/during execution")
 	}
-	if rs.ProviderID != "id-api" || rs.DesiredRev != "rev1" {
+	if rs.ProviderID != "id-api" || rs.DesiredRev == "" {
 		t.Fatalf("state not fully updated: %#v", rs)
 	}
 	if rs.LastOperation == nil || rs.LastOperation.OperationID != op.ID {

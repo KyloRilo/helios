@@ -2,6 +2,7 @@ package infra
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -283,7 +284,7 @@ func (ip *InfraPlanner) planResource(
 		Desired:      &desiredCopy,
 		ResourceType: dr.EffectiveType(),
 		Provider:     dr.Provider,
-		DesiredRev:   desiredRev,
+		DesiredRev:   desiredRevisionForResource(dr, desiredRev),
 		DependsOn:    model.ResolveDependencyKeys(dr.ID, dr.DependsOn),
 	}
 
@@ -319,9 +320,9 @@ func (ip *InfraPlanner) planResource(
 		return action
 	}
 
-	if ip.hasRevisionChanged(dr, rs, desiredRev) {
+	if rs.DesiredRev != "" && action.DesiredRev != "" && rs.DesiredRev != action.DesiredRev {
 		action.Op = InfraOpUpdate
-		action.Reason = fmt.Sprintf("revision changed: %s → %s", rs.DesiredRev, desiredRev)
+		action.Reason = fmt.Sprintf("revision changed: %s → %s", rs.DesiredRev, action.DesiredRev)
 		return action
 	}
 
@@ -335,9 +336,13 @@ func (ip *InfraPlanner) planResource(
 	return action
 }
 
-func (ip *InfraPlanner) hasRevisionChanged(dr model.DesiredResource, rs *model.ResourceState, desiredRev string) bool {
-	if rs.DesiredRev == "" || desiredRev == "" {
-		return false
+// desiredRevisionForResource returns a canonical per-resource revision for
+// normal SHA-based desired state. Synthetic/legacy cluster revisions (used by
+// older tests and callers) keep their original value so existing state records
+// remain comparable during migration.
+func desiredRevisionForResource(dr model.DesiredResource, clusterRevision string) string {
+	if !strings.HasPrefix(clusterRevision, "sha256:") {
+		return clusterRevision
 	}
-	return rs.DesiredRev != desiredRev
+	return model.ResourceRevisionForDesired(dr)
 }

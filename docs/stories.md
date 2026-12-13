@@ -52,7 +52,7 @@ A story is complete only when:
 | HELIOS-202 | Establish canonical scoped resource identity | P0 | — | Done — 2026-12-13 |
 | HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Done — 2026-12-13 |
 | HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Done — 2026-12-13 |
-| HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Not started |
+| HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Done — 2026-12-13 |
 | HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Not started |
 | HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Not started |
 | HELIOS-210 | Wire durable operation coordination through Raft | P0 | HELIOS-204 | Not started |
@@ -284,13 +284,31 @@ go vet ./...               PASS
 
 ### Acceptance criteria
 
-- [ ] Every desired, deployment-relevant field contributes to the resource revision.
-- [ ] Properties are encoded with deterministic, type-preserving canonical JSON or an equivalent scheme.
-- [ ] Map ordering, slice ordering where semantically irrelevant, and JSON round-trips do not change a revision.
-- [ ] Changing any field covered by the definition changes the revision.
-- [ ] Runtime fields such as provider ID, status, timestamps, and outputs do not change the desired revision.
-- [ ] Planner revision comparison uses the corrected resource revision rather than a cluster-wide revision as a proxy.
-- [ ] Tests cover typed properties, `ResourceRef`, every field class, and marshal/unmarshal stability.
+### Completed
+
+`ResourceRevision` now hashes a canonical node representation that includes identity, resource type, scope, image/build context, command/entrypoint, environment, ports, volumes, labels, networks, dependencies, tags, healthchecks, resources, and typed properties. Property values are encoded via deterministic JSON with sorted map keys, so booleans, strings, numbers, arrays, maps, and `ResourceRef`-shaped values retain distinct type semantics and remain stable across JSON round-trips.
+
+`DesiredResource.ToNode()`/`CanonicalNode()` provides the shared conversion used by `ResourceRevisionForDesired`. The planner computes a per-resource revision from each desired resource rather than comparing the cluster-wide revision, so changing one resource only updates that resource. Synthetic/legacy non-SHA revisions remain supported for backward compatibility.
+
+### Acceptance criteria
+
+- [x] Every desired, deployment-relevant field contributes to the resource revision.
+- [x] Properties are encoded with deterministic, type-preserving canonical JSON or an equivalent scheme.
+- [x] Map ordering, slice ordering where semantically irrelevant, and JSON round-trips do not change a revision.
+- [x] Changing any field covered by the definition changes the revision.
+- [x] Runtime fields such as provider ID, status, timestamps, and outputs do not change the desired revision.
+- [x] Planner revision comparison uses the corrected resource revision rather than a cluster-wide revision as a proxy.
+- [x] Tests cover typed properties, `ResourceRef`, every field class, and marshal/unmarshal stability.
+
+### Verification
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 

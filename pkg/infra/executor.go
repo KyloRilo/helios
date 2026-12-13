@@ -517,6 +517,9 @@ func ensureResourceForAction(state *model.ClusterResourceState, action InfraActi
 	if state.ResourceByName(action.ResourceName) != nil {
 		return
 	}
+	if action.DesiredRev != "" {
+		revision = action.DesiredRev
+	}
 	rs := model.NewResourceState(action.ResourceID, action.Provider, action.ResourceType, revision)
 	rs.DependsOn = append([]string(nil), action.DependsOn...)
 	state.UpsertResource(*rs)

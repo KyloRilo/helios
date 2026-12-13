@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -440,5 +441,135 @@ func TestResourceRevision_MapOrderIrrelevant(t *testing.T) {
 	)
 	if ResourceRevision(n1) != ResourceRevision(n2) {
 		t.Error("map order should not affect resource revision")
+	}
+}
+
+func TestResourceRevision_IncludesHealthcheckResourcesBuildContextAndTags(t *testing.T) {
+	base := compute.NewNode(compute.WithName("app"), compute.WithImage("myapp"))
+
+	withHealthcheck := compute.NewNode(compute.WithName("app"), compute.WithImage("myapp"),
+		compute.WithHealthcheck(&compute.Healthcheck{Test: "curl localhost", Interval: "10s"}))
+	withResources := compute.NewNode(compute.WithName("app"), compute.WithImage("myapp"),
+		compute.WithResources(&compute.Resources{CPULimit: "1.0"}))
+	withContext := compute.NewNode(compute.WithName("app"),
+		compute.WithContext(&compute.Context{Path: ".", File: "Dockerfile", Target: "prod"}))
+	withTags := compute.NewNode(compute.WithName("app"), compute.WithImage("myapp"),
+		compute.WithTags([]string{"blue"}))
+
+	cases := map[string]*compute.Node{
+		"healthcheck": withHealthcheck,
+		"resources":   withResources,
+		"context":     withContext,
+		"tags":        withTags,
+	}
+	for name, node := range cases {
+		if ResourceRevision(base) == ResourceRevision(node) {
+			t.Errorf("%s should change the resource revision", name)
+		}
+	}
+}
+
+func TestResourceRevision_PropertyTypesAreDistinct(t *testing.T) {
+	boolNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("enabled", true))
+	stringNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("enabled", "true"))
+	sliceNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("enabled", []string{"true"}))
+
+	if ResourceRevision(boolNode) == ResourceRevision(stringNode) {
+		t.Error("boolean true and string \"true\" must hash differently")
+	}
+	if ResourceRevision(boolNode) == ResourceRevision(sliceNode) {
+		t.Error("boolean and slice values must hash differently")
+	}
+}
+
+func TestResourceRevision_JSONRoundTripStable(t *testing.T) {
+	original := compute.NewNode(
+		compute.WithName("subnet"),
+		compute.WithScope("prod/network"),
+		compute.WithResourceType(compute.ResSubnet),
+		compute.WithProperties(map[string]any{
+			"cidr_block": "10.0.1.0/24",
+			"public":     true,
+			"zones":      []string{"a", "b"},
+			"tags":       map[string]any{"env": "prod", "tier": float64(2)},
+			"vpc_id":     map[string]any{"_ref": true, "resource": "vpc", "output": "id"},
+		}),
+	)
+
+	before := ResourceRevision(original)
+	data, err := json.Marshal(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored compute.Node
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	after := ResourceRevision(&restored)
+	if before != after {
+		t.Fatalf("revision changed after JSON round-trip:\n%s\n%s", before, after)
+	}
+}
+
+func TestResourceRevisionForDesired_CompleteAndDeterministic(t *testing.T) {
+	r := DesiredResource{
+		ID:       ResourceID{Cluster: "prod", Scope: "app", Name: "api"},
+		Provider: "docker",
+		Service: ServiceSpec{
+			Image:       "myapp:v1",
+			Command:     "serve",
+			Entrypoint:  "/entrypoint",
+			Environment: map[string]string{"A": "1", "B": "2"},
+			Ports:       map[string]string{"8080": "80"},
+			Volumes:     map[string]string{"/data": "/data"},
+			Labels:      map[string]string{"tier": "backend"},
+			Networks:    []string{"helios-prod"},
+			Build: &BuildSpec{
+				Context:    ".",
+				Dockerfile: "Dockerfile",
+				Args:       map[string]string{"GO": "1.26"},
+				Target:     "runtime",
+			},
+			Healthchecks: []HealthcheckSpec{{Test: "curl localhost", Interval: "10s"}},
+			Resources:    &ResourcesSpec{CPULimit: "1.0", MemoryLimit: "512m"},
+		},
+		Properties: map[string]any{
+			"bool":   true,
+			"string": "true",
+			"list":   []any{"a", float64(1)},
+		},
+		DependsOn: []string{"db"},
+	}
+
+	rev1 := ResourceRevisionForDesired(r)
+	rev2 := ResourceRevisionForDesired(r)
+	if rev1 != rev2 {
+		t.Fatalf("same desired resource produced different revisions: %s vs %s", rev1, rev2)
+	}
+	if len(rev1) < 7 || rev1[:7] != "sha256:" {
+		t.Fatalf("expected sha256 prefix, got %s", rev1)
+	}
+
+	clone := r.Clone()
+	clone.Service.Environment["A"] = "changed"
+	if ResourceRevisionForDesired(r) == ResourceRevisionForDesired(clone) {
+		t.Fatal("changing service environment should change revision")
+	}
+}
+
+func TestResourceRevision_PropertyNumericTypesCanonicalize(t *testing.T) {
+	intNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", int(2)))
+	int64Node := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", int64(2)))
+	floatNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", float64(2)))
+	stringNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", "2"))
+
+	if ResourceRevision(intNode) != ResourceRevision(int64Node) {
+		t.Error("int and int64 numeric values should canonicalize equally")
+	}
+	if ResourceRevision(intNode) != ResourceRevision(floatNode) {
+		t.Error("integral numeric values should canonicalize equally")
+	}
+	if ResourceRevision(intNode) == ResourceRevision(stringNode) {
+		t.Error("number 2 and string \"2\" must hash differently")
 	}
 }

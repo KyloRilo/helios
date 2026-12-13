@@ -315,7 +315,7 @@ func initResourceState(desired *model.DesiredState) *model.ClusterResourceState 
 		UpdatedAt:   time.Now().UTC(),
 	}
 	for _, dr := range desired.Resources {
-		rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
+		rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), model.ResourceRevisionForDesired(dr))
 		rs.DependsOn = append([]string(nil), dr.DependsOn...)
 		crs.Resources = append(crs.Resources, *rs)
 	}
@@ -481,14 +481,6 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 
 	// Ensure every desired resource is tracked before execution so the
 	// executor can persist provider IDs and operation metadata.
-	for _, dr := range desired.Resources {
-		if cs.state.ResourceByName(dr.ID.Key()) == nil {
-			rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
-			rs.DependsOn = append([]string(nil), dr.DependsOn...)
-			cs.state.UpsertResource(*rs)
-		}
-	}
-
 	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
 
 	// Update desired state and config to reflect the new target
