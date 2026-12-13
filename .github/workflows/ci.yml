@@ -5,6 +5,9 @@ on:
     branches: [ master ]
   pull_request:
     branches: [ master ]
+  schedule:
+    # Nightly at 06:00 UTC; scheduled workflows run on the default branch.
+    - cron: '0 6 * * *'
   workflow_dispatch:
 
 jobs:
@@ -61,7 +64,7 @@ jobs:
         run: go test -run '^$' ./test/integration/...
 
   docker-integration:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
