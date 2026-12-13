@@ -3,8 +3,8 @@ package infra
 import (
 	"context"
 
-	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
 )
 
 // Operation represents a lifecycle operation on a resource.
@@ -87,6 +87,12 @@ type Provider interface {
 
 	// List returns all resources of a given type known to the provider.
 	List(ctx context.Context, rt compute.ResourceType) ([]*compute.Node, error)
+}
+
+// CreateStartBehavior is an optional interface for providers whose Create
+// operation already starts a resource, making a separate Start call invalid.
+type CreateStartBehavior interface {
+	StartsOnCreate(resourceType compute.ResourceType) bool
 }
 
 // Builder is an optional interface for providers that support image/artifact builds.

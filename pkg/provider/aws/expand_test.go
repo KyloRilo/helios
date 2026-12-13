@@ -459,6 +459,9 @@ func TestAWSExpandPlanExecute_ProviderInputAndOutputs(t *testing.T) {
 	if result.HasFailures() {
 		t.Fatalf("execution failed: %#v", result.FailedResources())
 	}
+	if capture.startInstancesCalls != 0 {
+		t.Fatalf("RunInstances already starts EC2; StartInstances called %d times", capture.startInstancesCalls)
+	}
 
 	instance := capture.runInstanceInput
 	if instance == nil {

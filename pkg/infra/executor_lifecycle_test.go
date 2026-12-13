@@ -11,12 +11,13 @@ import (
 )
 
 type lifecycleProvider struct {
-	name      string
-	types     []compute.ResourceType
-	mu        sync.Mutex
-	calls     []string
-	createErr error
-	startErr  error
+	name           string
+	types          []compute.ResourceType
+	mu             sync.Mutex
+	calls          []string
+	createErr      error
+	startErr       error
+	startsOnCreate map[compute.ResourceType]bool
 }
 
 func (p *lifecycleProvider) Name() string                           { return p.name }
@@ -35,6 +36,9 @@ func (p *lifecycleProvider) Capabilities() []ResourceCapability {
 		caps[i] = DefaultCapabilities(t)
 	}
 	return caps
+}
+func (p *lifecycleProvider) StartsOnCreate(rt compute.ResourceType) bool {
+	return p.startsOnCreate[rt]
 }
 func (p *lifecycleProvider) Create(_ context.Context, n *compute.Node) (string, error) {
 	p.mu.Lock()
@@ -140,6 +144,39 @@ func TestExecutor_NonStartableResourceIsNotStarted(t *testing.T) {
 	prov.mu.Unlock()
 	if len(calls) != 1 || calls[0] != "create:vpc" {
 		t.Fatalf("create/destroy-only resource should not be started, got %v", calls)
+	}
+}
+
+func TestExecutor_CreateStartBehaviorSkipsStart(t *testing.T) {
+	prov := &lifecycleProvider{
+		name:           "aws",
+		types:          []compute.ResourceType{compute.ResInstance},
+		startsOnCreate: map[compute.ResourceType]bool{compute.ResInstance: true},
+	}
+	executor := NewPlanExecutor(newExecRC(prov))
+
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "aws", compute.ResInstance, "rev1")
+	state := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+	plan := &InfraPlan{
+		ClusterName: "prod",
+		Actions: []InfraAction{{
+			ResourceName: "web", ResourceID: rs.ID, ResourceType: compute.ResInstance,
+			Provider: "aws", Op: InfraOpCreate,
+		}},
+	}
+
+	result := executor.Execute(context.Background(), plan, state)
+	if result.HasFailures() {
+		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	}
+	prov.mu.Lock()
+	calls := append([]string(nil), prov.calls...)
+	prov.mu.Unlock()
+	if len(calls) != 1 || calls[0] != "create:web" {
+		t.Fatalf("create-started resource should not be started, got %v", calls)
+	}
+	if got := state.ResourceByName("web"); got.Status != model.ResStatusActive || got.ProviderID != "id-web" {
+		t.Fatalf("unexpected state after create-started resource: %#v", got)
 	}
 }
 

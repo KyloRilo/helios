@@ -244,9 +244,9 @@ Define and enforce the complete per-resource lifecycle in `PlanExecutor`, includ
 
 ### Completed
 
-The executor now executes the complete lifecycle for startable resources: create → start → active. Create/destroy-only resources skip start/stop. Resource state transitions are checked and surfaced as errors instead of silently ignored. New resources are inserted into cluster state before execution, so provider IDs, desired revisions, and last-operation metadata are recorded as each action succeeds.
+The executor now executes the complete lifecycle for startable resources: create → start → active. Providers that implement `CreateStartBehavior` (AWS EC2 `RunInstances`) skip the redundant start because create already launches the resource. Create/destroy-only resources skip start/stop. Resource state transitions are checked and surfaced as errors instead of silently ignored. New resources are inserted into cluster state before execution, so provider IDs, desired revisions, and last-operation metadata are recorded as each action succeeds.
 
-`PlanExecutor` and `InfraPlanner` share bounded lock striping for `ClusterResourceState` so planning and execution can safely run concurrently without an unbounded lock registry. Successful applies now re-plan as no-ops. OperationExecutor passes operation identity into executor updates and ensures resource state exists before task execution.
+`PlanExecutor` and `InfraPlanner` share bounded lock striping for `ClusterResourceState` so planning and execution can safely run concurrently without an unbounded lock registry. Provider lifecycle calls run outside the state lock; per-resource locks preserve same-resource serialization without serializing independent resources. Successful applies now re-plan as no-ops. OperationExecutor passes operation identity into executor updates and ensures resource state exists before task execution.
 
 ### Acceptance criteria
 

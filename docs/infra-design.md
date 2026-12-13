@@ -156,7 +156,7 @@ A `ResourceType.IsStartable() bool` method encodes this.
 | **(new)** | `SupportedTypes() []ResourceType` — capability advertisement | **Done** |
 | **(new)** | `Capabilities() []ResourceCapability` — per-type operation advertisement | **Done** |
 
-`Operation` type (`create`, `start`, `stop`, `remove`, `inspect`) and `ResourceCapability` struct define what each provider supports per resource type. `DefaultCapabilities(rt)` derives standard capabilities from `IsStartable()`.
+`Operation` type (`create`, `start`, `stop`, `remove`, `inspect`) and `ResourceCapability` struct define what each provider supports per resource type. `DefaultCapabilities(rt)` derives standard capabilities from `IsStartable()`. The optional `CreateStartBehavior` interface marks resource types whose `Create` already starts them (AWS EC2 instances), so the executor does not issue a separate `Start`.
 
 **Docker provider** implements: `container`, `network`, `volume`.
 **AWS provider** implements: `ec2_instance`, `vpc`, `subnet`, `security_group`, `ebs_volume`, `iam_role`, `iam_instance_profile`, `network_interface`, `route_table`.
@@ -328,6 +328,8 @@ The evolution is additive and backward-compatible at each step:
 At no point does a parallel execution path exist. Each step extends the existing chain.
 
 **Topological sorting:** Both `PlanExecutor` and `BuildInfraGraph` delegate to `model/graph.Graph.Levels()` for dependency ordering. The executor uses `Reverse().Levels()` for delete ordering. There is one topo-sort implementation (`model/graph`), not three.
+
+**Concurrency control:** `PlanExecutor` and `InfraPlanner` share bounded lock striping for `ClusterResourceState`. Executor provider calls run outside that lock; a per-resource lock serializes lifecycle operations on the same resource without reducing parallelism across independent resources.
 
 ---
 
