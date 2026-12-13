@@ -416,6 +416,11 @@ func (cs *CoreService) StartCluster(ctx context.Context) error {
 			ResourceType: rs.ResourceType,
 			Status:       compute.Created,
 		}
+		if !infra.RequiresStartAfterCreate(cs.registry, rs.ResourceType) {
+			node.Status = compute.Up
+			cs.registerNode(node)
+			continue
+		}
 		if err := cs.controller.Start(ctx, node); err != nil {
 			failed[rs.ID.Name] = err.Error()
 			continue

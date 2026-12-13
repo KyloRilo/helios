@@ -156,7 +156,7 @@ A `ResourceType.IsStartable() bool` method encodes this.
 | **(new)** | `SupportedTypes() []ResourceType` — capability advertisement | **Done** |
 | **(new)** | `Capabilities() []ResourceCapability` — per-type operation advertisement | **Done** |
 
-`Operation` type (`create`, `start`, `stop`, `remove`, `inspect`) and `ResourceCapability` struct define what each provider supports per resource type. `DefaultCapabilities(rt)` derives standard capabilities from `IsStartable()`. The optional `CreateStartBehavior` interface marks resource types whose `Create` already starts them (AWS EC2 instances), so the executor does not issue a separate `Start`.
+`Operation` type (`create`, `start`, `stop`, `remove`, `inspect`) and `ResourceCapability` struct define what each provider supports per resource type. `DefaultCapabilities(rt)` derives standard capabilities from `IsStartable()`. The optional `CreateStartBehavior` interface marks resource types whose `Create` already starts them (AWS EC2 instances). The shared `RequiresStartAfterCreate` helper is used by both `PlanExecutor` and `CoreService.StartCluster`, so neither path issues a separate `Start`.
 
 **Docker provider** implements: `container`, `network`, `volume`.
 **AWS provider** implements: `ec2_instance`, `vpc`, `subnet`, `security_group`, `ebs_volume`, `iam_role`, `iam_instance_profile`, `network_interface`, `route_table`.

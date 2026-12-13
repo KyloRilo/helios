@@ -652,15 +652,8 @@ func (e *PlanExecutor) failAction(state *model.ClusterResourceState, name string
 }
 
 func (e *PlanExecutor) startIfNeeded(ctx context.Context, node *compute.Node, action InfraAction) error {
-	if !node.EffectiveType().IsStartable() {
+	if e.controller == nil || !RequiresStartAfterCreate(e.controller.Registry(), node.EffectiveType()) {
 		return nil
-	}
-	if e.controller != nil && e.controller.Registry() != nil {
-		if provider, err := e.controller.Registry().ForType(node.EffectiveType()); err == nil {
-			if behavior, ok := provider.(CreateStartBehavior); ok && behavior.StartsOnCreate(node.EffectiveType()) {
-				return nil
-			}
-		}
 	}
 	node.Status = compute.Created
 	if err := e.controller.Start(ctx, node); err != nil {

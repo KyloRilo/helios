@@ -2,7 +2,6 @@ package aws
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/infra"
@@ -204,12 +203,13 @@ func TestAWSExpander_PortsMappedToSecurityGroupIngress(t *testing.T) {
 			if !ok {
 				t.Fatal("expected ingress_rules as []string")
 			}
-			if len(rules) != 2 {
-				t.Errorf("expected 2 ingress rules, got %d", len(rules))
+			want := []string{"tcp 443 443 0.0.0.0/0", "tcp 8080 8080 0.0.0.0/0"}
+			if len(rules) != len(want) {
+				t.Fatalf("expected %d ingress rules, got %d: %v", len(want), len(rules), rules)
 			}
-			for _, rule := range rules {
-				if !strings.Contains(rule, "0.0.0.0/0") {
-					t.Errorf("unexpected ingress rule: %q", rule)
+			for i := range want {
+				if rules[i] != want[i] {
+					t.Errorf("ingress rule %d = %q, want %q", i, rules[i], want[i])
 				}
 			}
 			return

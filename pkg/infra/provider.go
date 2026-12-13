@@ -95,6 +95,24 @@ type CreateStartBehavior interface {
 	StartsOnCreate(resourceType compute.ResourceType) bool
 }
 
+// RequiresStartAfterCreate reports whether a resource needs a separate Start
+// call after Create. It defaults to true for startable resources unless the
+// provider implements CreateStartBehavior and opts out.
+func RequiresStartAfterCreate(registry *Registry, rt compute.ResourceType) bool {
+	if !rt.IsStartable() {
+		return false
+	}
+	if registry == nil {
+		return true
+	}
+	provider, err := registry.ForType(rt)
+	if err != nil {
+		return true
+	}
+	behavior, ok := provider.(CreateStartBehavior)
+	return !ok || !behavior.StartsOnCreate(rt)
+}
+
 // Builder is an optional interface for providers that support image/artifact builds.
 type Builder interface {
 	Build(ctx context.Context, node *compute.Node) error

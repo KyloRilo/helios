@@ -55,6 +55,27 @@ func buildRegistry(tp *testProvider) *infra.Registry {
 	return reg
 }
 
+type createStartedProvider struct {
+	*infra.FakeProvider
+	resourceType compute.ResourceType
+	startCalls   int
+}
+
+func (p *createStartedProvider) Name() string { return "aws" }
+func (p *createStartedProvider) SupportedTypes() []compute.ResourceType {
+	return []compute.ResourceType{p.resourceType}
+}
+func (p *createStartedProvider) Supports(rt compute.ResourceType) bool {
+	return rt == p.resourceType
+}
+func (p *createStartedProvider) StartsOnCreate(rt compute.ResourceType) bool {
+	return rt == p.resourceType
+}
+func (p *createStartedProvider) Start(ctx context.Context, node *compute.Node) error {
+	p.startCalls++
+	return p.FakeProvider.Start(ctx, node)
+}
+
 func genClusterConfig() *model.HCluster {
 	return &model.HCluster{
 		Name: "test-cluster",

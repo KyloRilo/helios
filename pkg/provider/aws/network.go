@@ -209,7 +209,7 @@ func ingressRules(properties map[string]any) []string {
 }
 
 func (p *Provider) applyIngressRules(ctx context.Context, sgID string, rules []string, name string) error {
-	// ingress_rules are in format "protocol:fromPort:toPort:cidr"
+	// ingress_rules are in format "protocol fromPort toPort cidr".
 	var perms []ec2types.IpPermission
 	for _, rule := range rules {
 		perm, err := parseIngressRule(rule)
@@ -327,6 +327,12 @@ func parseIngressRule(rule string) (ec2types.IpPermission, error) {
 	_, err := fmt.Sscanf(rule, "%s %d %d %s", &protocol, &fromPort, &toPort, &cidr)
 	if err != nil {
 		return ec2types.IpPermission{}, fmt.Errorf("expected format 'protocol fromPort toPort cidr': %w", err)
+	}
+	if fromPort < 0 || toPort < 0 || fromPort > 65535 || toPort > 65535 {
+		return ec2types.IpPermission{}, fmt.Errorf("port range %d-%d is outside 0-65535", fromPort, toPort)
+	}
+	if fromPort > toPort {
+		return ec2types.IpPermission{}, fmt.Errorf("port range %d-%d is reversed", fromPort, toPort)
 	}
 
 	return ec2types.IpPermission{
