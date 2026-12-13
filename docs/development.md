@@ -94,7 +94,9 @@ python3 scripts/backlog/sync_issues.py --all
 python3 scripts/backlog/sync_issues.py docs/backlog/2026-12-13-execution-foundations.md
 ```
 
-New issues are assigned to `KyloRilo` by default and receive `story`, priority, and phase labels. Set `BACKLOG_ASSIGNEE` to override the default owner. Existing story IDs are matched against issue titles and `helios-story-id` markers so reruns do not create duplicates. Stories marked `Done` in the completion tracker are created closed with the `completed` label.
+New issues are assigned to `KyloRilo` by default and receive `story`, priority, and phase labels. Set `BACKLOG_ASSIGNEE` to override the default owner. Existing story IDs are matched against issue titles and `helios-story-id` markers so reruns do not create duplicates. Stories marked `Done` in the completion tracker are created closed with the `completed` label. Each batch filename maps to a milestone; reruns also assign pre-existing story issues to it.
+
+`sync_pr_milestone.py` and `.github/workflows/pr-milestones.yml` assign pull requests to the milestone of their `Closes #<issue>` story. PRs linked to issues from multiple milestones must be split or explicitly assigned.
 
 Before merging a backlog batch, manually cross-reference it with `docs/backlog/`, open and closed GitHub issues, existing implementation, and architecture docs. The review contract for future Helios review-app automation is documented in `docs/backlog/README.md`.
 

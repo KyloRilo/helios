@@ -15,6 +15,7 @@ PHASE_HEADING = re.compile(r"^#{1,2}\s+Phase\s+(\d+)\b[^\n]*$", re.MULTILINE)
 HORIZONTAL_RULE = re.compile(r"^---\s*$", re.MULTILINE)
 TITLE_ID = re.compile(r"^(HELIOS-\d+):")
 MARKER = re.compile(r"<!--\s*helios-story-id:\s*(HELIOS-\d+)\s*-->")
+CLOSING_ISSUE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)")
 
 LABEL_DEFINITIONS = {
     "story": ("0E8A16", "Backlog story"),
@@ -54,6 +55,10 @@ class Story:
     def issue_title(self):
         return f"{self.story_id}: {self.title}"
 
+    @property
+    def milestone_title(self):
+        return milestone_title(self.source)
+
     def as_dict(self):
         return {
             "id": self.story_id,
@@ -63,6 +68,7 @@ class Story:
             "depends_on": self.depends_on,
             "status": self.status,
             "labels": self.labels,
+            "milestone": self.milestone_title,
             "source": relative_source(self.source),
         }
 
@@ -88,6 +94,11 @@ def relative_source(path):
         return path.resolve().relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
         return path.as_posix()
+
+
+def milestone_title(path):
+    """Use the backlog filename stem as the stable milestone identity."""
+    return path.stem
 
 
 def parse_tracker(text):
@@ -174,6 +185,7 @@ def issue_body(story):
     phase = f"Phase {story.phase}" if story.phase else "Not assigned"
     return f"""<!-- helios-story-id: {story.story_id} -->
 <!-- helios-backlog-source: {source} -->
+<!-- helios-milestone: {story.milestone_title} -->
 
 {story.body}
 
@@ -182,6 +194,7 @@ def issue_body(story):
 ## Source and delivery
 
 - **Backlog batch:** `{story.source.stem}`
+- **Milestone:** `{story.milestone_title}`
 - **Source:** `{source}`
 - **Phase:** {phase}
 - **Depends on:** {story.depends_on}
@@ -229,6 +242,77 @@ def existing_stories(repo):
     return found
 
 
+def ensure_milestone(repo, title, dry_run):
+    """Create or update the milestone associated with one backlog batch."""
+    if dry_run:
+        print(f"[dry-run] ensure milestone {title}")
+        return None
+
+    for page in range(1, sys.maxsize):
+        output = run(
+            [
+                "gh",
+                "api",
+                "--method",
+                "GET",
+                f"repos/{repo}/milestones",
+                "-f",
+                "state=all",
+                "-F",
+                "per_page=100",
+                "-F",
+                f"page={page}",
+            ]
+        )
+        milestones = json.loads(output)
+        for milestone in milestones:
+            if milestone.get("title") == title:
+                return milestone["number"]
+        if len(milestones) < 100:
+            break
+
+    description = f"Backlog batch `{title}` from `docs/backlog/`. Story issues and their pull requests are tracked in this milestone."
+    output = run(
+        [
+            "gh",
+            "api",
+            "--method",
+            "POST",
+            f"repos/{repo}/milestones",
+            "-f",
+            f"title={title}",
+            "-f",
+            f"description={description}",
+        ]
+    )
+    milestone = json.loads(output)
+    print(f"created milestone {title}: #{milestone['number']}")
+    return milestone["number"]
+
+
+def set_issue_milestone(repo, issue, milestone_number, dry_run):
+    current = issue.get("milestone") or {}
+    if current.get("number") == milestone_number:
+        return False
+    if dry_run:
+        print(f"[dry-run] assign #{issue['number']} to milestone #{milestone_number}")
+        return True
+
+    run(
+        [
+            "gh",
+            "api",
+            "--method",
+            "PATCH",
+            f"repos/{repo}/issues/{issue['number']}",
+            "-F",
+            f"milestone={milestone_number}",
+        ]
+    )
+    print(f"assigned #{issue['number']} to milestone #{milestone_number}")
+    return True
+
+
 def ensure_label(repo, name, dry_run):
     color, description = LABEL_DEFINITIONS.get(name, ("5319E7", "Backlog phase"))
     if dry_run:
@@ -251,12 +335,13 @@ def ensure_label(repo, name, dry_run):
     )
 
 
-def create_issue(repo, assignee, story, dry_run):
+def create_issue(repo, assignee, story, milestone_number, dry_run):
     labels = ", ".join(story.labels)
     if dry_run:
         owner = f", assignee={assignee}" if assignee else ""
         state = "closed" if story.is_done else "open"
-        print(f"[dry-run] create {story.issue_title} [{labels}{owner}] as {state}")
+        milestone = story.milestone_title if milestone_number is None else f"#{milestone_number}"
+        print(f"[dry-run] create {story.issue_title} [{labels}{owner}] in {milestone} as {state}")
         return None
 
     command = [
@@ -274,6 +359,8 @@ def create_issue(repo, assignee, story, dry_run):
         command.extend(["--assignee", assignee])
     for label in story.labels:
         command.extend(["--label", label])
+    if milestone_number is not None:
+        command.extend(["--milestone", str(milestone_number)])
     url = run(command)
     print(f"created {story.story_id}: {url}")
 
@@ -344,13 +431,26 @@ def main():
     for label in labels:
         ensure_label(args.repo, label, args.dry_run)
 
+    milestones = {}
+    for source in sorted({story.source for story in stories}):
+        title = milestone_title(source)
+        milestones[source] = ensure_milestone(args.repo, title, args.dry_run)
+
+    milestone_targets = {}
     for story in sorted(stories, key=lambda item: int(item.story_id.split("-")[1])):
         matches = existing.get(story.story_id, [])
         if matches:
             refs = ", ".join(f"#{issue['number']} ({issue['state']})" for issue in matches)
             print(f"skip {story.story_id}: already tracked by {refs}")
+            milestone_number = milestones[story.source]
+            if milestone_number is not None:
+                for issue in matches:
+                    milestone_targets[issue["number"]] = (issue, milestone_number)
             continue
-        create_issue(args.repo, args.assignee, story, args.dry_run)
+        create_issue(args.repo, args.assignee, story, milestones[story.source], args.dry_run)
+
+    for issue, milestone_number in sorted(milestone_targets.items()):
+        set_issue_milestone(args.repo, issue, milestone_number, args.dry_run)
     return 0
 
 
