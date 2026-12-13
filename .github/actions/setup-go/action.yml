@@ -1,0 +1,22 @@
+name: Set up Go
+description: Install the Go toolchain declared by go.mod with module and build caching.
+
+inputs:
+  go-version-file:
+    description: Path to the Go module file that declares the toolchain version.
+    required: false
+    default: go.mod
+  cache-dependency-path:
+    description: Dependency file used to compute the Go cache key.
+    required: false
+    default: go.sum
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v4
+      with:
+        go-version-file: ${{ inputs.go-version-file }}
+        cache: true
+        cache-dependency-path: ${{ inputs.cache-dependency-path }}

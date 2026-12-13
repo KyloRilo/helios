@@ -92,9 +92,10 @@ Standard table-driven tests for config parsing, node construction, graph operati
 GitHub Actions (`.github/workflows/ci.yml`):
 
 - **Triggers:** push/PR to `master` and manual `workflow_dispatch`
-- **Environment:** Go 1.26.0
+- **Environment:** Go version from `go.mod` (`1.26.0`), installed through the repository-local `.github/actions/setup-go` composite action with module/build caching enabled.
 - **Jobs:** `build` → `go build ./...`; `unit` → `go test ./pkg/... ./cmd/...`; `race` → `go test -race ./pkg/... ./cmd/...`; `integration-compile` → compile-only for `./test/integration/...`
 - **Docker integration:** the separate `.github/workflows/docker-integration.yml` runs `make integration` on a cron schedule (`0 6 * * *`, 06:00 UTC daily) against the default branch, and on manual `workflow_dispatch`. It is the only job in that workflow, so nightly runs do not repeat the build/unit/race jobs. It has no `pull_request` trigger, so untrusted fork code does not receive repository secrets, and a 15-minute timeout. To rerun a failed integration pass, open the Docker integration workflow in GitHub Actions and choose **Run workflow**, or use `gh workflow run "Docker integration" --ref master`.
+- **Go toolchain updates:** change `go.mod`; the composite action uses `go-version-file`, so all CI jobs follow without editing each workflow.
 - **Not in CI:** proto generation, linting
 
 ### Backlog Issue Synchronization
