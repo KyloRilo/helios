@@ -249,9 +249,9 @@ Define and enforce the complete per-resource lifecycle in `PlanExecutor`, includ
 
 ### Completed
 
-The executor now executes the complete lifecycle for startable resources: create → start → active. Create/destroy-only resources skip start/stop. Resource state transitions are checked and surfaced as errors instead of silently ignored. New resources are inserted into cluster state before execution, so provider IDs, desired revisions, and last-operation metadata are recorded as each action succeeds.
+The executor now executes the complete lifecycle for startable resources: create → start → active. Providers that implement `CreateStartBehavior` (AWS EC2 `RunInstances`) skip the redundant start because create already launches the resource, and `CoreService.StartCluster` uses the same `RequiresStartAfterCreate` check. Create/destroy-only resources skip start/stop. Resource state transitions are checked and surfaced as errors instead of silently ignored. New resources are inserted into cluster state before execution, so provider IDs, desired revisions, and last-operation metadata are recorded as each action succeeds.
 
-`PlanExecutor` and `InfraPlanner` share bounded lock striping for `ClusterResourceState` so planning and execution can safely run concurrently without an unbounded lock registry. Successful applies now re-plan as no-ops. OperationExecutor passes operation identity into executor updates and ensures resource state exists before task execution.
+`PlanExecutor` and `InfraPlanner` share bounded lock striping for `ClusterResourceState` so planning and execution can safely run concurrently without an unbounded lock registry. Provider lifecycle calls run outside the state lock; per-resource locks preserve same-resource serialization without serializing independent resources. Successful applies now re-plan as no-ops. OperationExecutor passes operation identity into executor updates and ensures resource state exists before task execution.
 
 ### Acceptance criteria
 
@@ -330,7 +330,7 @@ Expansion now preserves provider attribution and complete service fields (build,
 
 References now recurse through maps, slices, and arrays for extraction, validation, dependency inference, and execution-time resolution. Expanded dependencies and references are normalized to canonical scoped identities with deduplication and collision checks. Construct public outputs are carried through `DesiredState` and `InfraPlan`, resolved through `ResourceState.Outputs`, and preserved through operation resumes.
 
-AWS output keys now match the provider (`vpc_id`, `subnet_id`, `group_id`, `instance_id`), environment values merge into the label/tag path without mutating caller maps, and security-group ingress rules are deterministic and accepted by the AWS provider. Full Docker and AWS expansion → planning → provider-input tests assert the actual provider-visible payload.
+AWS output keys now match the provider (`vpc_id`, `subnet_id`, `group_id`, `instance_id`), environment values merge into the label/tag path without mutating caller maps, and security-group ingress rules are deterministic single-port rules accepted by the AWS provider. Full Docker and AWS expansion → planning → provider-input tests assert the actual provider-visible payload.
 
 ### Acceptance criteria
 

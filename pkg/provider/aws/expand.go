@@ -102,8 +102,8 @@ func (e *AWSExpander) Expand(clusterName string, resource model.DesiredResource)
 		sort.Strings(hostPorts)
 		ingress := make([]string, 0, len(svc.Ports))
 		for _, hostPort := range hostPorts {
-			containerPort := svc.Ports[hostPort]
-			ingress = append(ingress, fmt.Sprintf("tcp %s %s 0.0.0.0/0", hostPort, containerPort))
+			// Security groups protect the EC2 host, so expose the host port.
+			ingress = append(ingress, fmt.Sprintf("tcp %s %s 0.0.0.0/0", hostPort, hostPort))
 		}
 		sg.Properties["ingress_rules"] = ingress
 	}

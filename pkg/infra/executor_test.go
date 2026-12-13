@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -285,6 +286,8 @@ func TestExecutor_DependencyOrdering(t *testing.T) {
 func TestExecutor_ConcurrentIndependent(t *testing.T) {
 	var maxConcurrent int32
 	var current int32
+	allStarted := make(chan struct{})
+	releaseCreates := make(chan struct{})
 
 	prov := &execProvider{
 		name:  "docker",
@@ -293,13 +296,14 @@ func TestExecutor_ConcurrentIndependent(t *testing.T) {
 			c := atomic.AddInt32(&current, 1)
 			for {
 				old := atomic.LoadInt32(&maxConcurrent)
-				if c <= old {
-					break
-				}
-				if atomic.CompareAndSwapInt32(&maxConcurrent, old, c) {
+				if c <= old || atomic.CompareAndSwapInt32(&maxConcurrent, old, c) {
 					break
 				}
 			}
+			if c == 4 {
+				close(allStarted)
+			}
+			<-releaseCreates
 			atomic.AddInt32(&current, -1)
 			return "id-" + n.Name, nil
 		},
@@ -327,13 +331,29 @@ func TestExecutor_ConcurrentIndependent(t *testing.T) {
 		},
 	}
 
-	result := executor.Execute(context.Background(), plan, crs)
+	done := make(chan struct{})
+	go func() {
+		result := executor.Execute(context.Background(), plan, crs)
+		defer close(done)
+		if result.HasFailures() {
+			t.Errorf("unexpected failures: %v", result.FailedResources())
+		}
+		if len(result.Results) != 4 {
+			t.Errorf("expected 4 results, got %d", len(result.Results))
+		}
+	}()
 
-	if result.HasFailures() {
-		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	select {
+	case <-allStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("provider creates were serialized; max concurrent creates = %d", atomic.LoadInt32(&maxConcurrent))
 	}
-	if len(result.Results) != 4 {
-		t.Fatalf("expected 4 results, got %d", len(result.Results))
+
+	close(releaseCreates)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("executor did not finish after releasing provider creates")
 	}
 }
 
