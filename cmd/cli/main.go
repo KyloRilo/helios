@@ -12,12 +12,13 @@ import (
 
 	pb "github.com/KyloRilo/helios/pkg/api/proto"
 	actorCtrl "github.com/KyloRilo/helios/pkg/controller/actor"
-	compCtrl "github.com/KyloRilo/helios/pkg/controller/compute"
 	"github.com/KyloRilo/helios/pkg/controller/consul"
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/eval"
 	"github.com/KyloRilo/helios/pkg/model/graph"
+	awsprov "github.com/KyloRilo/helios/pkg/provider/aws"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	"github.com/asynkron/protoactor-go/cluster"
 	"github.com/zclconf/go-cty/cty"
@@ -31,11 +32,13 @@ Usage:
 Commands:
   validate <manifest>           Validate a cluster manifest file
   plan <current> <desired>      Show execution plan between two manifests
-  graph <manifest>              Show the service dependency graph
+  graph <manifest>              Show the service dependency graph (--infra for expanded, --dot for Graphviz)
   up <bootstrap-manifest>       Bootstrap the helios cluster infrastructure
   down <manifest>               Stop and teardown a running cluster
   apply <manifest>              Submit a workload manifest to a running cluster
+  ops <manifest> [op-id]        List operations or show operation detail (requires running cluster)
   status <manifest>             Show cluster status via the leader
+  convergence <manifest>        Show desired vs observed state convergence (requires running cluster)
 
 Variable Options (apply to all commands that read manifests):
   -var 'key=value'              Set a variable value (can be repeated)
@@ -73,8 +76,12 @@ func main() {
 		err = runDown(remaining, varFlags, varFileFlags)
 	case "apply":
 		err = runApply(remaining, varFlags, varFileFlags)
+	case "ops":
+		err = runOps(remaining, varFlags, varFileFlags)
 	case "status":
 		err = runStatus(remaining, varFlags, varFileFlags)
+	case "convergence":
+		err = runConvergence(remaining, varFlags, varFileFlags)
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 		return
@@ -215,11 +222,25 @@ func runValidate(args []string, varFlags []string, varFileFlags []string) error 
 }
 
 func runGraph(args []string, varFlags []string, varFileFlags []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("usage: helios graph <manifest>")
+	showInfra := false
+	showDot := false
+	var filtered []string
+	for _, a := range args {
+		switch a {
+		case "--infra":
+			showInfra = true
+		case "--dot":
+			showDot = true
+		default:
+			filtered = append(filtered, a)
+		}
 	}
 
-	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	if len(filtered) < 1 {
+		return fmt.Errorf("usage: helios graph [--infra] [--dot] <manifest>")
+	}
+
+	manifest, err := loadManifest(filtered[0], varFlags, varFileFlags)
 	if err != nil {
 		return err
 	}
@@ -231,6 +252,10 @@ func runGraph(args []string, varFlags []string, varFileFlags []string) error {
 
 	if _, err := cluster.IsValid(); err != nil {
 		return fmt.Errorf("cluster %q is invalid: %w", cluster.Name, err)
+	}
+
+	if showInfra {
+		return runInfraGraph(cluster, showDot)
 	}
 
 	deps := make(map[string][]string, len(cluster.Services))
@@ -251,6 +276,29 @@ func runGraph(args []string, varFlags []string, varFileFlags []string) error {
 	fmt.Printf("cluster %q dependency graph (%d services, %d levels):\n\n", cluster.Name, len(cluster.Services), len(levels))
 	for i, level := range levels {
 		fmt.Printf("  level %d: %s\n", i, strings.Join(level, ", "))
+	}
+
+	return nil
+}
+
+func runInfraGraph(cluster *model.HCluster, dot bool) error {
+	desired := model.NewDesiredState(*cluster)
+
+	reg := infra.NewExpanderRegistry()
+	reg.Register(infra.NewDockerExpander())
+	reg.Register(awsprov.NewAWSExpander())
+
+	expanded, err := infra.ExpandServices(desired, reg)
+	if err != nil {
+		return fmt.Errorf("expanding services: %w", err)
+	}
+
+	ig := infra.BuildInfraGraph(expanded)
+
+	if dot {
+		fmt.Print(ig.RenderDOT())
+	} else {
+		fmt.Print(ig.RenderText())
 	}
 
 	return nil
@@ -321,22 +369,8 @@ func runPlan(args []string, varFlags []string, varFileFlags []string) error {
 		return fmt.Errorf("building current graph: %w", err)
 	}
 
-	targets := make([]graph.DiffTarget, len(desiredCluster.Services))
-	desiredDeps := make(map[string][]string, len(desiredCluster.Services))
-	for i, svc := range desiredCluster.Services {
-		targets[i] = graph.DiffTarget{
-			Name:       svc.Name,
-			Image:      svc.Image,
-			Command:    svc.Command,
-			Entrypoint: svc.Entrypoint,
-			Restart:    compute.RestartPolicy(svc.Restart),
-			Replicas:   svc.Replicas,
-			DependsOn:  svc.DependsOn,
-		}
-		desiredDeps[svc.Name] = svc.DependsOn
-	}
-
-	plan, err := graph.Diff(targets, desiredDeps, currentGraph)
+	desired := model.NewDesiredState(*desiredCluster)
+	plan, err := graph.Diff(desired.DiffTargets(), desired.DependencyMap(), currentGraph)
 	if err != nil {
 		return fmt.Errorf("computing plan: %w", err)
 	}
@@ -430,8 +464,7 @@ func initConsul() *consul.ConsulController {
 func newCoreService(cluster *model.HCluster, cc *consul.ConsulController) (core.CoreService, error) {
 	ctx := context.Background()
 	cs := core.NewCoreService(ctx, core.CoreArgs{
-		Conf:       cluster,
-		ScalerArgs: compCtrl.ControllerArgs{},
+		Conf: cluster,
 	})
 	if cc != nil {
 		cs.SetRegistrar(&cliRegistrar{ctrl: cc})
@@ -451,6 +484,25 @@ func saveState(store model.StateStore, state *model.ClusterState, nodes []*compu
 	state.UpdateNodes(nodes)
 	if err := store.Save(state); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: failed to save state: %s\n", err)
+	}
+}
+
+func resourceStatusFromNode(status compute.Status) model.ResourceStatus {
+	switch status {
+	case compute.Ready:
+		return model.ResStatusPending
+	case compute.Created:
+		return model.ResStatusCreating
+	case compute.Up, compute.Updating:
+		return model.ResStatusActive
+	case compute.Down:
+		return model.ResStatusActive
+	case compute.Error:
+		return model.ResStatusFailed
+	case compute.Destroyed:
+		return model.ResStatusDestroyed
+	default:
+		return model.ResStatusUnknown
 	}
 }
 
@@ -561,7 +613,26 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	if err != nil {
 		return err
 	}
-	cs.SetGraph(cg)
+
+	resourceState := &model.ClusterResourceState{
+		ClusterID:   state.ClusterID,
+		ClusterName: state.Cluster,
+	}
+	for _, node := range cg.Nodes() {
+		resourceState.Resources = append(resourceState.Resources, model.ResourceState{
+			ID: model.ResourceID{
+				Cluster: state.Cluster,
+				Name:    node.Name,
+			},
+			Provider:     "docker",
+			ProviderID:   node.Id,
+			ResourceType: node.EffectiveType(),
+			Status:       resourceStatusFromNode(node.Status),
+			Managed:      true,
+			DependsOn:    node.DependsOn,
+		})
+	}
+	cs.SetResourceState(resourceState)
 
 	ctx := context.Background()
 
@@ -608,6 +679,129 @@ func initClusterClient(cc *consul.ConsulController, clusterName string) (*actorC
 
 func leaderRequest(client *actorCtrl.ActorSysController, clusterName string, msg interface{}) (interface{}, error) {
 	return client.Request(clusterName, "Leader", msg, cluster.WithTimeout(10*time.Second))
+}
+
+func runOps(args []string, varFlags []string, varFileFlags []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: helios ops <manifest> [operation-id]")
+	}
+
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	if err != nil {
+		return err
+	}
+
+	clstr, err := clusterFromManifest(manifest)
+	if err != nil {
+		return err
+	}
+
+	cc, err := requireConsul()
+	if err != nil {
+		return err
+	}
+	client, err := initClusterClient(cc, clstr.Name)
+	if err != nil {
+		return err
+	}
+	defer client.Shutdown()
+
+	if len(args) >= 2 {
+		return runOpsDetail(client, clstr.Name, args[1])
+	}
+	return runOpsList(client, clstr.Name)
+}
+
+func runOpsList(client *actorCtrl.ActorSysController, clusterName string) error {
+	resp, err := leaderRequest(client, clusterName, &pb.ListOperationsRequest{ClusterName: clusterName})
+	if err != nil {
+		return fmt.Errorf("listing operations: %w", err)
+	}
+
+	list, ok := resp.(*pb.ListOperationsResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp)
+	}
+
+	if len(list.Operations) == 0 {
+		fmt.Println("No operations found.")
+		return nil
+	}
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "ID\tTYPE\tSTATUS\tREVISION\tTASKS\tCREATED")
+	for _, op := range list.Operations {
+		id := op.Id
+		if len(id) > 8 {
+			id = id[:8]
+		}
+		rev := op.Revision
+		if len(rev) > 8 {
+			rev = rev[:8]
+		}
+		tasks := fmt.Sprintf("%d/%d", op.SucceededTasks, op.TotalTasks)
+		if op.FailedTasks > 0 {
+			tasks += fmt.Sprintf(" (%d failed)", op.FailedTasks)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", id, op.Type, op.Status, rev, tasks, op.CreatedAt)
+	}
+	w.Flush()
+
+	return nil
+}
+
+func runOpsDetail(client *actorCtrl.ActorSysController, clusterName string, opID string) error {
+	resp, err := leaderRequest(client, clusterName, &pb.GetOperationRequest{OperationId: opID})
+	if err != nil {
+		return fmt.Errorf("getting operation: %w", err)
+	}
+
+	detail, ok := resp.(*pb.GetOperationResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp)
+	}
+
+	if detail.Error != "" {
+		return fmt.Errorf("%s", detail.Error)
+	}
+
+	op := detail.Operation
+	fmt.Printf("Operation: %s\n", op.Id)
+	fmt.Printf("Cluster:   %s\n", op.ClusterName)
+	fmt.Printf("Type:      %s\n", op.Type)
+	fmt.Printf("Status:    %s\n", op.Status)
+	fmt.Printf("Revision:  %s\n", op.Revision)
+	fmt.Printf("Created:   %s\n", op.CreatedAt)
+	if op.StartedAt != "" {
+		fmt.Printf("Started:   %s\n", op.StartedAt)
+	}
+	if op.CompletedAt != "" {
+		fmt.Printf("Completed: %s\n", op.CompletedAt)
+	}
+	if op.FencingToken != "" && op.FencingToken != "0" {
+		fmt.Printf("Fencing:   %s\n", op.FencingToken)
+	}
+
+	if len(op.Tasks) > 0 {
+		fmt.Printf("\nTasks (%d):\n", len(op.Tasks))
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "  RESOURCE\tACTION\tSTATUS\tATTEMPTS\tPROVIDER ID\tERROR")
+		for _, t := range op.Tasks {
+			provID := t.ProviderId
+			if len(provID) > 12 {
+				provID = provID[:12]
+			}
+			errMsg := t.Error
+			if len(errMsg) > 40 {
+				errMsg = errMsg[:40] + "..."
+			}
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\t%s\n",
+				t.ResourceName, t.Action, t.Status, t.Attempts, provID, errMsg)
+		}
+		w.Flush()
+	}
+
+	return nil
 }
 
 func runStatus(args []string, varFlags []string, varFileFlags []string) error {
@@ -659,6 +853,101 @@ func runStatus(args []string, varFlags []string, varFileFlags []string) error {
 		fmt.Fprintf(w, "%s\t%s\t%s\n", n.Name, id, n.Status)
 	}
 	w.Flush()
+
+	return nil
+}
+
+func runConvergence(args []string, varFlags []string, varFileFlags []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: helios convergence <manifest>")
+	}
+
+	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	if err != nil {
+		return err
+	}
+
+	clstr, err := clusterFromManifest(manifest)
+	if err != nil {
+		return err
+	}
+
+	cc, err := requireConsul()
+	if err != nil {
+		return err
+	}
+	client, err := initClusterClient(cc, clstr.Name)
+	if err != nil {
+		return err
+	}
+	defer client.Shutdown()
+
+	resp, err := leaderRequest(client, clstr.Name, &pb.ConvergenceRequest{ClusterName: clstr.Name})
+	if err != nil {
+		return fmt.Errorf("requesting convergence: %w", err)
+	}
+
+	conv, ok := resp.(*pb.ConvergenceResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp)
+	}
+
+	if conv.Error != "" {
+		return fmt.Errorf("%s", conv.Error)
+	}
+
+	fmt.Printf("Cluster: %s\n", conv.ClusterName)
+	fmt.Printf("Desired Revision: %s\n", conv.DesiredRevision)
+	fmt.Printf("Status: %s\n", conv.Status)
+
+	if conv.ObservationError != "" {
+		fmt.Printf("Observation Error: %s\n", conv.ObservationError)
+	}
+	if conv.ObservationTime != "" {
+		fmt.Printf("Last Observation: %s\n", conv.ObservationTime)
+	}
+
+	if conv.Summary != nil {
+		s := conv.Summary
+		fmt.Printf("\nResources: %d total, %d converged, %d missing, %d changed, %d unhealthy, %d orphaned, %d unknown",
+			s.Total, s.Converged, s.Missing, s.Changed, s.Unhealthy, s.Orphaned, s.Unknown)
+		if s.Stale > 0 {
+			fmt.Printf(" (%d stale)", s.Stale)
+		}
+		fmt.Println()
+	}
+
+	if len(conv.Resources) > 0 {
+		fmt.Println()
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "RESOURCE\tSTATUS\tPROVIDER\tHEALTH\tPROVIDER ID\tFLAGS")
+		for _, r := range conv.Resources {
+			flags := ""
+			if r.Stale {
+				flags = "stale"
+			}
+			health := r.Health
+			if health == "" || health == "unknown" {
+				health = "-"
+			}
+			provID := r.ProviderId
+			if provID == "" {
+				provID = "-"
+			} else if len(provID) > 12 {
+				provID = provID[:12]
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+				r.Name, r.Status, r.Provider, health, provID, flags)
+		}
+		w.Flush()
+
+		// Show errors separately if any exist.
+		for _, r := range conv.Resources {
+			if r.Error != "" {
+				fmt.Printf("\n  %s: %s\n", r.Name, r.Error)
+			}
+		}
+	}
 
 	return nil
 }

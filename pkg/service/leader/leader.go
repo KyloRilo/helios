@@ -17,6 +17,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/controller/consul"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	vaultCtrl "github.com/KyloRilo/helios/pkg/controller/vault"
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
@@ -30,15 +31,15 @@ var ErrNotLeader = fmt.Errorf("this node is not the raft leader")
 
 type LeaderService struct {
 	model.ActorService
-	mtx            sync.RWMutex
-	ctx            context.Context
-	conf           *model.LeaderConfig
-	core           *core.CoreService
-	consulCtrl     *consul.ConsulController
-	vault          *vaultCtrl.VaultController
-	clusterCtrl    *actor.ActorSysController
-	raft           *heliosRaft.RaftService
-	healthMonitor  *core.HealthMonitor
+	mtx           sync.RWMutex
+	ctx           context.Context
+	conf          *model.LeaderConfig
+	core          *core.CoreService
+	consulCtrl    *consul.ConsulController
+	vault         *vaultCtrl.VaultController
+	clusterCtrl   *actor.ActorSysController
+	raft          *heliosRaft.RaftService
+	healthMonitor *core.HealthMonitor
 }
 
 func (l *LeaderService) IsLeader() bool {
@@ -168,7 +169,7 @@ func (l *LeaderService) TeardownCluster(ctx context.Context) error {
 	return l.core.TeardownCluster(ctx)
 }
 
-func (l *LeaderService) PlanUpdate(desired *model.HCluster) (*graph.Plan, error) {
+func (l *LeaderService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPlan, error) {
 	if err := l.requireLeader(); err != nil {
 		return nil, err
 	}
@@ -177,13 +178,28 @@ func (l *LeaderService) PlanUpdate(desired *model.HCluster) (*graph.Plan, error)
 	return l.core.PlanUpdate(desired)
 }
 
-func (l *LeaderService) ApplyPlan(ctx context.Context, plan *graph.Plan, desired *model.HCluster) error {
+func (l *LeaderService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, desired *model.DesiredState) error {
 	if err := l.requireLeader(); err != nil {
 		return err
 	}
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 	return l.core.ApplyPlan(ctx, plan, desired)
+}
+
+func (l *LeaderService) desiredStateStore() model.DesiredStateStore {
+	if l.consulCtrl == nil {
+		return nil
+	}
+	return l.consulCtrl.StateStore()
+}
+
+func (l *LeaderService) persistDesiredState(desired *model.DesiredState) error {
+	store := l.desiredStateStore()
+	if store == nil {
+		return nil
+	}
+	return store.SaveDesiredState(desired)
 }
 
 func (l *LeaderService) BootstrapRaft(peers []raft.Server) error {
@@ -216,6 +232,12 @@ func (l *LeaderService) Receive(actx protoActor.Context) {
 		actx.Respond(l.handleApplyPlan(msg))
 	case *pb.HealthCheckRequest:
 		actx.Respond(&pb.HealthCheckResponse{CheckVal: msg.CheckVal})
+	case *pb.ListOperationsRequest:
+		actx.Respond(l.handleListOperations(msg))
+	case *pb.GetOperationRequest:
+		actx.Respond(l.handleGetOperation(msg))
+	case *pb.ConvergenceRequest:
+		actx.Respond(l.handleConvergence(msg))
 
 	default:
 		log.Printf("Leader actor: unhandled message type %T", msg)
@@ -270,7 +292,7 @@ func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpda
 	if len(manifest.Clusters) == 0 {
 		return &pb.PlanUpdateResponse{Summary: "manifest contains no clusters"}
 	}
-	desired := &manifest.Clusters[0]
+	desired := model.NewDesiredState(manifest.Clusters[0])
 
 	plan, err := l.PlanUpdate(desired)
 	if err != nil {
@@ -284,7 +306,7 @@ func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpda
 	for i, level := range plan.Levels() {
 		for _, action := range level {
 			resp.Actions = append(resp.Actions, &pb.PlanAction{
-				Name:   action.Name,
+				Name:   action.ResourceName,
 				Op:     string(action.Op),
 				Reason: action.Reason,
 				Level:  int32(i),
@@ -302,7 +324,11 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 	if len(manifest.Clusters) == 0 {
 		return &pb.OperationResponse{Success: false, Error: "manifest contains no clusters"}
 	}
-	desired := &manifest.Clusters[0]
+	desired := model.NewDesiredState(manifest.Clusters[0])
+
+	if err := l.persistDesiredState(desired); err != nil {
+		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
+	}
 
 	plan, err := l.PlanUpdate(desired)
 	if err != nil {
@@ -315,7 +341,171 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 	if err := l.ApplyPlan(l.ctx, plan, desired); err != nil {
 		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("applying plan: %v", err)}
 	}
+
+	if store := l.desiredStateStore(); store != nil {
+		if _, err := store.PruneDesiredStateRevisions(desired.ClusterName, model.DefaultDesiredStateRetention); err != nil {
+			log.Printf("leader: pruning desired state revisions: %v", err)
+		}
+	}
+
 	return &pb.OperationResponse{Success: true}
+}
+
+func (l *LeaderService) handleListOperations(msg *pb.ListOperationsRequest) *pb.ListOperationsResponse {
+	if l.raft == nil {
+		return &pb.ListOperationsResponse{}
+	}
+	ops := l.raft.FSM().ListOperations(msg.ClusterName)
+	resp := &pb.ListOperationsResponse{
+		Operations: make([]*pb.OperationSummary, len(ops)),
+	}
+	for i, op := range ops {
+		succeeded, failed := 0, 0
+		for _, t := range op.Tasks {
+			switch t.Status {
+			case model.TaskSucceeded:
+				succeeded++
+			case model.TaskFailed:
+				failed++
+			}
+		}
+		resp.Operations[i] = &pb.OperationSummary{
+			Id:             op.ID,
+			ClusterName:    op.ClusterName,
+			Type:           string(op.Type),
+			Status:         string(op.Status),
+			Revision:       op.Revision,
+			CreatedAt:      op.CreatedAt.Format(time.RFC3339),
+			TotalTasks:     int32(len(op.Tasks)),
+			SucceededTasks: int32(succeeded),
+			FailedTasks:    int32(failed),
+		}
+	}
+	return resp
+}
+
+func (l *LeaderService) handleGetOperation(msg *pb.GetOperationRequest) *pb.GetOperationResponse {
+	if l.raft == nil {
+		return &pb.GetOperationResponse{Error: "raft not initialized"}
+	}
+	op := l.raft.FSM().GetOperation(msg.OperationId)
+	if op == nil {
+		return &pb.GetOperationResponse{Error: fmt.Sprintf("operation %q not found", msg.OperationId)}
+	}
+
+	detail := &pb.OperationDetail{
+		Id:           op.ID,
+		ClusterName:  op.ClusterName,
+		Type:         string(op.Type),
+		Status:       string(op.Status),
+		Revision:     op.Revision,
+		CreatedAt:    op.CreatedAt.Format(time.RFC3339),
+		FencingToken: fmt.Sprintf("%d", op.FencingToken),
+		Tasks:        make([]*pb.TaskDetail, len(op.Tasks)),
+	}
+	if op.StartedAt != nil {
+		detail.StartedAt = op.StartedAt.Format(time.RFC3339)
+	}
+	if op.EndedAt != nil {
+		detail.CompletedAt = op.EndedAt.Format(time.RFC3339)
+	}
+
+	for i, t := range op.Tasks {
+		td := &pb.TaskDetail{
+			Id:           t.ID,
+			ResourceName: t.ResourceName,
+			Action:       t.Action,
+			Status:       string(t.Status),
+			Error:        t.Error,
+			ProviderId:   t.ProviderID,
+			Attempts:     int32(t.Attempts),
+		}
+		if t.StartedAt != nil {
+			td.StartedAt = t.StartedAt.Format(time.RFC3339)
+		}
+		if t.EndedAt != nil {
+			td.CompletedAt = t.EndedAt.Format(time.RFC3339)
+		}
+		detail.Tasks[i] = td
+	}
+
+	return &pb.GetOperationResponse{Operation: detail}
+}
+
+func (l *LeaderService) handleConvergence(msg *pb.ConvergenceRequest) *pb.ConvergenceResponse {
+	clusterName := msg.ClusterName
+	if clusterName == "" {
+		clusterName = l.clusterName()
+	}
+
+	if l.consulCtrl == nil {
+		return &pb.ConvergenceResponse{Error: "consul not available"}
+	}
+
+	store := l.consulCtrl.StateStore()
+
+	var desired *model.DesiredState
+	ds, err := store.LoadDesiredState(clusterName)
+	if err != nil {
+		if !consul.IsKeyNotFound(err) {
+			return &pb.ConvergenceResponse{Error: fmt.Sprintf("loading desired state: %v", err)}
+		}
+	} else {
+		desired = ds
+	}
+
+	var resources *model.ClusterResourceState
+	rs, err := store.LoadResourceState(clusterName)
+	if err != nil {
+		if !consul.IsKeyNotFound(err) {
+			return &pb.ConvergenceResponse{Error: fmt.Sprintf("loading resource state: %v", err)}
+		}
+	} else {
+		resources = rs
+	}
+
+	report := model.ComputeConvergence(clusterName, desired, resources, time.Now())
+
+	resp := &pb.ConvergenceResponse{
+		ClusterName:     report.ClusterName,
+		DesiredRevision: report.DesiredRevision,
+		Status:          string(report.Status),
+		Summary: &pb.ConvergenceSummary{
+			Total:     int32(report.Summary.Total),
+			Converged: int32(report.Summary.Converged),
+			Missing:   int32(report.Summary.Missing),
+			Changed:   int32(report.Summary.Changed),
+			Unhealthy: int32(report.Summary.Unhealthy),
+			Orphaned:  int32(report.Summary.Orphaned),
+			Unknown:   int32(report.Summary.Unknown),
+			Stale:     int32(report.Summary.Stale),
+		},
+		Resources: make([]*pb.ResourceConvergenceDetail, len(report.Resources)),
+	}
+	if !report.ObservationTime.IsZero() {
+		resp.ObservationTime = report.ObservationTime.Format(time.RFC3339)
+	}
+	if report.ObservationError != "" {
+		resp.ObservationError = report.ObservationError
+	}
+
+	for i, r := range report.Resources {
+		detail := &pb.ResourceConvergenceDetail{
+			Name:       r.Name,
+			Provider:   r.Provider,
+			Status:     string(r.Status),
+			ProviderId: r.ProviderID,
+			Health:     string(r.Health),
+			Error:      r.Error,
+			Stale:      r.Stale,
+		}
+		if !r.ObservedAt.IsZero() {
+			detail.ObservedAt = r.ObservedAt.Format(time.RFC3339)
+		}
+		resp.Resources[i] = detail
+	}
+
+	return resp
 }
 
 func GenServiceMap(l *LeaderService) func() []model.ActorService {
@@ -513,13 +703,13 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		len(infra), len(workers), len(leaders))
 
 	networkName := "helios-" + clstr.Name
-	if err := l.core.CompCtrl().CreateNetwork(ctx, networkName); err != nil {
+	if err := l.core.CreateNetwork(ctx, networkName); err != nil {
 		return fmt.Errorf("bootstrap: create network: %w", err)
 	}
 
 	hostname, _ := os.Hostname()
 	if hostname != "" {
-		if err := l.core.CompCtrl().ConnectNetwork(ctx, hostname, networkName); err != nil {
+		if err := l.core.ConnectNetwork(ctx, hostname, networkName); err != nil {
 			log.Printf("bootstrap: connect self to network: %v", err)
 		}
 	}
@@ -539,7 +729,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	// Phase 1: Create infra services (image-based — consul, vault, otel).
 	infraFiltered := filterDeps(infra)
 	if len(infraFiltered) > 0 {
-		cg, err := l.core.GenGraph(infraFiltered)
+		cg, err := buildServiceGraph(infraFiltered)
 		if err != nil {
 			return fmt.Errorf("bootstrap: infra graph: %w", err)
 		}
@@ -948,6 +1138,21 @@ func (l *LeaderService) findConsulAddr(services []model.HService) string {
 func dirExists(path string) bool {
 	info, err := os.Stat(path)
 	return err == nil && info.IsDir()
+}
+
+func buildServiceGraph(services []model.HService) (*graph.ClusterGraph, error) {
+	nodes := make([]*compute.Node, 0, len(services))
+	deps := make(map[string][]string, len(services))
+	for _, svc := range services {
+		nodes = append(nodes, core.NodeFromService(svc))
+		deps[svc.Name] = svc.DependsOn
+	}
+
+	topo, err := graph.New(deps)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build topology: %w", err)
+	}
+	return graph.NewClusterGraph(topo, nodes)
 }
 
 func findServiceByName(services []model.HService, name string) *model.HService {

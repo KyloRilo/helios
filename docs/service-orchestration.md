@@ -6,6 +6,10 @@ High-level orchestration services that compose controllers into cluster lifecycl
 
 ---
 
+**Current API transition:** `CoreService` now composes the `pkg/infra` registry, planner, executor, and reconciler. The removed legacy `CoreArgs.Stub`, `CoreArgs.ScalerArgs`, `SetGraph`, `GenGraph`, and `CompCtrl` APIs must not be used. Compatibility helpers `GetNodes()`, `SetResourceState()`, `StartCluster()`, `CreateNetwork()`, and `ConnectNetwork()` cover CLI/bootstrap call sites while the provider layer is migrated. `LeaderService.PlanUpdate` and `ApplyPlan` use `*infra.InfraPlan`; `InfraPlan.Levels()` provides dependency-grouped plan actions for CLI/proto output.
+
+---
+
 ## CoreService
 
 `pkg/service/core/core.go`
@@ -25,16 +29,16 @@ The main orchestrator. Holds a `ComputeController` and a cluster config (`HClust
 
 **Partial failure:** `CreateCluster` always sets the graph even when some nodes fail, so callers can inspect node statuses and persist state. All lifecycle methods collect failures rather than short-circuiting.
 
-**Plan/update:** `PlanUpdate` diffs a desired `HCluster` against the current graph using `graph.Diff`. `ApplyPlan` executes a generated plan against a running cluster:
+**Plan/update:** `PlanUpdate` and `ApplyPlan` accept `*model.DesiredState` (not raw `HCluster`). The leader's proto handlers convert `HCluster → DesiredState` via `NewDesiredState()` at the boundary and persist it to Consul KV before planning. `PlanUpdate` uses `DesiredState.DiffTargets()` and `DesiredState.DependencyMap()` to feed `graph.Diff`. `ApplyPlan` uses `DesiredState.ToHServices()` to bridge back to `NodeFromService` for execution:
 
 | Op | What ApplyPlan does |
 |---|---|
-| `OpCreate` | Builds a new node from the desired HService, creates and starts it |
+| `OpCreate` | Builds a new node from the desired HService (via `ToHServices()`), creates and starts it |
 | `OpUpdate` | Stops and removes the old node, then creates and starts a replacement (recreate strategy) |
 | `OpDestroy` | Stops and removes the node |
 | `OpNoop` | Skipped |
 
-After applying, `ApplyPlan` rebuilds the cluster graph from the desired config and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config is updated to the desired state.
+After applying, `ApplyPlan` rebuilds the cluster graph from the desired state's services and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config (`HCluster`) is derived from the desired state for backward compatibility with `findService` and service registration.
 
 **CLI integration:** `helios apply <manifest>` loads the desired manifest, diffs against the persisted state, prints the plan, then applies it. State is persisted after apply via the `StateStore` interface.
 
@@ -130,6 +134,12 @@ After `Bootstrap()` returns, the ephemeral leader process exits. The real leader
 3. Attempt `CASKey("helios/bootstrap/{cluster}/raft-bootstrapped", nodeID)` — first writer wins
 4. Winner calls `BootstrapRaft(servers)` — becomes candidate, wins election, contacts other nodes
 5. Losers skip — their Raft transport is already listening and accepts the join from the winner
+
+**Proto.Actor message handlers:** The leader's `Receive` method dispatches:
+- `ClusterStatusRequest` → node list from in-memory graph
+- `PlanUpdateRequest`/`ApplyPlanRequest` → plan computation and apply via CoreService
+- `ListOperationsRequest`/`GetOperationRequest` → operation inspection from Raft FSM
+- `ConvergenceRequest` → reads desired state and resource state from Consul KV, runs `model.ComputeConvergence()`, returns `ConvergenceResponse` with cluster-level status (converged/drifted/incomplete/unknown), per-resource details (status, provider, health, stale flag, error), and summary counts. Handles nil Consul gracefully (returns error), and missing state keys gracefully (empty desired or resource state).
 
 Helper functions: `filterDeps` strips depends_on references to services outside a subset (for partial graph building). `resolveVolumePaths` prepends `HELIOS_HOST_DIR` to relative volume source paths. `resolveBuildContext` maps relative build context paths to `/helios/project` inside the container. `waitForConsul` polls the health endpoint with backoff. `waitForBootstrapRelease` polls the Consul KV lock key.
 

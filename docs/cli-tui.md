@@ -23,11 +23,13 @@ Variables are also auto-loaded from `*.auto.hevars` files in the manifest direct
 |---------|------|--------------|
 | `validate` | `<manifest>` | Parse and validate a manifest, print service table |
 | `plan` | `<current> <desired>` | Diff two manifests, show execution plan with levels and ops |
-| `graph` | `<manifest>` | Show dependency graph with topological levels |
+| `graph` | `<manifest>` | Show dependency graph with topological levels. `--infra` shows expanded infrastructure graph. `--dot` outputs Graphviz DOT format. |
 | `up` | `<bootstrap-manifest>` | Bootstrap the helios cluster infrastructure via CoreService |
 | `down` | `<manifest>` | Stop and teardown a cluster using persisted state |
 | `apply` | `<manifest>` | Submit a workload manifest to a running cluster (requires running cluster) |
+| `ops` | `<manifest> [op-id]` | List operations or show operation detail via Proto.Actor (requires running cluster) |
 | `status` | `<manifest>` | Query a running cluster's status via Proto.Actor (requires running cluster) |
+| `convergence` | `<manifest>` | Show desired vs observed state convergence: missing, changed, unhealthy, orphaned, unknown resources (requires running cluster) |
 | `help` | — | Print usage |
 
 ### Two Command Paths
@@ -36,7 +38,7 @@ Commands fall into two categories based on whether they require a running helios
 
 **Infrastructure commands** (`up`, `down`) manage the helios cluster itself. `up` bootstraps cluster infrastructure from a dedicated bootstrap manifest. `down` tears it down using persisted state from Consul KV.
 
-**Cluster commands** (`apply`, `status`) communicate with a running cluster via Proto.Actor. They require Consul to be reachable and the cluster to be running — if the cluster isn't found, they fail with an error (like `docker` or `kubectl` when their daemon/API server is unreachable). There is no direct-mode fallback.
+**Cluster commands** (`apply`, `status`, `ops`, `convergence`) communicate with a running cluster via Proto.Actor. They require Consul to be reachable and the cluster to be running — if the cluster isn't found, they fail with an error (like `docker` or `kubectl` when their daemon/API server is unreachable). There is no direct-mode fallback.
 
 Internally, infrastructure commands share a pipeline: `loadManifest` → `clusterFromManifest` → `CoreService` orchestration. Cluster commands use `requireConsul` → `initClusterClient` → `leaderRequest` to talk to the leader grain.
 
@@ -45,6 +47,8 @@ Internally, infrastructure commands share a pipeline: `loadManifest` → `cluste
 `status` and `apply` communicate with the leader via Proto.Actor. The CLI joins the cluster as a read-only client using `ActorSysController.StartClient()` and sends protobuf messages via `cluster.Request()`.
 
 **`status`**: Connects to the cluster, sends `ClusterStatusRequest` to the `"Leader"` grain, prints the response table (node name, container ID, status).
+
+**`convergence`**: Sends `ConvergenceRequest` to the leader grain. The leader reads desired state and resource state from Consul KV, runs `model.ComputeConvergence`, and returns the report. The CLI renders cluster-level status (converged/drifted/incomplete/unknown), resource summary counts, and a per-resource table with status, provider, health, provider ID, and flags (stale). Observations older than 5 minutes are flagged as stale. Gracefully handles missing desired state, missing resource state, and partial provider failures (unknown observations).
 
 **`apply`**: Sends `PlanUpdateRequest` to get the diff, then `ApplyPlanRequest` to execute. Requires a running cluster — fails if Consul is unreachable or the leader grain is not responding.
 
@@ -83,7 +87,7 @@ State is persisted through the `model.StateStore` interface. The CLI's `initStat
 - **Consul KV** (primary) — used when Consul is reachable
 - **File-based** (fallback) — writes JSON to `.helios/{cluster}.state.json` for local/offline development
 
-The bootstrap leader saves cluster state to Consul KV during bootstrap. `down` reads this state to reconstruct the cluster graph with exact container IDs, so it only targets resources the orchestrator created. After teardown the state is deleted.
+The bootstrap leader saves cluster state to Consul KV during bootstrap. `down` reads this state to reconstruct a `ClusterResourceState` with exact container IDs and injects it via `CoreService.SetResourceState()`, so it only targets resources the orchestrator created. After teardown the state is deleted.
 
 File-based state files are gitignored via `.helios` in `.gitignore`.
 

@@ -13,10 +13,10 @@ func (opt NodeOption) Apply(def *Node) {
 }
 
 type Context struct {
-	Path   string
-	File   string
-	Args   map[string]string
-	Target string
+	Path   string            `json:"path,omitempty"`
+	File   string            `json:"file,omitempty"`
+	Args   map[string]string `json:"args,omitempty"`
+	Target string            `json:"target,omitempty"`
 }
 
 type Status string
@@ -31,6 +31,58 @@ const (
 	Destroyed Status = "DESTROYED"
 	Error     Status = "ERROR"
 )
+
+type LifecycleCategory string
+
+const (
+	LifecycleFull        LifecycleCategory = "full"
+	LifecycleCreateOnly  LifecycleCategory = "create_destroy"
+)
+
+func (rt ResourceType) LifecycleCategory() LifecycleCategory {
+	if rt.IsStartable() {
+		return LifecycleFull
+	}
+	return LifecycleCreateOnly
+}
+
+var fullLifecycleTransitions = map[Status][]Status{
+	Ready:     {Created, Error},
+	Created:   {Up, Destroyed, Error},
+	Up:        {Down, Updating, Error},
+	Updating:  {Up, Error},
+	Down:      {Up, Destroyed, Error},
+	Destroyed: {Ready, Error},
+	Error:     {Ready, Destroyed},
+}
+
+var createOnlyTransitions = map[Status][]Status{
+	Ready:     {Created, Error},
+	Created:   {Destroyed, Error},
+	Destroyed: {Ready, Error},
+	Error:     {Ready, Destroyed},
+}
+
+func ValidTransitions(rt ResourceType) map[Status][]Status {
+	if rt.LifecycleCategory() == LifecycleFull {
+		return fullLifecycleTransitions
+	}
+	return createOnlyTransitions
+}
+
+func IsValidTransition(rt ResourceType, from, to Status) bool {
+	transitions := ValidTransitions(rt)
+	targets, ok := transitions[from]
+	if !ok {
+		return false
+	}
+	for _, t := range targets {
+		if t == to {
+			return true
+		}
+	}
+	return false
+}
 
 type RestartPolicy string
 
@@ -58,44 +110,106 @@ func (p Ports) ToStringArray() []string {
 }
 
 type Healthcheck struct {
-	Test        string
-	Interval    string
-	Timeout     string
-	Retries     int
-	StartPeriod string
+	Test        string `json:"test,omitempty"`
+	Interval    string `json:"interval,omitempty"`
+	Timeout     string `json:"timeout,omitempty"`
+	Retries     int    `json:"retries,omitempty"`
+	StartPeriod string `json:"start_period,omitempty"`
 }
 
 type Resources struct {
-	CPULimit          string
-	MemoryLimit       string
-	CPUReservation    string
-	MemoryReservation string
+	CPULimit          string `json:"cpu_limit,omitempty"`
+	MemoryLimit       string `json:"memory_limit,omitempty"`
+	CPUReservation    string `json:"cpu_reservation,omitempty"`
+	MemoryReservation string `json:"memory_reservation,omitempty"`
+}
+
+// ResourceType identifies the kind of infrastructure resource.
+// Zero value is treated as "container" for backward compatibility.
+type ResourceType string
+
+const (
+	ResContainer     ResourceType = "container"
+	ResNetwork       ResourceType = "network"
+	ResVolume        ResourceType = "volume"
+	ResVPC           ResourceType = "vpc"
+	ResSubnet        ResourceType = "subnet"
+	ResSecurityGroup ResourceType = "security_group"
+	ResRouteTable    ResourceType = "route_table"
+	ResInstance      ResourceType = "ec2_instance"
+	ResEBSVolume     ResourceType = "ebs_volume"
+	ResIAMRole       ResourceType = "iam_role"
+	ResIAMProfile    ResourceType = "iam_instance_profile"
+	ResNetInterface  ResourceType = "network_interface"
+)
+
+func (rt ResourceType) IsStartable() bool {
+	switch rt {
+	case ResContainer, ResInstance, "":
+		return true
+	default:
+		return false
+	}
 }
 
 type Node struct {
-	Id          string
-	Image       string
-	Name        string
-	Tags        []string
-	Ports       Ports
-	Cmd         string
-	Env         map[string]string
-	Volumes     map[string]string
-	Context     *Context
-	Status      Status
-	Hostname    string
-	Restart     RestartPolicy
-	Replicas    int
-	Networks    []string
-	Healthcheck *Healthcheck
-	Resources   *Resources
-	Entrypoint  string
-	WorkingDir  string
-	User        string
-	Labels      map[string]string
-	EnvFile     string
-	Expose      []string
-	DependsOn   []string
+	Id           string            `json:"id,omitempty"`
+	Image        string            `json:"image,omitempty"`
+	Name         string            `json:"name"`
+	ResourceType ResourceType      `json:"resource_type,omitempty"`
+	Tags         []string          `json:"tags,omitempty"`
+	Ports        Ports             `json:"ports,omitempty"`
+	Cmd          string            `json:"cmd,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	Volumes      map[string]string `json:"volumes,omitempty"`
+	Context      *Context          `json:"context,omitempty"`
+	Status       Status            `json:"status"`
+	Hostname     string            `json:"hostname,omitempty"`
+	Restart      RestartPolicy     `json:"restart,omitempty"`
+	Replicas     int               `json:"replicas,omitempty"`
+	Networks     []string          `json:"networks,omitempty"`
+	Healthcheck  *Healthcheck      `json:"healthcheck,omitempty"`
+	Resources    *Resources        `json:"resources,omitempty"`
+	Entrypoint   string            `json:"entrypoint,omitempty"`
+	WorkingDir   string            `json:"working_dir,omitempty"`
+	User         string            `json:"user,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	EnvFile      string            `json:"env_file,omitempty"`
+	Expose       []string          `json:"expose,omitempty"`
+	DependsOn    []string          `json:"depends_on,omitempty"`
+	Scope        string            `json:"scope,omitempty"`
+	Properties   map[string]any    `json:"properties,omitempty"`
+	Outputs      map[string]string `json:"outputs,omitempty"`
+}
+
+func (n *Node) EffectiveType() ResourceType {
+	if n.ResourceType == "" {
+		return ResContainer
+	}
+	return n.ResourceType
+}
+
+func (n *Node) GetProperty(key string) (any, bool) {
+	if n.Properties == nil {
+		return nil, false
+	}
+	v, ok := n.Properties[key]
+	return v, ok
+}
+
+func (n *Node) SetOutput(key, value string) {
+	if n.Outputs == nil {
+		n.Outputs = make(map[string]string)
+	}
+	n.Outputs[key] = value
+}
+
+func (n *Node) GetOutput(key string) (string, bool) {
+	if n.Outputs == nil {
+		return "", false
+	}
+	v, ok := n.Outputs[key]
+	return v, ok
 }
 
 func (n Node) AddTags(tag ...string) {
@@ -240,6 +354,33 @@ func WithExpose(ports []string) NodeOption {
 func WithDependsOn(deps []string) NodeOption {
 	return func(node *Node) {
 		node.DependsOn = deps
+	}
+}
+
+func WithResourceType(rt ResourceType) NodeOption {
+	return func(node *Node) {
+		node.ResourceType = rt
+	}
+}
+
+func WithScope(scope string) NodeOption {
+	return func(node *Node) {
+		node.Scope = scope
+	}
+}
+
+func WithProperties(props map[string]any) NodeOption {
+	return func(node *Node) {
+		node.Properties = props
+	}
+}
+
+func WithProperty(key string, value any) NodeOption {
+	return func(node *Node) {
+		if node.Properties == nil {
+			node.Properties = make(map[string]any)
+		}
+		node.Properties[key] = value
 	}
 }
 

@@ -508,3 +508,113 @@ func TestLoadEnvFileMissing(t *testing.T) {
 		t.Error("expected error for missing file")
 	}
 }
+
+func TestCreateNode_CreateOnlyResource(t *testing.T) {
+	ctrl, err := newTestCtrl(t.Context(), CreatePasses{})
+	if err != nil {
+		t.Fatalf("create controller: %v", err)
+	}
+
+	n := compute.NewNode(
+		compute.WithName("main-vpc"),
+		compute.WithResourceType(compute.ResVPC),
+	)
+	_, err = ctrl.CreateNode(t.Context(), n)
+	if err != nil {
+		t.Fatalf("create vpc: %v", err)
+	}
+	if n.Status != compute.Created {
+		t.Errorf("expected Created, got %s", n.Status)
+	}
+}
+
+func TestStartNode_CreateOnlyResource_Rejected(t *testing.T) {
+	ctrl, err := newTestCtrl(t.Context(), StartPasses{})
+	if err != nil {
+		t.Fatalf("create controller: %v", err)
+	}
+
+	n := compute.NewNode(
+		compute.WithName("main-vpc"),
+		compute.WithResourceType(compute.ResVPC),
+		compute.WithStatus(compute.Created),
+	)
+	err = ctrl.StartNode(t.Context(), n)
+	if err == nil {
+		t.Error("expected error when starting a create-only resource")
+	}
+}
+
+func TestStopNode_CreateOnlyResource_Rejected(t *testing.T) {
+	ctrl, err := newTestCtrl(t.Context(), StopPasses{})
+	if err != nil {
+		t.Fatalf("create controller: %v", err)
+	}
+
+	n := compute.NewNode(
+		compute.WithName("main-vpc"),
+		compute.WithResourceType(compute.ResVPC),
+		compute.WithStatus(compute.Up),
+	)
+	err = ctrl.StopNode(t.Context(), n)
+	if err == nil {
+		t.Error("expected error when stopping a create-only resource")
+	}
+}
+
+func TestRemoveNode_CreateOnlyResource(t *testing.T) {
+	ctrl, err := newTestCtrl(t.Context(), RemovePasses{})
+	if err != nil {
+		t.Fatalf("create controller: %v", err)
+	}
+
+	n := compute.NewNode(
+		compute.WithName("main-vpc"),
+		compute.WithResourceType(compute.ResVPC),
+		compute.WithStatus(compute.Created),
+	)
+	err = ctrl.RemoveNode(t.Context(), n)
+	if err != nil {
+		t.Errorf("remove vpc should succeed from Created: %v", err)
+	}
+	if n.Status != compute.Destroyed {
+		t.Errorf("expected Destroyed, got %s", n.Status)
+	}
+}
+
+func TestRemoveNode_CreateOnlyResource_FromDown_Rejected(t *testing.T) {
+	ctrl, err := newTestCtrl(t.Context(), RemovePasses{})
+	if err != nil {
+		t.Fatalf("create controller: %v", err)
+	}
+
+	n := compute.NewNode(
+		compute.WithName("main-vpc"),
+		compute.WithResourceType(compute.ResVPC),
+		compute.WithStatus(compute.Down),
+	)
+	err = ctrl.RemoveNode(t.Context(), n)
+	if err == nil {
+		t.Error("expected error removing create-only resource from Down status")
+	}
+}
+
+func TestStartNode_Container_StillWorks(t *testing.T) {
+	ctrl, err := newTestCtrl(t.Context(), StartPasses{})
+	if err != nil {
+		t.Fatalf("create controller: %v", err)
+	}
+
+	n := compute.NewNode(compute.WithName("web"))
+	_, err = ctrl.CreateNode(t.Context(), n)
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	err = ctrl.StartNode(t.Context(), n)
+	if err != nil {
+		t.Errorf("start container should still work: %v", err)
+	}
+	if n.Status != compute.Up {
+		t.Errorf("expected Up, got %s", n.Status)
+	}
+}

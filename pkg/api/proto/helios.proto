@@ -74,3 +74,98 @@ message HealthCheckRequest {
 message HealthCheckResponse {
   string check_val = 1;
 }
+
+// Operation inspection messages.
+
+message ListOperationsRequest {
+  string cluster_name = 1;
+}
+
+message ListOperationsResponse {
+  repeated OperationSummary operations = 1;
+}
+
+message GetOperationRequest {
+  string operation_id = 1;
+}
+
+message GetOperationResponse {
+  OperationDetail operation = 1;
+  string error = 2;
+}
+
+message OperationSummary {
+  string id = 1;
+  string cluster_name = 2;
+  string type = 3;
+  string status = 4;
+  string revision = 5;
+  string created_at = 6;
+  int32 total_tasks = 7;
+  int32 succeeded_tasks = 8;
+  int32 failed_tasks = 9;
+}
+
+message OperationDetail {
+  string id = 1;
+  string cluster_name = 2;
+  string type = 3;
+  string status = 4;
+  string revision = 5;
+  string created_at = 6;
+  string started_at = 7;
+  string completed_at = 8;
+  string fencing_token = 9;
+  repeated TaskDetail tasks = 10;
+}
+
+message TaskDetail {
+  string id = 1;
+  string resource_name = 2;
+  string action = 3;
+  string status = 4;
+  string error = 5;
+  string provider_id = 6;
+  int32 attempts = 7;
+  string started_at = 8;
+  string completed_at = 9;
+}
+
+// Convergence inspection messages.
+
+message ConvergenceRequest {
+  string cluster_name = 1;
+}
+
+message ConvergenceResponse {
+  string cluster_name = 1;
+  string desired_revision = 2;
+  string status = 3;
+  string observation_time = 4;
+  string observation_error = 5;
+  ConvergenceSummary summary = 6;
+  repeated ResourceConvergenceDetail resources = 7;
+  string error = 8;
+}
+
+message ConvergenceSummary {
+  int32 total = 1;
+  int32 converged = 2;
+  int32 missing = 3;
+  int32 changed = 4;
+  int32 unhealthy = 5;
+  int32 orphaned = 6;
+  int32 unknown = 7;
+  int32 stale = 8;
+}
+
+message ResourceConvergenceDetail {
+  string name = 1;
+  string provider = 2;
+  string status = 3;
+  string provider_id = 4;
+  string health = 5;
+  string error = 6;
+  bool stale = 7;
+  string observed_at = 8;
+}

@@ -151,6 +151,32 @@ The token flow on startup:
 
 **`pkg/api/proto/helios.proto`** — minimal: one `Helios` service with a `HealthCheck` RPC. No generated `.pb.go` files exist.
 
+## Consul KV Migration (`pkg/controller/consul/migration.go`)
+
+The `Migrator` converts legacy Consul KV records (v0: `ClusterMeta` + `NodeState[]`) to the current schema (v1: `ClusterResourceState` with `ResourceState[]`).
+
+**Key schema evolution:**
+
+| Legacy (v0) | Current (v1) |
+|---|---|
+| `helios/clusters/{name}/state` → `ClusterMeta` | Preserved; also generates `ClusterResourceState` |
+| `helios/clusters/{name}/nodes/{node}` → `NodeState` | → `ResourceState` per resource |
+| — | `helios/clusters/{name}/desired/current` → `DesiredState` |
+| — | `helios/clusters/{name}/desired/revisions/{rev}` → immutable snapshots |
+| — | `helios/clusters/{name}/resources/state` → `ClusterResourceState` |
+| — | `helios/clusters/{name}/resources/items/{name}` → individual `ResourceState` |
+
+**Migration flow:**
+1. `Inventory()` lists all keys grouped by cluster
+2. `NeedsMigration(cluster)` checks for legacy state without resource state
+3. `Backup(cluster)` copies all keys to `helios/migration/backup/{cluster}/{timestamp}/`
+4. `MigrateCluster(cluster, opts)` converts nodes → resources, validates status values, writes `ClusterResourceState`
+5. `Rollback(cluster, backupPrefix)` restores from backup
+6. `ValidateRecord(key, data)` identifies record type and reports incompatibilities
+7. `MigrateAll(opts)` runs for all clusters; supports `DryRun` mode
+
+**Status mapping:** `UP`/`CREATED` → Active, `DESTROYED` → Destroyed, `ERROR` → Failed, all others → Pending.
+
 ## Known Issues
 
 - No interfaces for actor/raft controllers — prevents mocking and testing

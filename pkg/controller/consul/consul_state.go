@@ -1,10 +1,16 @@
 package consul
 
 import (
+	"encoding/json"
+	"fmt"
+
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/hashicorp/consul/api"
 )
+
+var _ model.DesiredStateStore = (*ConsulStateStore)(nil)
+var _ model.ResourceStateStore = (*ConsulStateStore)(nil)
 
 // ConsulStateStore implements model.StateStore backed by Consul KV.
 type ConsulStateStore struct {
@@ -90,4 +96,71 @@ func (c *ConsulStateStore) SaveNodeState(cluster string, node *NodeState) error 
 
 func (c *ConsulStateStore) ListClusters() ([]string, error) {
 	return c.store.ListClusters()
+}
+
+func (c *ConsulStateStore) SaveDesiredState(state *model.DesiredState) error {
+	data, err := state.Marshal()
+	if err != nil {
+		return fmt.Errorf("marshaling desired state: %w", err)
+	}
+	if err := c.store.SaveDesiredRevision(state.ClusterName, state.Revision, data); err != nil {
+		return fmt.Errorf("saving desired revision: %w", err)
+	}
+	return c.store.SaveDesiredState(state.ClusterName, data)
+}
+
+func (c *ConsulStateStore) LoadDesiredState(clusterName string) (*model.DesiredState, error) {
+	data, err := c.store.LoadDesiredState(clusterName)
+	if err != nil {
+		return nil, err
+	}
+	return model.UnmarshalDesiredState(data)
+}
+
+func (c *ConsulStateStore) LoadDesiredStateByRevision(clusterName, revision string) (*model.DesiredState, error) {
+	data, err := c.store.LoadDesiredRevision(clusterName, revision)
+	if err != nil {
+		return nil, err
+	}
+	return model.UnmarshalDesiredState(data)
+}
+
+func (c *ConsulStateStore) ListDesiredStateRevisions(clusterName string) ([]string, error) {
+	return c.store.ListDesiredRevisions(clusterName)
+}
+
+func (c *ConsulStateStore) PruneDesiredStateRevisions(clusterName string, keep int) (int, error) {
+	return c.store.PruneDesiredRevisions(clusterName, keep)
+}
+
+func (c *ConsulStateStore) DeleteDesiredState(clusterName string) error {
+	return c.store.DeleteDesiredState(clusterName)
+}
+
+func (c *ConsulStateStore) SaveResourceState(state *model.ClusterResourceState) error {
+	data, err := state.Marshal()
+	if err != nil {
+		return fmt.Errorf("marshaling resource state: %w", err)
+	}
+	return c.store.SaveResourceState(state.ClusterName, data)
+}
+
+func (c *ConsulStateStore) LoadResourceState(clusterName string) (*model.ClusterResourceState, error) {
+	data, err := c.store.LoadResourceState(clusterName)
+	if err != nil {
+		return nil, err
+	}
+	return model.UnmarshalClusterResourceState(data)
+}
+
+func (c *ConsulStateStore) SaveSingleResourceState(clusterName string, rs *model.ResourceState) error {
+	data, err := json.Marshal(rs)
+	if err != nil {
+		return fmt.Errorf("marshaling single resource state: %w", err)
+	}
+	return c.store.SaveSingleResource(clusterName, rs.ID.Name, data)
+}
+
+func (c *ConsulStateStore) DeleteResourceState(clusterName string) error {
+	return c.store.DeleteResourceState(clusterName)
 }

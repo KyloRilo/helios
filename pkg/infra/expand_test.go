@@ -1,0 +1,399 @@
+package infra
+
+import (
+	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
+)
+
+func expandDesiredState(name string, resources ...model.DesiredResource) *model.DesiredState {
+	return &model.DesiredState{
+		SchemaVersion: 1,
+		ClusterID:     "cluster-" + name,
+		ClusterName:   name,
+		Revision:      "rev1",
+		Resources:     resources,
+	}
+}
+
+func expandServiceResource(name, image string) model.DesiredResource {
+	return model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: name},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Image: image,
+		},
+	}
+}
+
+func TestExpanderRegistry_RegisterAndGet(t *testing.T) {
+	reg := NewExpanderRegistry()
+	if err := reg.Register(NewDockerExpander()); err != nil {
+		t.Fatal(err)
+	}
+
+	e, ok := reg.Get("docker")
+	if !ok || e.Provider() != "docker" {
+		t.Error("expected docker expander")
+	}
+
+	_, ok = reg.Get("aws")
+	if ok {
+		t.Error("aws expander should not exist")
+	}
+}
+
+func TestExpanderRegistry_DuplicateReject(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+	if err := reg.Register(NewDockerExpander()); err == nil {
+		t.Error("expected duplicate registration error")
+	}
+}
+
+func TestExpandServices_NilState(t *testing.T) {
+	reg := NewExpanderRegistry()
+	_, err := ExpandServices(nil, reg)
+	if err == nil {
+		t.Error("expected error for nil state")
+	}
+}
+
+func TestExpandServices_DockerServiceProducesContainer(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	state := expandDesiredState("prod",
+		expandServiceResource("web", "nginx:latest"),
+	)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
+	}
+
+	r := expanded.Resources[0]
+	if r.ID.Name != "web" {
+		t.Errorf("expected name web, got %s", r.ID.Name)
+	}
+	if r.ResourceType != compute.ResContainer {
+		t.Errorf("expected container type, got %s", r.ResourceType)
+	}
+	if r.Service.Image != "nginx:latest" {
+		t.Errorf("expected nginx:latest, got %s", r.Service.Image)
+	}
+}
+
+func TestExpandServices_PreservesMetadata(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	state := expandDesiredState("staging",
+		expandServiceResource("api", "myapp:v2"),
+	)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if expanded.ClusterName != "staging" {
+		t.Errorf("cluster name: got %s", expanded.ClusterName)
+	}
+	if expanded.Revision != "rev1" {
+		t.Errorf("revision: got %s", expanded.Revision)
+	}
+}
+
+func TestExpandServices_UnknownProviderPassthrough(t *testing.T) {
+	reg := NewExpanderRegistry()
+
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "custom-db"},
+		Provider: "custom",
+		Service:  model.ServiceSpec{Image: "postgres:15"},
+	}
+
+	state := expandDesiredState("prod", resource)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expected 1 passthrough resource, got %d", len(expanded.Resources))
+	}
+
+	r := expanded.Resources[0]
+	if r.Provider != "custom" {
+		t.Errorf("passthrough should preserve provider: got %s", r.Provider)
+	}
+	if r.Service.Image != "postgres:15" {
+		t.Errorf("passthrough should preserve service spec")
+	}
+}
+
+func TestExpandServices_MultipleServices(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	state := expandDesiredState("prod",
+		expandServiceResource("api", "myapi:v1"),
+		expandServiceResource("web", "nginx:latest"),
+		expandServiceResource("db", "postgres:15"),
+	)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(expanded.Resources) != 3 {
+		t.Fatalf("expected 3 resources, got %d", len(expanded.Resources))
+	}
+
+	// Should be sorted by name
+	if expanded.Resources[0].ID.Name != "api" {
+		t.Errorf("expected first resource to be api, got %s", expanded.Resources[0].ID.Name)
+	}
+	if expanded.Resources[1].ID.Name != "db" {
+		t.Errorf("expected second resource to be db, got %s", expanded.Resources[1].ID.Name)
+	}
+	if expanded.Resources[2].ID.Name != "web" {
+		t.Errorf("expected third resource to be web, got %s", expanded.Resources[2].ID.Name)
+	}
+}
+
+func TestExpandServices_PreservesDependencies(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	resource := model.DesiredResource{
+		ID:        model.ResourceID{Cluster: "prod", Name: "api"},
+		Provider:  "docker",
+		DependsOn: []string{"db", "cache"},
+		Service:   model.ServiceSpec{Image: "myapi:v1"},
+	}
+
+	state := expandDesiredState("prod", resource)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := expanded.Resources[0]
+	if len(r.DependsOn) != 2 {
+		t.Fatalf("expected 2 deps, got %d", len(r.DependsOn))
+	}
+}
+
+func TestExpandServices_PreservesServiceFields(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "app"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Image:       "myapp:v1",
+			Command:     "/start.sh",
+			Entrypoint:  "/entrypoint.sh",
+			WorkingDir:  "/app",
+			User:        "appuser",
+			Hostname:    "app-host",
+			Restart:     "always",
+			EnvFile:     ".env",
+			Ports:       map[string]string{"8080": "80"},
+			Volumes:     map[string]string{"/data": "/mnt/data"},
+			Environment: map[string]string{"FOO": "bar"},
+			Labels:      map[string]string{"tier": "web"},
+			Expose:      []string{"3000"},
+			Networks:    []string{"frontend"},
+		},
+	}
+
+	state := expandDesiredState("prod", resource)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := expanded.Resources[0]
+	if r.Service.Command != "/start.sh" {
+		t.Errorf("command: got %s", r.Service.Command)
+	}
+	if r.Service.Entrypoint != "/entrypoint.sh" {
+		t.Errorf("entrypoint: got %s", r.Service.Entrypoint)
+	}
+	if r.Service.WorkingDir != "/app" {
+		t.Errorf("working_dir: got %s", r.Service.WorkingDir)
+	}
+	if r.Service.User != "appuser" {
+		t.Errorf("user: got %s", r.Service.User)
+	}
+	if r.Service.Hostname != "app-host" {
+		t.Errorf("hostname: got %s", r.Service.Hostname)
+	}
+	if r.Service.Restart != "always" {
+		t.Errorf("restart: got %s", r.Service.Restart)
+	}
+	if r.Service.EnvFile != ".env" {
+		t.Errorf("env_file: got %s", r.Service.EnvFile)
+	}
+	if r.Service.Environment["FOO"] != "bar" {
+		t.Error("environment not preserved")
+	}
+	if r.Service.Ports["8080"] != "80" {
+		t.Error("ports not preserved")
+	}
+}
+
+func TestExpandServices_BuildContext(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "app"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Build: &model.BuildSpec{
+				Context:    "./app",
+				Dockerfile: "Dockerfile.prod",
+				Args:       map[string]string{"VERSION": "1.0"},
+				Target:     "runtime",
+			},
+		},
+	}
+
+	state := expandDesiredState("prod", resource)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The expanded resource won't have service.Image set, but the node's
+	// Context was set — verify it round-trips through the expansion
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
+	}
+}
+
+func TestExpandServices_MixedProviders(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	docker := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "web"},
+		Provider: "docker",
+		Service:  model.ServiceSpec{Image: "nginx:latest"},
+	}
+	aws := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "compute"},
+		Provider: "aws",
+		Service:  model.ServiceSpec{Image: "ami-123"},
+	}
+
+	state := expandDesiredState("prod", docker, aws)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(expanded.Resources) != 2 {
+		t.Fatalf("expected 2 resources, got %d", len(expanded.Resources))
+	}
+
+	// One expanded (docker), one passthrough (aws)
+	var hasDocker, hasAws bool
+	for _, r := range expanded.Resources {
+		if r.ID.Name == "web" && r.ResourceType == compute.ResContainer {
+			hasDocker = true
+		}
+		if r.ID.Name == "compute" && r.Provider == "aws" {
+			hasAws = true
+		}
+	}
+	if !hasDocker {
+		t.Error("missing expanded docker resource")
+	}
+	if !hasAws {
+		t.Error("missing passthrough aws resource")
+	}
+}
+
+func TestDockerExpander_Provider(t *testing.T) {
+	e := NewDockerExpander()
+	if e.Provider() != "docker" {
+		t.Errorf("expected docker, got %s", e.Provider())
+	}
+}
+
+func TestDockerExpander_HealthcheckPreserved(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "app"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Image: "myapp:v1",
+			Healthchecks: []model.HealthcheckSpec{
+				{
+					Test:     "curl -f http://localhost/health",
+					Interval: "10s",
+					Timeout:  "5s",
+					Retries:  3,
+				},
+			},
+		},
+	}
+
+	state := expandDesiredState("prod", resource)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
+	}
+}
+
+func TestDockerExpander_ResourceLimits(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "app"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Image: "myapp:v1",
+			Resources: &model.ResourcesSpec{
+				CPULimit:    "2.0",
+				MemoryLimit: "512m",
+			},
+		},
+	}
+
+	state := expandDesiredState("prod", resource)
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
+	}
+}

@@ -1,6 +1,7 @@
 package compute
 
 import (
+	"encoding/json"
 	"reflect"
 	"sort"
 	"testing"
@@ -188,5 +189,275 @@ func TestNewNodeDefaults(t *testing.T) {
 	}
 	if n.Name != "" {
 		t.Errorf("expected empty name but got '%s'", n.Name)
+	}
+}
+
+func TestNode_EffectiveType_DefaultsToContainer(t *testing.T) {
+	n := NewNode(WithName("web"))
+	if n.EffectiveType() != ResContainer {
+		t.Errorf("expected container, got %s", n.EffectiveType())
+	}
+}
+
+func TestNode_EffectiveType_ExplicitType(t *testing.T) {
+	n := NewNode(WithName("main-vpc"), WithResourceType(ResVPC))
+	if n.EffectiveType() != ResVPC {
+		t.Errorf("expected vpc, got %s", n.EffectiveType())
+	}
+}
+
+func TestResourceType_IsStartable(t *testing.T) {
+	startable := []ResourceType{ResContainer, ResInstance, ""}
+	for _, rt := range startable {
+		if !rt.IsStartable() {
+			t.Errorf("%q should be startable", rt)
+		}
+	}
+
+	notStartable := []ResourceType{ResVPC, ResSubnet, ResSecurityGroup, ResNetwork, ResVolume, ResEBSVolume, ResIAMRole}
+	for _, rt := range notStartable {
+		if rt.IsStartable() {
+			t.Errorf("%q should not be startable", rt)
+		}
+	}
+}
+
+func TestNode_Properties(t *testing.T) {
+	n := NewNode(
+		WithName("vpc"),
+		WithResourceType(ResVPC),
+		WithProperties(map[string]any{"cidr": "10.0.0.0/16"}),
+	)
+
+	v, ok := n.GetProperty("cidr")
+	if !ok || v != "10.0.0.0/16" {
+		t.Errorf("expected cidr 10.0.0.0/16, got %v", v)
+	}
+
+	_, ok = n.GetProperty("nonexistent")
+	if ok {
+		t.Error("expected false for nonexistent property")
+	}
+}
+
+func TestNode_WithProperty_SingleKey(t *testing.T) {
+	n := NewNode(
+		WithName("instance"),
+		WithProperty("instance_type", "t3.large"),
+		WithProperty("az", "us-east-1a"),
+	)
+
+	v, ok := n.GetProperty("instance_type")
+	if !ok || v != "t3.large" {
+		t.Errorf("expected t3.large, got %v", v)
+	}
+	v, ok = n.GetProperty("az")
+	if !ok || v != "us-east-1a" {
+		t.Errorf("expected us-east-1a, got %v", v)
+	}
+}
+
+func TestNode_Outputs(t *testing.T) {
+	n := NewNode(WithName("vpc"))
+
+	_, ok := n.GetOutput("id")
+	if ok {
+		t.Error("expected false for unset output")
+	}
+
+	n.SetOutput("id", "vpc-123abc")
+	v, ok := n.GetOutput("id")
+	if !ok || v != "vpc-123abc" {
+		t.Errorf("expected vpc-123abc, got %s", v)
+	}
+}
+
+func TestNode_Scope(t *testing.T) {
+	n := NewNode(WithName("web"), WithScope("prod/compute"))
+	if n.Scope != "prod/compute" {
+		t.Errorf("expected prod/compute, got %s", n.Scope)
+	}
+}
+
+func TestNode_PropertiesNilSafe(t *testing.T) {
+	n := NewNode(WithName("web"))
+	_, ok := n.GetProperty("anything")
+	if ok {
+		t.Error("nil properties should return false")
+	}
+}
+
+func TestNode_OutputsNilSafe(t *testing.T) {
+	n := NewNode(WithName("web"))
+	_, ok := n.GetOutput("anything")
+	if ok {
+		t.Error("nil outputs should return false")
+	}
+}
+
+func TestResourceType_LifecycleCategory(t *testing.T) {
+	full := []ResourceType{ResContainer, ResInstance, ""}
+	for _, rt := range full {
+		if rt.LifecycleCategory() != LifecycleFull {
+			t.Errorf("%q should be full lifecycle", rt)
+		}
+	}
+
+	createOnly := []ResourceType{ResVPC, ResSubnet, ResSecurityGroup, ResNetwork, ResVolume}
+	for _, rt := range createOnly {
+		if rt.LifecycleCategory() != LifecycleCreateOnly {
+			t.Errorf("%q should be create_destroy lifecycle", rt)
+		}
+	}
+}
+
+func TestValidTransitions_FullLifecycle(t *testing.T) {
+	trans := ValidTransitions(ResContainer)
+
+	if !IsValidTransition(ResContainer, Ready, Created) {
+		t.Error("Ready → Created should be valid for container")
+	}
+	if !IsValidTransition(ResContainer, Created, Up) {
+		t.Error("Created → Up should be valid for container")
+	}
+	if !IsValidTransition(ResContainer, Up, Down) {
+		t.Error("Up → Down should be valid for container")
+	}
+	if !IsValidTransition(ResContainer, Down, Destroyed) {
+		t.Error("Down → Destroyed should be valid for container")
+	}
+	if IsValidTransition(ResContainer, Ready, Up) {
+		t.Error("Ready → Up should not be valid for container")
+	}
+	_ = trans
+}
+
+func TestValidTransitions_CreateOnlyLifecycle(t *testing.T) {
+	if !IsValidTransition(ResVPC, Ready, Created) {
+		t.Error("Ready → Created should be valid for VPC")
+	}
+	if !IsValidTransition(ResVPC, Created, Destroyed) {
+		t.Error("Created → Destroyed should be valid for VPC")
+	}
+	if IsValidTransition(ResVPC, Created, Up) {
+		t.Error("Created → Up should NOT be valid for VPC")
+	}
+	if IsValidTransition(ResVPC, Up, Down) {
+		t.Error("Up → Down should NOT be valid for VPC (Up is not a valid state)")
+	}
+}
+
+func TestIsValidTransition_ErrorRecovery(t *testing.T) {
+	if !IsValidTransition(ResContainer, Error, Ready) {
+		t.Error("Error → Ready should be valid")
+	}
+	if !IsValidTransition(ResVPC, Error, Destroyed) {
+		t.Error("Error → Destroyed should be valid for create-only")
+	}
+}
+
+func TestNode_JSONRoundTrip(t *testing.T) {
+	original := NewNode(
+		WithName("web"),
+		WithImage("nginx:latest"),
+		WithResourceType(ResContainer),
+		WithCmd("serve"),
+		WithEntrypoint("/entrypoint.sh"),
+		WithPorts(Ports{"8080": "80"}),
+		WithEnv(map[string]string{"APP_ENV": "prod"}),
+		WithVolumes(map[string]string{"/data": "/mnt/data"}),
+		WithLabels(map[string]string{"team": "platform"}),
+		WithHostname("web-1"),
+		WithRestart(RestartAlways),
+		WithReplicas(3),
+		WithNetworks([]string{"frontend"}),
+		WithExpose([]string{"8080"}),
+		WithDependsOn([]string{"db"}),
+		WithScope("prod/app"),
+		WithWorkingDir("/app"),
+		WithUser("nobody"),
+		WithProperties(map[string]any{"custom": "value", "count": float64(42)}),
+	)
+	original.Id = "container-abc123"
+	original.Outputs = map[string]string{"ip": "10.0.0.5"}
+	original.Healthcheck = &Healthcheck{Test: "curl localhost", Interval: "10s"}
+	original.Resources = &Resources{CPULimit: "0.5", MemoryLimit: "256m"}
+	original.Context = &Context{Path: "./app", File: "Dockerfile"}
+
+	data, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	var restored Node
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if restored.Name != original.Name {
+		t.Errorf("Name: %q != %q", restored.Name, original.Name)
+	}
+	if restored.Image != original.Image {
+		t.Errorf("Image: %q != %q", restored.Image, original.Image)
+	}
+	if restored.ResourceType != original.ResourceType {
+		t.Errorf("ResourceType: %q != %q", restored.ResourceType, original.ResourceType)
+	}
+	if restored.Status != original.Status {
+		t.Errorf("Status: %q != %q", restored.Status, original.Status)
+	}
+	if restored.Scope != original.Scope {
+		t.Errorf("Scope: %q != %q", restored.Scope, original.Scope)
+	}
+	if restored.Id != original.Id {
+		t.Errorf("Id: %q != %q", restored.Id, original.Id)
+	}
+	if restored.Replicas != original.Replicas {
+		t.Errorf("Replicas: %d != %d", restored.Replicas, original.Replicas)
+	}
+	if restored.Healthcheck == nil || restored.Healthcheck.Test != "curl localhost" {
+		t.Errorf("Healthcheck not preserved")
+	}
+	if restored.Resources == nil || restored.Resources.CPULimit != "0.5" {
+		t.Errorf("Resources not preserved")
+	}
+	if restored.Context == nil || restored.Context.Path != "./app" {
+		t.Errorf("Context not preserved")
+	}
+	if restored.Outputs["ip"] != "10.0.0.5" {
+		t.Errorf("Outputs not preserved")
+	}
+	if len(restored.DependsOn) != 1 || restored.DependsOn[0] != "db" {
+		t.Errorf("DependsOn not preserved: %v", restored.DependsOn)
+	}
+	if v, ok := restored.Properties["custom"]; !ok || v != "value" {
+		t.Errorf("Properties not preserved: %v", restored.Properties)
+	}
+}
+
+func TestNode_JSONMinimal(t *testing.T) {
+	original := NewNode(WithName("bare"))
+
+	data, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	var restored Node
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if restored.Name != "bare" {
+		t.Errorf("Name: %q", restored.Name)
+	}
+	if restored.Status != Ready {
+		t.Errorf("Status: %q", restored.Status)
+	}
+	if restored.Image != "" {
+		t.Errorf("Image should be empty, got %q", restored.Image)
+	}
+	if restored.Properties != nil {
+		t.Errorf("Properties should be nil, got %v", restored.Properties)
 	}
 }

@@ -43,8 +43,25 @@ func (n NodeAction) getExpectedStatuses() []compute.Status {
 	}
 }
 
+func (n NodeAction) getExpectedStatusesForType(rt compute.ResourceType) []compute.Status {
+	if !rt.IsStartable() {
+		switch n {
+		case NodeActionCreate:
+			return []compute.Status{compute.Ready, compute.Destroyed}
+		case NodeActionStart, NodeActionStop:
+			return nil
+		case NodeActionRemove:
+			return []compute.Status{compute.Created}
+		default:
+			return nil
+		}
+	}
+	return n.getExpectedStatuses()
+}
+
 func (n NodeAction) isValidStatus(node *compute.Node) bool {
-	return slices.Contains(n.getExpectedStatuses(), node.Status)
+	expected := n.getExpectedStatusesForType(node.EffectiveType())
+	return slices.Contains(expected, node.Status)
 }
 
 func IsValidProvider(p Provider) bool {

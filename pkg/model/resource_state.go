@@ -1,0 +1,235 @@
+package model
+
+import (
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/KyloRilo/helios/pkg/model/compute"
+)
+
+// ResourceStatus tracks where a resource is in its lifecycle.
+type ResourceStatus string
+
+const (
+	ResStatusPending    ResourceStatus = "pending"
+	ResStatusCreating   ResourceStatus = "creating"
+	ResStatusActive     ResourceStatus = "active"
+	ResStatusUpdating   ResourceStatus = "updating"
+	ResStatusDrifted    ResourceStatus = "drifted"
+	ResStatusFailed     ResourceStatus = "failed"
+	ResStatusDestroying ResourceStatus = "destroying"
+	ResStatusDestroyed  ResourceStatus = "destroyed"
+	ResStatusUnknown    ResourceStatus = "unknown"
+)
+
+func (s ResourceStatus) IsTerminal() bool {
+	return s == ResStatusDestroyed
+}
+
+func (s ResourceStatus) IsActionable() bool {
+	return s == ResStatusPending || s == ResStatusActive || s == ResStatusDrifted || s == ResStatusFailed
+}
+
+var validResourceTransitions = map[ResourceStatus][]ResourceStatus{
+	ResStatusPending:    {ResStatusCreating, ResStatusDestroyed},
+	ResStatusCreating:   {ResStatusActive, ResStatusFailed},
+	ResStatusActive:     {ResStatusUpdating, ResStatusDrifted, ResStatusDestroying, ResStatusUnknown},
+	ResStatusUpdating:   {ResStatusActive, ResStatusFailed},
+	ResStatusDrifted:    {ResStatusUpdating, ResStatusActive, ResStatusDestroying},
+	ResStatusFailed:     {ResStatusCreating, ResStatusUpdating, ResStatusDestroying, ResStatusDestroyed},
+	ResStatusDestroying: {ResStatusDestroyed, ResStatusFailed},
+	ResStatusUnknown:    {ResStatusActive, ResStatusFailed, ResStatusDestroying},
+}
+
+func IsValidResourceTransition(from, to ResourceStatus) bool {
+	targets, ok := validResourceTransitions[from]
+	if !ok {
+		return false
+	}
+	for _, t := range targets {
+		if t == to {
+			return true
+		}
+	}
+	return false
+}
+
+// OperationRef is a lightweight reference to an operation that last touched a resource.
+type OperationRef struct {
+	OperationID string `json:"operation_id"`
+	Type        OpType `json:"type"`
+	Revision    string `json:"revision,omitempty"`
+	Timestamp   time.Time `json:"timestamp"`
+}
+
+// ResourceState is the unified state of a single infrastructure resource,
+// tying together desired config, observed provider state, and execution metadata.
+type ResourceState struct {
+	ID           ResourceID           `json:"id"`
+	Provider     string               `json:"provider"`
+	ProviderID   string               `json:"provider_id,omitempty"`
+	ResourceType compute.ResourceType `json:"resource_type,omitempty"`
+
+	Status       ResourceStatus `json:"status"`
+	DesiredRev   string         `json:"desired_rev,omitempty"`
+
+	// Managed indicates whether Helios created and owns this resource.
+	// true = Helios-managed (safe to delete when removed from desired state).
+	// false = discovered but not Helios-owned (never auto-deleted).
+	Managed bool `json:"managed"`
+
+	// DependsOn records the resource names this resource depends on,
+	// preserved from the desired state for destruction ordering.
+	DependsOn []string `json:"depends_on,omitempty"`
+
+	LastObservation *ObservationSnapshot `json:"last_observation,omitempty"`
+	LastOperation   *OperationRef        `json:"last_operation,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ObservationSnapshot captures the essential fields from an ObservedResource
+// at a point in time, stored inline in ResourceState.
+type ObservationSnapshot struct {
+	Status     ObservationStatus `json:"status"`
+	Health     ResourceHealth    `json:"health"`
+	Attrs      map[string]string `json:"attrs,omitempty"`
+	ObservedAt time.Time         `json:"observed_at"`
+	Error      string            `json:"error,omitempty"`
+}
+
+// NewResourceState creates a pending resource state from a desired resource definition.
+func NewResourceState(id ResourceID, provider string, resourceType compute.ResourceType, desiredRev string) *ResourceState {
+	now := time.Now().UTC()
+	return &ResourceState{
+		ID:           id,
+		Provider:     provider,
+		ResourceType: resourceType,
+		Status:       ResStatusPending,
+		Managed:      true,
+		DesiredRev:   desiredRev,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+}
+
+// Transition moves the resource to a new lifecycle status. Returns an error
+// if the transition is invalid.
+func (rs *ResourceState) Transition(to ResourceStatus) error {
+	if !IsValidResourceTransition(rs.Status, to) {
+		return fmt.Errorf("invalid resource transition: %s → %s for %s", rs.Status, to, rs.ID)
+	}
+	rs.Status = to
+	rs.UpdatedAt = time.Now().UTC()
+	return nil
+}
+
+// SetProviderID records the provider-assigned identifier after creation.
+func (rs *ResourceState) SetProviderID(id string) {
+	rs.ProviderID = id
+	rs.UpdatedAt = time.Now().UTC()
+}
+
+// RecordObservation updates the resource state with a provider observation.
+// It updates the observation snapshot and may adjust lifecycle status.
+func (rs *ResourceState) RecordObservation(obs *ObservedResource) {
+	rs.LastObservation = &ObservationSnapshot{
+		Status:     obs.Status,
+		Health:     obs.Health,
+		Attrs:      obs.Attrs,
+		ObservedAt: obs.ObservedAt,
+		Error:      obs.Error,
+	}
+	if obs.ProviderID != "" {
+		rs.ProviderID = obs.ProviderID
+	}
+	rs.UpdatedAt = time.Now().UTC()
+}
+
+// RecordOperation records a reference to the last operation that touched this resource.
+func (rs *ResourceState) RecordOperation(opID string, opType OpType, revision string) {
+	rs.LastOperation = &OperationRef{
+		OperationID: opID,
+		Type:        opType,
+		Revision:    revision,
+		Timestamp:   time.Now().UTC(),
+	}
+	rs.UpdatedAt = time.Now().UTC()
+}
+
+// ClusterResourceState holds the complete infrastructure state for a cluster.
+type ClusterResourceState struct {
+	ClusterID   string          `json:"cluster_id"`
+	ClusterName string          `json:"cluster_name"`
+	Resources   []ResourceState `json:"resources"`
+	UpdatedAt   time.Time       `json:"updated_at"`
+}
+
+// ResourceByName returns the state for a named resource, or nil if not found.
+func (crs *ClusterResourceState) ResourceByName(name string) *ResourceState {
+	for i := range crs.Resources {
+		if crs.Resources[i].ID.Name == name {
+			return &crs.Resources[i]
+		}
+	}
+	return nil
+}
+
+// ResourceMap returns resources indexed by name.
+func (crs *ClusterResourceState) ResourceMap() map[string]*ResourceState {
+	m := make(map[string]*ResourceState, len(crs.Resources))
+	for i := range crs.Resources {
+		m[crs.Resources[i].ID.Name] = &crs.Resources[i]
+	}
+	return m
+}
+
+// ActiveResources returns resources that are not terminal.
+func (crs *ClusterResourceState) ActiveResources() []*ResourceState {
+	var active []*ResourceState
+	for i := range crs.Resources {
+		if !crs.Resources[i].Status.IsTerminal() {
+			active = append(active, &crs.Resources[i])
+		}
+	}
+	return active
+}
+
+// FailedResources returns resources in a failed state.
+func (crs *ClusterResourceState) FailedResources() []*ResourceState {
+	var failed []*ResourceState
+	for i := range crs.Resources {
+		if crs.Resources[i].Status == ResStatusFailed {
+			failed = append(failed, &crs.Resources[i])
+		}
+	}
+	return failed
+}
+
+// UpsertResource adds or updates a resource in the cluster state.
+// If a resource with the same name exists, it is replaced.
+func (crs *ClusterResourceState) UpsertResource(rs ResourceState) {
+	for i := range crs.Resources {
+		if crs.Resources[i].ID.Name == rs.ID.Name {
+			crs.Resources[i] = rs
+			crs.UpdatedAt = time.Now().UTC()
+			return
+		}
+	}
+	crs.Resources = append(crs.Resources, rs)
+	crs.UpdatedAt = time.Now().UTC()
+}
+
+func (crs *ClusterResourceState) Marshal() ([]byte, error) {
+	return json.Marshal(crs)
+}
+
+func UnmarshalClusterResourceState(data []byte) (*ClusterResourceState, error) {
+	var crs ClusterResourceState
+	if err := json.Unmarshal(data, &crs); err != nil {
+		return nil, fmt.Errorf("unmarshaling cluster resource state: %w", err)
+	}
+	return &crs, nil
+}

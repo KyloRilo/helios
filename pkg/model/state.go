@@ -17,10 +17,12 @@ type NodeState struct {
 }
 
 type ClusterState struct {
-	Cluster  string      `json:"cluster"`
-	Network  string      `json:"network"`
-	Manifest string      `json:"manifest"`
-	Nodes    []NodeState `json:"nodes"`
+	ClusterID string      `json:"cluster_id,omitempty"`
+	Revision  string      `json:"revision,omitempty"`
+	Cluster   string      `json:"cluster"`
+	Network   string      `json:"network"`
+	Manifest  string      `json:"manifest"`
+	Nodes     []NodeState `json:"nodes"`
 }
 
 func (s *ClusterState) UpdateNodes(nodes []*compute.Node) {
@@ -40,6 +42,29 @@ type StateStore interface {
 	Load(clusterName string) (*ClusterState, error)
 	Remove(clusterName string) error
 	Exists(clusterName string) (bool, error)
+}
+
+// DefaultDesiredStateRetention is the number of desired-state revision
+// snapshots to retain per cluster. Older snapshots are eligible for pruning.
+const DefaultDesiredStateRetention = 10
+
+type DesiredStateStore interface {
+	SaveDesiredState(state *DesiredState) error
+	LoadDesiredState(clusterName string) (*DesiredState, error)
+	LoadDesiredStateByRevision(clusterName, revision string) (*DesiredState, error)
+	ListDesiredStateRevisions(clusterName string) ([]string, error)
+	PruneDesiredStateRevisions(clusterName string, keep int) (int, error)
+	DeleteDesiredState(clusterName string) error
+}
+
+// ResourceStateStore persists infrastructure resource state per cluster.
+// Resource state ties together desired config, observed provider state,
+// and execution metadata for each managed resource.
+type ResourceStateStore interface {
+	SaveResourceState(state *ClusterResourceState) error
+	LoadResourceState(clusterName string) (*ClusterResourceState, error)
+	SaveSingleResourceState(clusterName string, rs *ResourceState) error
+	DeleteResourceState(clusterName string) error
 }
 
 func MigrateState(clusterName string, src, dst StateStore) error {

@@ -1,0 +1,310 @@
+package infra
+
+import (
+	"fmt"
+
+	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
+)
+
+// InfraOp describes the type of action for a planned resource change.
+type InfraOp string
+
+const (
+	InfraOpCreate  InfraOp = "create"
+	InfraOpUpdate  InfraOp = "update"
+	InfraOpReplace InfraOp = "replace"
+	InfraOpDelete  InfraOp = "delete"
+	InfraOpNoop    InfraOp = "noop"
+	InfraOpUnknown InfraOp = "unknown"
+)
+
+func (op InfraOp) IsDestructive() bool {
+	return op == InfraOpDelete || op == InfraOpReplace
+}
+
+func (op InfraOp) IsMutating() bool {
+	return op != InfraOpNoop && op != InfraOpUnknown
+}
+
+// InfraAction describes a single planned resource change.
+type InfraAction struct {
+	ResourceName string               `json:"resource_name"`
+	ResourceType compute.ResourceType `json:"resource_type,omitempty"`
+	Provider     string               `json:"provider"`
+	Op           InfraOp              `json:"op"`
+	Reason       string               `json:"reason"`
+	DesiredRev   string               `json:"desired_rev,omitempty"`
+	CurrentRev   string               `json:"current_rev,omitempty"`
+	DependsOn    []string             `json:"depends_on,omitempty"`
+}
+
+// InfraPlan is an execution plan produced by comparing desired state against
+// recorded infrastructure state. It is read-only — executing the plan is a
+// separate step.
+type InfraPlan struct {
+	ClusterName string        `json:"cluster_name"`
+	DesiredRev  string        `json:"desired_rev"`
+	Actions     []InfraAction `json:"actions"`
+}
+
+func (p *InfraPlan) HasChanges() bool {
+	for _, a := range p.Actions {
+		if a.Op.IsMutating() {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *InfraPlan) DestructiveActions() []InfraAction {
+	var result []InfraAction
+	for _, a := range p.Actions {
+		if a.Op.IsDestructive() {
+			result = append(result, a)
+		}
+	}
+	return result
+}
+
+func (p *InfraPlan) Summary() string {
+	counts := map[InfraOp]int{}
+	for _, a := range p.Actions {
+		counts[a.Op]++
+	}
+	return fmt.Sprintf("create %d, update %d, replace %d, delete %d, noop %d, unknown %d",
+		counts[InfraOpCreate], counts[InfraOpUpdate], counts[InfraOpReplace],
+		counts[InfraOpDelete], counts[InfraOpNoop], counts[InfraOpUnknown])
+}
+
+func (p *InfraPlan) ActionByName(name string) *InfraAction {
+	for i := range p.Actions {
+		if p.Actions[i].ResourceName == name {
+			return &p.Actions[i]
+		}
+	}
+	return nil
+}
+
+// Levels groups plan actions into dependency-respecting execution levels.
+func (p *InfraPlan) Levels() [][]InfraAction {
+	actions := make([]*InfraAction, 0, len(p.Actions))
+	for i := range p.Actions {
+		actions = append(actions, &p.Actions[i])
+	}
+	return actionLevels(actions, false)
+}
+
+// PlannerOption configures an InfraPlanner.
+type PlannerOption func(*InfraPlanner)
+
+// WithTranslator sets a ResourceController for translating desired resources
+// into compute.Nodes for revision hashing. Without a translator, revision
+// comparison is skipped and any existing resource with a desired counterpart
+// is marked as needing update.
+func WithTranslator(rc *ResourceController) PlannerOption {
+	return func(p *InfraPlanner) { p.controller = rc }
+}
+
+// InfraPlanner compares DesiredState against ClusterResourceState (and
+// optionally ObservedState) to produce an InfraPlan. It is a pure function —
+// no infrastructure is created, modified, or destroyed.
+type InfraPlanner struct {
+	controller *ResourceController
+}
+
+func NewInfraPlanner(opts ...PlannerOption) *InfraPlanner {
+	p := &InfraPlanner{}
+	for _, opt := range opts {
+		opt(p)
+	}
+	return p
+}
+
+// Plan compares desired state against recorded resource state and produces
+// an execution plan. The observed parameter is optional — when provided, it
+// refines decisions (e.g., marking resources with unknown observation as
+// needing manual intervention rather than blind create).
+func (ip *InfraPlanner) Plan(
+	desired *model.DesiredState,
+	current *model.ClusterResourceState,
+	observed *model.ObservedState,
+) *InfraPlan {
+	plan := &InfraPlan{
+		ClusterName: desired.ClusterName,
+		DesiredRev:  desired.Revision,
+	}
+
+	currentMap := make(map[string]*model.ResourceState)
+	if current != nil {
+		currentMap = current.ResourceMap()
+	}
+
+	var obsMap map[string]*model.ObservedResource
+	if observed != nil {
+		obsMap = observed.ResourceMap()
+	}
+
+	desiredNames := make(map[string]bool, len(desired.Resources))
+	for _, dr := range desired.Resources {
+		desiredNames[dr.ID.Name] = true
+		rs := currentMap[dr.ID.Name]
+		obs := obsMap[dr.ID.Name]
+		action := ip.planResource(dr, rs, obs, desired.Revision)
+		plan.Actions = append(plan.Actions, action)
+	}
+
+	if current != nil {
+		for _, rs := range current.Resources {
+			if desiredNames[rs.ID.Name] {
+				continue
+			}
+			if rs.Status.IsTerminal() {
+				continue
+			}
+			if !rs.Managed {
+				continue
+			}
+			plan.Actions = append(plan.Actions, InfraAction{
+				ResourceName: rs.ID.Name,
+				ResourceType: rs.ResourceType,
+				Provider:     rs.Provider,
+				Op:           InfraOpDelete,
+				Reason:       "resource removed from desired state",
+				CurrentRev:   rs.DesiredRev,
+				DependsOn:    rs.DependsOn,
+			})
+		}
+	}
+
+	return plan
+}
+
+// DestroyPlan generates a plan to tear down all non-terminal resources in
+// a cluster. Only Helios-managed resources are included. Dependencies are
+// preserved so the executor can destroy in reverse order.
+func (ip *InfraPlanner) DestroyPlan(current *model.ClusterResourceState) *InfraPlan {
+	plan := &InfraPlan{
+		ClusterName: current.ClusterName,
+	}
+
+	for _, rs := range current.Resources {
+		if rs.Status.IsTerminal() {
+			continue
+		}
+		if !rs.Managed {
+			continue
+		}
+		plan.Actions = append(plan.Actions, InfraAction{
+			ResourceName: rs.ID.Name,
+			ResourceType: rs.ResourceType,
+			Provider:     rs.Provider,
+			Op:           InfraOpDelete,
+			Reason:       "cluster teardown",
+			CurrentRev:   rs.DesiredRev,
+			DependsOn:    rs.DependsOn,
+		})
+	}
+
+	return plan
+}
+
+// OrphanedResources returns resources in observed state that are not in desired
+// state and not already tracked in cluster resource state. These are resources
+// the provider reports but Helios didn't create.
+func OrphanedResources(
+	observed *model.ObservedState,
+	desired *model.DesiredState,
+	current *model.ClusterResourceState,
+) []model.ObservedResource {
+	desiredNames := make(map[string]bool)
+	if desired != nil {
+		for _, r := range desired.Resources {
+			desiredNames[r.ID.Name] = true
+		}
+	}
+
+	currentNames := make(map[string]bool)
+	if current != nil {
+		for _, r := range current.Resources {
+			currentNames[r.ID.Name] = true
+		}
+	}
+
+	var orphans []model.ObservedResource
+	if observed != nil {
+		for _, r := range observed.Resources {
+			if r.Status != model.ObsFound {
+				continue
+			}
+			if desiredNames[r.ID.Name] || currentNames[r.ID.Name] {
+				continue
+			}
+			orphans = append(orphans, r)
+		}
+	}
+	return orphans
+}
+
+func (ip *InfraPlanner) planResource(
+	dr model.DesiredResource,
+	rs *model.ResourceState,
+	obs *model.ObservedResource,
+	desiredRev string,
+) InfraAction {
+	action := InfraAction{
+		ResourceName: dr.ID.Name,
+		ResourceType: dr.EffectiveType(),
+		Provider:     dr.Provider,
+		DesiredRev:   desiredRev,
+		DependsOn:    dr.DependsOn,
+	}
+
+	if rs == nil {
+		action.Op = InfraOpCreate
+		action.Reason = "new resource"
+		return action
+	}
+
+	action.CurrentRev = rs.DesiredRev
+
+	if obs != nil && obs.Status == model.ObsUnknown {
+		action.Op = InfraOpUnknown
+		action.Reason = "observation inconclusive: " + obs.Error
+		return action
+	}
+
+	if obs != nil && obs.Status == model.ObsNotFound && !rs.Status.IsTerminal() {
+		action.Op = InfraOpCreate
+		action.Reason = "resource missing from provider"
+		return action
+	}
+
+	if rs.Status == model.ResStatusFailed {
+		action.Op = InfraOpReplace
+		action.Reason = "previous operation failed"
+		return action
+	}
+
+	if ip.hasRevisionChanged(dr, rs, desiredRev) {
+		action.Op = InfraOpUpdate
+		action.Reason = fmt.Sprintf("revision changed: %s → %s", rs.DesiredRev, desiredRev)
+		return action
+	}
+
+	if rs.Status == model.ResStatusDrifted {
+		action.Op = InfraOpUpdate
+		action.Reason = "resource drifted from desired state"
+		return action
+	}
+
+	action.Op = InfraOpNoop
+	return action
+}
+
+func (ip *InfraPlanner) hasRevisionChanged(dr model.DesiredResource, rs *model.ResourceState, desiredRev string) bool {
+	if rs.DesiredRev == "" || desiredRev == "" {
+		return false
+	}
+	return rs.DesiredRev != desiredRev
+}

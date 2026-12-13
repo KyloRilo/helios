@@ -3,8 +3,6 @@ package raft
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -14,78 +12,11 @@ import (
 	boltdb "github.com/hashicorp/raft-boltdb"
 )
 
-type RaftServiceState struct {
-	mtx   sync.RWMutex
-	state map[string]interface{}
-}
-
-func (s *RaftServiceState) Persist(sink raft.SnapshotSink) error {
-	s.mtx.RLock()
-	defer s.mtx.RUnlock()
-
-	bytes, err := json.Marshal(s.state)
-	if err != nil {
-		sink.Cancel()
-		return fmt.Errorf("RaftServiceState.Persist: marshal: %w", err)
-	}
-
-	if _, err = sink.Write(bytes); err != nil {
-		sink.Cancel()
-		return fmt.Errorf("RaftServiceState.Persist: write: %w", err)
-	}
-
-	return sink.Close()
-}
-
-func (s *RaftServiceState) Restore(r io.ReadCloser) error {
-	defer r.Close()
-
-	bytes, err := io.ReadAll(r)
-	if err != nil {
-		return fmt.Errorf("RaftServiceState.Restore: read: %w", err)
-	}
-
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	if err = json.Unmarshal(bytes, &s.state); err != nil {
-		return fmt.Errorf("RaftServiceState.Restore: unmarshal: %w", err)
-	}
-
-	return nil
-}
-
-func (s *RaftServiceState) Apply(rlog *raft.Log) interface{} {
-	s.mtx.Lock()
-	defer s.mtx.Unlock()
-
-	if err := json.Unmarshal(rlog.Data, &s.state); err != nil {
-		log.Printf("RaftServiceState.Apply: unmarshal: %v", err)
-		return err
-	}
-
-	return nil
-}
-
-func (s *RaftServiceState) Snapshot() (raft.FSMSnapshot, error) {
-	s.mtx.RLock()
-	defer s.mtx.RUnlock()
-
-	clone := make(map[string]interface{}, len(s.state))
-	for k, v := range s.state {
-		clone[k] = v
-	}
-
-	return &RaftServiceState{state: clone}, nil
-}
-
-func (s *RaftServiceState) Release() {}
-
 type RaftService struct {
 	mtx   sync.Mutex
 	conf  raft.Server
 	raft  *raft.Raft
-	state *RaftServiceState
+	fsm   *OperationFSM
 }
 
 func (m *RaftService) IsLeader() bool {
@@ -119,6 +50,51 @@ func (m *RaftService) BootstrapCluster(servers []raft.Server) error {
 
 func (m *RaftService) GetRaft() *raft.Raft {
 	return m.raft
+}
+
+// NewRaftServiceForTest creates a RaftService with only the FSM initialized,
+// for testing code that queries operations without a real Raft cluster.
+func NewRaftServiceForTest() *RaftService {
+	return &RaftService{fsm: NewOperationFSM()}
+}
+
+// FSM returns the operation FSM for read queries.
+func (m *RaftService) FSM() *OperationFSM {
+	return m.fsm
+}
+
+// LastIndex returns the last committed Raft log index, usable as a
+// monotonically increasing value for fencing token generation.
+func (m *RaftService) LastIndex() uint64 {
+	return m.raft.AppliedIndex()
+}
+
+// ApplyCommand proposes a command to the Raft log. Only succeeds on the leader.
+// The timeout controls how long to wait for consensus.
+func (m *RaftService) ApplyCommand(cmd Command, timeout time.Duration) error {
+	data, err := json.Marshal(cmd)
+	if err != nil {
+		return fmt.Errorf("marshal command: %w", err)
+	}
+	future := m.raft.Apply(data, timeout)
+	if err := future.Error(); err != nil {
+		return fmt.Errorf("raft apply: %w", err)
+	}
+	if resp := future.Response(); resp != nil {
+		if err, ok := resp.(error); ok {
+			return err
+		}
+	}
+	return nil
+}
+
+// MakeCommand is a helper to build a Command with a typed payload.
+func MakeCommand(cmdType CmdType, payload interface{}) (Command, error) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return Command{}, fmt.Errorf("marshal payload: %w", err)
+	}
+	return Command{Type: cmdType, Payload: data}, nil
 }
 
 type RaftConfig struct {
@@ -155,12 +131,10 @@ func InitRaftService(cfg RaftConfig) (*RaftService, error) {
 		return nil, fmt.Errorf("raft: tcp transport on %s: %w", cfg.Bind, err)
 	}
 
-	state := &RaftServiceState{
-		state: make(map[string]interface{}),
-	}
+	fsm := NewOperationFSM()
 
 	svc := &RaftService{
-		state: state,
+		fsm: fsm,
 		conf: raft.Server{
 			Suffrage: raft.Voter,
 			ID:       config.LocalID,
@@ -168,7 +142,7 @@ func InitRaftService(cfg RaftConfig) (*RaftService, error) {
 		},
 	}
 
-	raftRef, err := raft.NewRaft(config, state, logDb, stableDb, fileSnap, transport)
+	raftRef, err := raft.NewRaft(config, fsm, logDb, stableDb, fileSnap, transport)
 	if err != nil {
 		return nil, fmt.Errorf("raft: init: %w", err)
 	}

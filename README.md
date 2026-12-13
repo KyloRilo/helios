@@ -1,300 +1,282 @@
 
 # ☀️ Helios
 
-### Declarative Infrastructure Orchestration for Complete Environments
+### Build, deploy, and understand distributed systems.
 
-Helios is a distributed infrastructure orchestration platform written in Go. It aims to simplify the deployment and management of complete application environments through declarative configuration.
+Helios is a declarative infrastructure orchestration platform written in Go. It aims to simplify how distributed systems are defined, deployed, and operated by bringing infrastructure management, workload orchestration, and observability into a cohesive platform.
 
-Define your services, infrastructure, and dependencies. Helios evaluates the configuration, builds an execution graph, coordinates distributed workers, and manages the lifecycle of your environment.
+Define your environment using HCL. Helios evaluates your configuration, resolves service dependencies, constructs an execution plan, and orchestrates the lifecycle of your infrastructure.
 
-The long-term vision is to provide a unified infrastructure control plane that abstracts the complexity of provisioning, deploying, and operating environments across different infrastructure providers.
+The broader vision is to make distributed systems easier to build and operate without requiring developers to independently assemble and maintain an ecosystem of infrastructure and operational tooling.
 
-> **Project status:** Active development. Core orchestration capabilities and the local Docker provider are implemented. Cloud provider support and several advanced control-plane capabilities are under development.
+> **Project status:** Active development. The Docker provider, HCL configuration engine, dependency-aware execution, cluster lifecycle management, and foundational telemetry integrations are implemented. The broader observability experience and additional infrastructure providers are evolving.
 
 ---
 
-## ✨ Vision
+## Why Helios?
 
-Modern infrastructure deployments often require assembling and maintaining several independent systems:
+Operating distributed systems involves more than deploying containers.
 
-- Infrastructure provisioning tools
-- Container orchestration platforms
-- Service discovery
-- Secrets management
-- Deployment automation
-- Monitoring and observability
-- Recovery and lifecycle management
+Developers often need to assemble several independent technologies to provision infrastructure, coordinate workloads, discover services, manage secrets, collect telemetry, and understand application behavior.
 
-Helios explores a more unified approach.
+Helios explores a more cohesive approach.
 
-Rather than requiring users to independently orchestrate these systems, Helios aims to provide a declarative environment definition and coordinate the infrastructure lifecycle behind it.
+Rather than treating these as entirely separate concerns, Helios aims to provide a unified platform where infrastructure definitions, workload orchestration, and operational visibility work together.
 
-The goal is to make infrastructure management more accessible without sacrificing the flexibility and control required by complex distributed environments.
+### Core Principles
 
-### Core principles
+- **Declarative Infrastructure:** Define the desired environment instead of manually scripting deployment procedures.
+- **Dependency-Aware Orchestration:** Understand relationships between resources and execute operations in the correct order.
+- **Integrated Observability:** Make infrastructure and workload behavior visible through consistent telemetry and operational interfaces.
+- **Provider Agnostic:** Separate infrastructure intent from provider-specific execution.
+- **State-Driven Operations:** Maintain an understanding of desired, observed, and operational state.
+- **Resilient Execution:** Account for infrastructure failures, interrupted operations, and recovery.
+- **Extensible Architecture:** Build on established technologies and provide abstractions for additional providers and capabilities.
 
-- **Declarative:** Define what an environment should look like rather than manually scripting every deployment step.
-- **Dependency-aware:** Understand relationships between resources and execute operations in the correct order.
-- **Distributed:** Coordinate orchestration across multiple leaders and workers.
-- **Provider-agnostic:** Separate infrastructure intent from provider-specific execution.
-- **State-driven:** Maintain an understanding of desired, observed, and operational state.
-- **Resilient:** Support recovery from failures, interrupted operations, and leadership transitions.
-- **Extensible:** Provide a foundation for additional resource types, providers, and orchestration capabilities.
+---
+
+## ✨ Core Capabilities
+
+### Declarative Configuration
+
+Helios uses HashiCorp Configuration Language (HCL) to describe infrastructure environments and their dependencies.
+
+The configuration engine supports variables, expressions, locals, dynamic blocks, comprehensions, generated configuration artifacts, and dependency resolution.
+
+### Dependency-Aware Orchestration
+
+Helios evaluates service dependencies and constructs a directed acyclic graph (DAG) to determine execution order.
+
+Operations are performed according to dependency relationships, allowing independent services to be processed concurrently while respecting required ordering.
+
+### Infrastructure Management
+
+Helios provides a common compute abstraction for managing infrastructure through provider implementations.
+
+The Docker provider currently supports:
+- Container image pulling and building.
+- Container creation and lifecycle management.
+- Networking and volume configuration.
+- Environment variables and resource constraints.
+- Container health checks.
+- Service deployment and teardown.
+
+### Integrated Observability
+
+Observability is a central part of the Helios product direction.
+
+Helios already incorporates OpenTelemetry instrumentation and Prometheus-compatible metrics collection into its internal infrastructure. Consul provides service discovery and health-check integration.
+
+The longer-term objective is to make observability a first-class part of the deployment experience.
+
+This includes:
+- Infrastructure and workload metrics.
+- Centralized container logging.
+- Distributed tracing.
+- Telemetry collection and routing.
+- Unified operational visibility.
+
+The goal is to make understanding a distributed system as approachable as deploying one.
+
+### Service Discovery and Health
+
+Helios integrates with Consul for service registration, discovery, and health checking.
+
+Health information is used by the orchestration layer to monitor workloads and support recovery when services become unhealthy.
+
+### Secrets Management
+
+Helios integrates with HashiCorp Vault for managing infrastructure credentials, certificates, and tokens.
 
 ---
 
 ## 🏗️ Architecture
 
-Helios uses a distributed actor-based architecture built around leaders, workers, and infrastructure providers.
+Helios is organized around a separation of concerns between configuration, orchestration, infrastructure execution, and operational capabilities.
 
-### High-level architecture
+### High-Level Architecture
 
 ```text
-                  User / CLI
+                  Developer
                       |
                       v
-               HCL Configuration
+                 Helios CLI
                       |
                       v
-             Configuration Engine
+              HCL Configuration
                       |
                       v
-              Service Dependency
-                    Graph
+              Configuration Engine
                       |
                       v
-              Helios Leader Tier
-                (Raft Election)
+             Dependency Graph / Plan
                       |
-             +--------+--------+
-             |                 |
-             v                 v
-       Coordination       Consul KV
-             |           Operational State
-             v
-        Worker Actors
-             |
-             v
-      Provider Abstraction
-             |
-        +----+-----+
-        |          |
-        v          v
-      Docker    Cloud Providers
-                (Planned)
+                      v
+              Helios Control Plane
+                      |
+          +-----------+-----------+
+          |           |           |
+          v           v           v
+      Compute     Service     Observability
+      Providers   Discovery   Subsystem
+          |           |           |
+          v           v           v
+       Docker      Consul      OpenTelemetry
+       (Current)               Collector
+          |
+          v
+     Distributed
+      Workloads
 ```
 
-### Leaders and workers
+### Configuration Engine
 
-Helios separates orchestration coordination from task execution.
+The configuration engine transforms HCL definitions into an internal representation of the desired environment.
 
-**Leaders**
-- Coordinate environment orchestration.
-- Manage deployment execution.
-- Dispatch work to workers.
-- Track operational state.
-- Coordinate service recovery.
+The resulting dependency graph drives infrastructure execution and lifecycle operations.
 
-**Workers**
-- Register with the Helios cluster.
-- Receive assigned execution tasks.
-- Interact with infrastructure providers.
-- Report task results to the coordinating leader.
+### Control Plane
 
-### Distributed coordination
+The control plane coordinates infrastructure operations, manages service lifecycles, and maintains operational state.
 
-Helios uses HashiCorp Raft for leader election, with each Raft peer maintaining its own local BoltDB storage.
+It is responsible for deployment execution, service management, and recovery.
 
-Consul provides cluster membership and discovery integration, as well as operational state persistence through Consul KV.
+### Infrastructure Providers
 
-The current Raft implementation primarily handles leadership coordination; application operational state is maintained separately in Consul.
+Provider implementations abstract infrastructure-specific operations behind a common interface.
 
-### State management
+Docker is the current functional provider. Additional providers are planned.
 
-The architecture is evolving toward three distinct state models:
+### Observability
 
-| State | Responsibility |
-|---|---|
-| Desired State | What the user declares Helios should maintain |
-| Observed State | What actually exists in the infrastructure environment |
-| Operational State | What Helios is currently executing or has completed |
+Observability is designed as an independent subsystem that integrates with infrastructure and workload execution.
 
-The intended direction is to use desired and observed state to drive reconciliation, while maintaining an independent operational history for deployment execution and recovery.
+OpenTelemetry provides the foundation for standardized telemetry collection and transport, while established observability backends provide storage and visualization.
+
+### Internal Coordination
+
+Helios uses internal distributed coordination mechanisms to manage its own control-plane operations.
+
+These mechanisms are implementation details of Helios and do not impose distributed consistency or consensus requirements on user workloads.
 
 ---
 
-## ⚙️ Configuration Engine
+## ⚙️ Configuration
 
-Helios uses HashiCorp Configuration Language (HCL) to define environments and their dependencies.
+Helios uses HCL to describe clusters and services.
 
-The configuration engine evaluates expressions and configuration constructs into an internal representation that can be used to construct a service dependency graph.
-
-Supported configuration capabilities include:
-
-- Variables and defaults
-- Local values and expressions
-- Comprehensions and iteration
-- Dynamic resource definitions
-- String formatting and interpolation
-- Collection functions
-- JSON encoding
-- Dependency relationships
-- Generated configuration artifacts
-
-### Example
-
-The following is illustrative configuration, not a guaranteed representation of the current parser schema:
+A manifest follows a simple hierarchy:
 
 ```hcl
-variable "environment" {
-  default = "development"
-}
+cluster "development" {
+  service "redis" {
+    image = "redis:7-alpine"
 
-locals {
-  api_image = "example/api:latest"
-}
+    ports = {
+      "6379" = "6379"
+    }
+  }
 
-service "api" {
-  image = local.api_image
+  service "api" {
+    image = "nginx:alpine"
+
+    ports = {
+      "8080" = "80"
+    }
+
+    depends_on = ["redis"]
+  }
 }
 ```
 
-### Configuration lifecycle
+### Configuration Features
 
-1. Parse HCL configuration.
-2. Evaluate variables, expressions, and dynamic blocks.
-3. Generate the internal configuration representation.
-4. Resolve resource dependencies.
-5. Construct the execution graph.
-6. Dispatch dependency-aware execution tasks.
+| Feature | Description |
+|---|---|
+| Variables | Reusable configuration inputs with defaults |
+| Locals | Computed configuration values |
+| Expressions | HCL expressions, interpolation, and conditionals |
+| Comprehensions | Generate and transform collections |
+| Dynamic Blocks | Generate services programmatically |
+| Objects | Generate configuration artifacts |
+| Dependencies | Define service execution relationships |
+| Health Checks | Configure application health checks |
+| Resources | Define container resource constraints |
 
-**Configuration reference:** [TODO: Link to HCL documentation and working examples.]
+See the [HCL Configuration Reference](docs/hcl-config.md) for the complete schema and examples.
 
 ---
 
 ## 🔌 Infrastructure Providers
 
-Helios uses a provider abstraction to separate orchestration logic from infrastructure-specific operations.
-
-The intention is to support multiple execution environments through a common interface.
+Helios separates infrastructure definitions from provider-specific execution.
 
 | Provider | Status |
 |---|---|
-| Docker | Functional local provider |
-| AWS | Planned |
+| Docker | Functional |
+| AWS | Stub / planned |
 | GCP | Planned |
 
-The provider abstraction is intended to evolve beyond container execution toward broader infrastructure lifecycle management.
+Docker is the primary development and execution environment.
 
-**Provider development documentation:** [TODO]
+The provider abstraction is intended to evolve beyond container lifecycle management toward broader infrastructure provisioning capabilities.
 
 ---
 
-## 🔐 Integrations
+## 📊 Observability Direction
 
-Helios builds on established infrastructure technologies rather than attempting to independently recreate every supporting capability.
+Helios aims to provide an integrated observability experience rather than requiring users to independently assemble their own telemetry infrastructure.
 
-| Technology | Purpose |
+The initial technology direction builds on established open-source projects.
+
+| Component | Technology | Purpose |
+|---|---|---|
+| Instrumentation | OpenTelemetry | Standardized telemetry |
+| Collection | OpenTelemetry Collector | Telemetry ingestion and routing |
+| Metrics | Prometheus | Metrics storage and querying |
+| Logging | Grafana Loki | Centralized log storage |
+| Tracing | Grafana Tempo | Distributed trace storage |
+| Visualization | Grafana | Dashboards and exploration |
+| Discovery | Consul | Service discovery and health |
+
+The intended experience is for Helios to provision and manage the observability infrastructure alongside the environment itself.
+
+This is an evolving area of development. The complete reference stack, centralized logging, distributed tracing, and unified operational interface are not yet fully implemented.
+
+---
+
+## 📦 Technology Stack
+
+Helios builds on established infrastructure and distributed-systems technologies.
+
+| Technology | Role |
 |---|---|
-| [Proto.Actor](https://proto.actor/) | Distributed actor model and cluster coordination |
-| [HashiCorp Raft](https://github.com/hashicorp/raft) | Leader election and distributed coordination |
-| [Consul](https://developer.hashicorp.com/consul) | Cluster membership, discovery, and operational state |
-| [HashiCorp Vault](https://developer.hashicorp.com/vault) | Certificate and token management |
-| [HCL](https://github.com/hashicorp/hcl) | Declarative configuration |
-| [OpenTelemetry](https://opentelemetry.io/) | Telemetry and distributed tracing |
-| [Prometheus](https://prometheus.io/) | Metrics collection |
-| [Docker](https://www.docker.com/) | Local infrastructure execution |
+| Go | Primary implementation language |
+| HCL | Declarative configuration |
+| Docker | Container execution |
+| Consul | Service discovery, health checks, and operational state |
+| Vault | Secrets and credential management |
+| OpenTelemetry | Telemetry instrumentation and transport |
+| Prometheus | Metrics |
+| Proto.Actor | Internal actor-based coordination |
+| HashiCorp Raft | Internal control-plane coordination |
+| BoltDB | Local persistence for internal coordination |
 
----
-
-## 📊 Current Capabilities
-
-The following summarizes the current implementation and longer-term development direction.
-
-| Capability | Status |
-|---|---|
-| HCL evaluation engine | ✅ Implemented |
-| Service dependency graph | ✅ Implemented |
-| Dependency-aware deployment | ✅ Implemented |
-| Distributed leader architecture | ✅ Implemented |
-| Raft leader election and failover | ✅ Implemented |
-| Worker registration and task execution | ✅ Implemented |
-| Consul KV operational state | ✅ Implemented |
-| Automated service recovery checks | ✅ Implemented |
-| Vault-managed certificates and tokens | ✅ Implemented |
-| OpenTelemetry instrumentation | ✅ Integrated |
-| Prometheus metrics | ✅ Integrated |
-| Docker provider | ✅ Functional |
-| AWS provider | 🚧 Planned |
-| GCP provider | 🚧 Planned |
-| HCL Vault secret references | 🚧 Planned |
-| Durable operation journal | 🚧 Planned |
-| Per-environment operation serialization | 🚧 Planned |
-| Desired/observed state reconciliation | 🚧 Planned |
-| Natural-language infrastructure assistant | 💡 Future concept |
-
-Implemented capabilities should not be interpreted as a guarantee of production readiness or complete feature coverage.
-
----
-
-## 🗺️ Roadmap
-
-Helios is evolving from dependency-aware deployment orchestration toward a declarative infrastructure control plane.
-
-The primary architectural development areas are:
-
-### 1. State Management
-- Introduce normalized desired-state models.
-- Introduce provider-backed observed-state models.
-- Separate operational history from environment state.
-- Version and persist configuration revisions.
-
-### 2. Orchestration Reliability
-- Introduce durable operation records.
-- Track task execution and recovery checkpoints.
-- Implement idempotent operation submission.
-- Serialize conflicting operations per managed environment.
-- Introduce fencing tokens to protect against stale leaders and workers.
-
-### 3. Reconciliation
-- Inspect actual infrastructure through providers.
-- Compare desired and observed state.
-- Generate execution plans from state differences.
-- Detect and correct infrastructure drift.
-- Introduce continuous reconciliation.
-
-### 4. Distributed Resilience
-- Recover interrupted operations after leader transitions.
-- Improve worker ownership and cancellation semantics.
-- Define consistency boundaries between Raft and Consul.
-- Test distributed failure and concurrency scenarios.
-
-### 5. Provider Expansion
-- Expand infrastructure provider capabilities.
-- Introduce cloud infrastructure support.
-- Support broader resource types beyond container workloads.
-
-### Architecture Stories
-
-A detailed engineering backlog is maintained in:
-
-[TODO: Link to `helios-control-plane-architecture-stories.md` or the project issue tracker.]
+These technologies support Helios internally. The user-facing platform is designed to remain independent of their implementation details.
 
 ---
 
 ## 🚀 Getting Started
 
-> **Development setup:** The instructions below are templates. Replace placeholders with verified repository-specific commands and requirements.
-
 ### Prerequisites
 
-- Go: [TODO: Required version]
-- Docker Engine: [TODO: Required version]
-- Consul: [TODO: Required version]
-- Vault: [TODO: Required version]
-- Additional dependencies: [TODO]
+- Go 1.26.0
+- Docker Engine with an accessible Docker daemon
+- Make (optional, but recommended)
 
-### Clone the repository
+The local development environment provisions its supporting infrastructure, including Consul, Vault, and the OpenTelemetry Collector, through Docker.
+
+### Clone the Repository
 
 ```bash
 git clone https://github.com/KyloRilo/helios.git
@@ -303,160 +285,218 @@ cd helios
 
 ### Build
 
-```bash
-# TODO: Verify build command and required build tags.
-go build ./...
-```
-
-### Run tests
+Build the CLI:
 
 ```bash
-# TODO: Document required integration services and test configuration.
-go test ./...
+make cli
 ```
 
-### Run locally
+The binary is generated at:
 
-[TODO: Document the local development environment, including:]
+```text
+bin/helios/helios
+```
 
-- Consul startup and configuration.
-- Vault startup and initialization.
-- Docker provider configuration.
-- Helios leader and worker startup.
-- Required environment variables.
-- Example HCL deployment.
+Alternatively, build the project and run its unit tests:
+
+```bash
+make
+```
+
+### Validate a Configuration
+
+Helios includes a sample integration manifest:
+
+```bash
+helios validate bin/helios/integration.cluster.hcl
+```
+
+You can also inspect the service dependency graph:
+
+```bash
+helios graph bin/helios/integration.cluster.hcl
+```
+
+### Bootstrap a Local Cluster
+
+Helios uses a bootstrap manifest to initialize the cluster infrastructure.
+
+The following example starts the local development environment:
+
+```bash
+helios up \
+  -var "host_dir=$(pwd)" \
+  -var "cluster_manifest=$(pwd)/bin/helios/local-dev.cluster.hcl" \
+  bin/helios/bootstrap.cluster.hcl
+```
+
+The bootstrap process provisions the configured infrastructure, initializes the supporting services, and brings up the Helios cluster.
+
+### Inspect Cluster Status
+
+Once the cluster is running:
+
+```bash
+helios status bin/helios/local-dev.cluster.hcl
+```
+
+### Apply Configuration Changes
+
+Submit an updated manifest to a running cluster:
+
+```bash
+helios apply bin/helios/local-dev.cluster.hcl
+```
+
+### Tear Down the Cluster
+
+```bash
+helios down bin/helios/local-dev.cluster.hcl
+```
+
+Teardown uses persisted cluster state to identify and remove the resources managed by Helios.
 
 ---
 
-## 🧑‍💻 Development
+## 🧰 CLI Reference
 
-Helios is primarily developed in Go.
-
-### Development guidelines
-
-- Preserve separation between orchestration logic and provider implementations.
-- Keep configuration evaluation independent from execution.
-- Prefer explicit state transitions over implicit actor-local state.
-- Design operations to tolerate duplicate messages and retries.
-- Consider leader transitions and worker failures when introducing distributed behavior.
-- Avoid assuming external infrastructure operations execute exactly once.
-- Add tests for both successful execution and failure scenarios.
-
-### Repository structure
-
-[TODO: Document the current repository structure and responsibilities of major packages.]
-
-### Build and tooling
-
-| Tool | Command / Documentation |
+| Command | Description |
 |---|---|
-| Build | [TODO] |
-| Unit tests | [TODO] |
-| Integration tests | [TODO] |
-| Linting | [TODO] |
-| Code generation | [TODO] |
-| Local development | [TODO] |
+| `helios validate <manifest>` | Parse and validate a configuration |
+| `helios plan <current> <desired>` | Compare configurations and generate an execution plan |
+| `helios graph <manifest>` | Display the service dependency graph |
+| `helios up <manifest>` | Bootstrap cluster infrastructure |
+| `helios down <manifest>` | Tear down a running cluster |
+| `helios apply <manifest>` | Apply configuration changes to a running cluster |
+| `helios status <manifest>` | Inspect cluster status |
+| `helios help` | Display command usage |
+
+### Configuration Variables
+
+Commands that load manifests support variable overrides.
+
+```bash
+helios validate manifest.hcl \
+  -var "environment=production"
+```
+
+Variables can also be supplied through `.hevars` files:
+
+```bash
+helios up manifest.hcl \
+  -var-file production.hevars
+```
+
+Environment variables using the `HE_VAR_` prefix are also supported.
+
+See the [CLI and TUI documentation](docs/cli-tui.md) for additional details.
 
 ---
 
-## 🛠️ Operations and Deployment
+## 🧪 Testing
 
-This section should be completed using the actual deployment configuration and operational procedures maintained in the repository.
+Helios uses Go's standard testing framework.
 
-### Deployment Architecture
+### Unit Tests
 
-[TODO: Document supported deployment topologies, leader and worker placement, networking, and failure domains.]
+```bash
+go test -v ./pkg/...
+```
 
-### Configuration
+### Integration Tests
 
-[TODO: Document configuration files, environment variables, defaults, and required settings.]
+Integration tests require an accessible Docker daemon.
 
-### Raft
+```bash
+make integration
+```
 
-[TODO: Document peer bootstrap, joining, local BoltDB persistence, quorum requirements, snapshots, and recovery procedures.]
+### Build and Test Everything
 
-Each Raft peer maintains its own local persistent storage. Multiple peers must not share a BoltDB data directory.
+```bash
+make
+```
 
-### Consul
+See [Development Documentation](docs/development.md) for additional testing and development workflows.
 
-[TODO: Document cluster provider configuration, KV schema, ACL policies, service registration, and health checks.]
+---
 
-### Vault
+## 🗺️ Roadmap
 
-[TODO: Document authentication, policies, secret paths, certificate lifecycle, and recovery procedures.]
+Helios is evolving toward a cohesive platform for defining, deploying, and understanding distributed systems.
+
+### Infrastructure and Orchestration
+- [x] HCL configuration and evaluation.
+- [x] Dependency graph generation.
+- [x] Dependency-aware execution.
+- [x] Docker-based infrastructure execution.
+- [x] Cluster lifecycle management.
+- [x] Service discovery and health-check integration.
+- [ ] Expanded desired and observed state management.
+- [ ] Continuous infrastructure reconciliation.
+- [ ] Expanded provider support.
 
 ### Observability
+- [x] OpenTelemetry instrumentation foundation.
+- [x] Prometheus-compatible metrics integration.
+- [x] Consul health-check integration.
+- [ ] First-class observability subsystem.
+- [ ] Managed OpenTelemetry Collector lifecycle.
+- [ ] Centralized workload logging.
+- [ ] Distributed tracing.
+- [ ] Unified telemetry correlation.
+- [ ] Preconfigured observability dashboards.
 
-[TODO: Document OpenTelemetry configuration, Prometheus endpoints, collector topology, metrics, and tracing.]
+### Operations
+- [x] CLI-based infrastructure management.
+- [x] Cluster status inspection.
+- [x] Configuration planning and application.
+- [ ] Unified operational interface.
+- [ ] Service-level telemetry inspection.
+- [ ] Integrated log and trace querying.
 
-### Backup and Recovery
-
-[TODO: Document backup requirements and tested restore procedures for Consul, Vault, Raft peer data, and application state.]
-
-### Troubleshooting
-
-[TODO: Add common startup, cluster membership, leader election, worker registration, provider, and recovery scenarios.]
-
----
-
-## 🔒 Security
-
-Helios integrates with Vault for managing certificates and tokens required by its components.
-
-Security considerations:
-
-- Never commit credentials, tokens, or private keys.
-- Use Vault or an approved secrets-management system for sensitive configuration.
-- Avoid persisting resolved secret values in ordinary state records or logs.
-- Use least-privilege Consul ACL and Vault policies.
-- Protect communication between Helios components and infrastructure providers.
-- Treat customer environment boundaries as security boundaries.
-- Document certificate issuance, renewal, and revocation.
-
-**Security policy:** [TODO: Link to SECURITY.md or vulnerability reporting instructions.]
+The roadmap is an evolving development direction rather than a commitment to a fixed release schedule.
 
 ---
 
 ## 📚 Documentation
 
-| Resource | Description |
+| Document | Description |
 |---|---|
-| Architecture | [TODO] |
-| HCL Reference | [TODO] |
-| Provider Development | [TODO] |
-| CLI Reference | [TODO] |
-| API Reference | [TODO] |
-| Local Development | [TODO] |
-| Deployment Guide | [TODO] |
-| Operations Guide | [TODO] |
-| Architecture Decision Records | [TODO] |
-| Roadmap | [TODO] |
+| [Architecture Design](docs/design.md) | Architectural principles and component boundaries |
+| [HCL Configuration](docs/hcl-config.md) | Configuration schema and language features |
+| [CLI and TUI](docs/cli-tui.md) | Command-line and terminal interface |
+| [Development Guide](docs/development.md) | Building, testing, and CI |
+| [Service Orchestration](docs/service-orchestration.md) | Infrastructure lifecycle and orchestration |
+| [Compute Controller](docs/compute-controller.md) | Provider abstractions and implementations |
+| [Clustering](docs/clustering.md) | Cluster coordination and infrastructure integrations |
+| [Known Issues](docs/known-issues.md) | Current implementation limitations |
 
 ---
 
 ## 🤝 Contributing
 
-Contributions, architectural discussions, and feedback are welcome.
+Helios is actively evolving, and contributions, architectural discussions, and feedback are welcome.
 
 When contributing:
 
-1. Review existing issues and project discussions.
-2. Keep changes focused and include appropriate tests.
-3. Document changes to configuration behavior and operational requirements.
-4. Consider distributed failure scenarios when changing coordination or execution logic.
-5. Avoid introducing provider-specific behavior into generic orchestration components.
-6. Document architectural tradeoffs for changes that affect state ownership or consistency.
-
-[TODO: Add contribution guidelines, pull request requirements, and code of conduct if applicable.]
+1. Keep infrastructure orchestration independent of provider-specific implementations.
+2. Preserve clear boundaries between configuration, domain models, controllers, and services.
+3. Include tests for new functionality and failure scenarios.
+4. Consider distributed execution, retries, and recovery when modifying orchestration behavior.
+5. Document architectural decisions that affect state ownership or system boundaries.
+6. Prefer established standards and integrations over reinventing existing infrastructure capabilities.
 
 ---
 
 ## 📄 License
 
-[TODO: Specify the project license and link to the repository's `LICENSE` file.]
+See [LICENSE](LICENSE) for licensing information.
 
 ---
 
 <p align="center">
-  <i>Helios — Define your infrastructure. Let Helios orchestrate the rest.</i>
+  <strong>Helios</strong>
+  <br />
+  Build, deploy, and understand distributed systems.
 </p>

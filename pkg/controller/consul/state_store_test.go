@@ -28,6 +28,46 @@ func TestNodeKeyPrefix(t *testing.T) {
 	}
 }
 
+func TestResourceStateKey(t *testing.T) {
+	got := resourceStateKey("prod")
+	want := "helios/clusters/prod/resources/state"
+	if got != want {
+		t.Errorf("resourceStateKey = %q, want %q", got, want)
+	}
+}
+
+func TestSingleResourceKey(t *testing.T) {
+	got := singleResourceKey("prod", "main-vpc")
+	want := "helios/clusters/prod/resources/items/main-vpc"
+	if got != want {
+		t.Errorf("singleResourceKey = %q, want %q", got, want)
+	}
+}
+
+func TestSingleResourcePrefix(t *testing.T) {
+	got := singleResourcePrefix("prod")
+	want := "helios/clusters/prod/resources/items/"
+	if got != want {
+		t.Errorf("singleResourcePrefix = %q, want %q", got, want)
+	}
+}
+
+func TestDesiredKey(t *testing.T) {
+	got := desiredKey("prod")
+	want := "helios/clusters/prod/desired/current"
+	if got != want {
+		t.Errorf("desiredKey = %q, want %q", got, want)
+	}
+}
+
+func TestDesiredRevisionKey(t *testing.T) {
+	got := desiredRevisionKey("prod", "sha256:abc")
+	want := "helios/clusters/prod/desired/revisions/sha256:abc"
+	if got != want {
+		t.Errorf("desiredRevisionKey = %q, want %q", got, want)
+	}
+}
+
 func TestKeyNotFoundError(t *testing.T) {
 	err := &KeyNotFoundError{Key: "helios/clusters/foo/state"}
 	if err.Error() != "key not found: helios/clusters/foo/state" {

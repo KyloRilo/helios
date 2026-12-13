@@ -3,11 +3,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"time"
 
-	compCtrl "github.com/KyloRilo/helios/pkg/controller/compute"
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
-	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/asynkron/protoactor-go/actor"
 )
 
@@ -82,12 +82,23 @@ type ServiceHealthEntry struct {
 
 type CoreService struct {
 	model.ActorService
-	compCtrl      compCtrl.ComputeController
 	conf          *model.HCluster
 	stateMgrRef   *actor.PID
-	graph         *graph.ClusterGraph
 	registrar     ServiceRegistrar
 	healthQuerier HealthQuerier
+
+	// Infra pipeline components
+	registry   *infra.Registry
+	controller *infra.ResourceController
+	reconciler *infra.Reconciler
+	planner    *infra.InfraPlanner
+	executor   *infra.PlanExecutor
+	opExecutor *infra.OperationExecutor
+	observer   *infra.ClusterObserver
+
+	// Runtime state
+	desired *model.DesiredState
+	state   *model.ClusterResourceState
 }
 
 func (cs *CoreService) SetRegistrar(r ServiceRegistrar) {
@@ -106,38 +117,100 @@ func (cs *CoreService) GetConfig() *model.HCluster {
 	return cs.conf
 }
 
-func (cs *CoreService) SetGraph(g *graph.ClusterGraph) {
-	cs.graph = g
+func (cs *CoreService) DesiredState() *model.DesiredState {
+	return cs.desired
 }
 
-func (cs *CoreService) GetGraph() *graph.ClusterGraph {
-	return cs.graph
+func (cs *CoreService) ResourceState() *model.ClusterResourceState {
+	return cs.state
 }
 
+func (cs *CoreService) SetResourceState(state *model.ClusterResourceState) {
+	cs.state = state
+}
+
+// GetNodes reconstructs node views from the current resource state.
 func (cs *CoreService) GetNodes() []*compute.Node {
-	if cs.graph == nil {
+	if cs.state == nil {
 		return nil
 	}
-	return cs.graph.Nodes()
+
+	nodes := make([]*compute.Node, 0, len(cs.state.Resources))
+	for _, rs := range cs.state.Resources {
+		var node *compute.Node
+		if svc := cs.findService(rs.ID.Name); svc != nil {
+			node = NodeFromService(*svc)
+		} else {
+			node = compute.NewNode(
+				compute.WithName(rs.ID.Name),
+				compute.WithDependsOn(rs.DependsOn),
+			)
+		}
+		node.Id = rs.ProviderID
+		node.ResourceType = rs.ResourceType
+		node.Status = nodeStatusForResource(rs.Status)
+		nodes = append(nodes, node)
+	}
+	return nodes
 }
 
-func (cs *CoreService) CompCtrl() compCtrl.ComputeController {
-	return cs.compCtrl
+func nodeStatusForResource(status model.ResourceStatus) compute.Status {
+	switch status {
+	case model.ResStatusPending:
+		return compute.Ready
+	case model.ResStatusCreating:
+		return compute.Ready
+	case model.ResStatusActive, model.ResStatusUpdating, model.ResStatusDrifted:
+		return compute.Up
+	case model.ResStatusFailed:
+		return compute.Error
+	case model.ResStatusDestroying:
+		return compute.Down
+	case model.ResStatusDestroyed:
+		return compute.Destroyed
+	default:
+		return compute.Init
+	}
+}
+
+func (cs *CoreService) Reconciler() *infra.Reconciler {
+	return cs.reconciler
+}
+
+func (cs *CoreService) Registry() *infra.Registry {
+	return cs.registry
+}
+
+func (cs *CoreService) Controller() *infra.ResourceController {
+	return cs.controller
+}
+
+// ActiveResources returns the non-terminal resources in the cluster state.
+func (cs *CoreService) ActiveResources() []*model.ResourceState {
+	if cs.state == nil {
+		return nil
+	}
+	return cs.state.ActiveResources()
 }
 
 func (cs *CoreService) WaitForNodeExit(ctx context.Context, name string) (int64, error) {
-	if cs.graph == nil {
-		return -1, fmt.Errorf("no graph set")
+	if cs.state == nil {
+		return -1, fmt.Errorf("no cluster state")
 	}
-	node := cs.graph.Get(name)
-	if node == nil {
-		return -1, fmt.Errorf("node %s not found", name)
+	rs := cs.state.ResourceByName(name)
+	if rs == nil {
+		return -1, fmt.Errorf("resource %s not found", name)
 	}
-	exitCode, err := cs.compCtrl.WaitForExit(ctx, node)
+	node := &compute.Node{
+		Name: name,
+		Id:   rs.ProviderID,
+	}
+	exitCode, err := cs.controller.WaitForExit(ctx, node)
 	if err != nil {
 		return exitCode, err
 	}
-	node.Status = compute.Down
+	rs.Transition(model.ResStatusDestroying)
+	rs.Transition(model.ResStatusDestroyed)
 	return exitCode, nil
 }
 
@@ -145,13 +218,13 @@ func (cs *CoreService) CreateAndStartNode(ctx context.Context, svc model.HServic
 	node := NodeFromService(svc)
 	node.Networks = append(node.Networks, networkName)
 
-	id, err := cs.compCtrl.CreateNode(ctx, node)
+	id, err := cs.controller.Create(ctx, node)
 	if err != nil {
 		return nil, fmt.Errorf("create %s: %w", svc.Name, err)
 	}
 	node.Id = id
 
-	if err := cs.compCtrl.StartNode(ctx, node); err != nil {
+	if err := cs.controller.Start(ctx, node); err != nil {
 		return node, fmt.Errorf("start %s: %w", svc.Name, err)
 	}
 
@@ -234,242 +307,204 @@ func NodeFromService(svc model.HService) *compute.Node {
 	return compute.NewNode(opts...)
 }
 
-func (cs *CoreService) GenGraph(svcs []model.HService) (*graph.ClusterGraph, error) {
-	nodes := []*compute.Node{}
-	deps := make(map[string][]string, len(svcs))
-
-	for _, svc := range svcs {
-		deps[svc.Name] = svc.DependsOn
-		nodes = append(nodes, NodeFromService(svc))
+// initResourceState builds the initial ClusterResourceState from the DesiredState.
+func initResourceState(desired *model.DesiredState) *model.ClusterResourceState {
+	crs := &model.ClusterResourceState{
+		ClusterID:   desired.ClusterID,
+		ClusterName: desired.ClusterName,
+		UpdatedAt:   time.Now().UTC(),
 	}
-
-	topo, err := graph.New(deps)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build topology: %w", err)
+	for _, dr := range desired.Resources {
+		rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
+		crs.Resources = append(crs.Resources, *rs)
 	}
-
-	cg, err := graph.NewClusterGraph(topo, nodes)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build cluster graph: %w", err)
-	}
-
-	return cg, nil
+	return crs
 }
 
+// CreateCluster builds desired state from the config, then runs the reconciler
+// to create all resources in dependency order.
 func (cs *CoreService) CreateCluster(ctx context.Context) error {
-	failed := make(map[string]string)
-	err := cs.ValidateCluster()
-	if err != nil {
+	if err := cs.ValidateCluster(); err != nil {
 		return err
 	}
 
+	// Build desired state and initialize resource tracking
+	cs.desired = model.NewDesiredState(*cs.conf)
+	cs.state = initResourceState(cs.desired)
+
+	// Add network to each resource's service spec
 	networkName := "helios-" + cs.conf.Name
-	if err := cs.compCtrl.CreateNetwork(ctx, networkName); err != nil {
-		return fmt.Errorf("failed to create network: %w", err)
+	for i := range cs.desired.Resources {
+		cs.desired.Resources[i].Service.Networks = appendUnique(
+			cs.desired.Resources[i].Service.Networks, networkName,
+		)
 	}
 
-	cg, err := cs.GenGraph(cs.conf.Services)
-	if err != nil {
-		return err
-	}
-
-	levels, err := cg.Levels()
-	if err != nil {
-		return err
-	}
-
-	for _, level := range levels {
-		for _, n := range level {
-			n.Networks = append(n.Networks, networkName)
-			var id string
-			if id, err = cs.compCtrl.CreateNode(ctx, n); err != nil {
-				failed[n.Name] = err.Error()
-			}
-			n.Id = id
+	// Create the cluster network via the provider
+	if nm, ok := cs.networkManager(); ok {
+		if err := nm.CreateNetwork(ctx, networkName); err != nil {
+			return fmt.Errorf("failed to create network: %w", err)
 		}
 	}
 
-	cs.SetGraph(cg)
-
-	if len(failed) != 0 {
-		return fmt.Errorf("The following nodes failed to create => %s", failed)
+	// Run reconciliation — creates all resources
+	result := cs.reconciler.Reconcile(ctx, cs.desired, cs.state)
+	if result.Status == infra.ReconcileFailed {
+		return fmt.Errorf("cluster creation failed: %s", result.Error)
 	}
+
+	// Register successfully created resources with service discovery
+	cs.registerAllActiveNodes()
 
 	return nil
 }
 
+// StartCluster starts all created resources in dependency order.
 func (cs *CoreService) StartCluster(ctx context.Context) error {
+	if err := cs.ValidateCluster(); err != nil {
+		return err
+	}
+	if cs.state == nil {
+		return fmt.Errorf("no cluster state")
+	}
+
 	failed := make(map[string]string)
-	err := cs.ValidateCluster()
-	if err != nil {
-		return err
-	}
-
-	levels, err := cs.graph.Levels()
-	if err != nil {
-		return err
-	}
-
-	for _, level := range levels {
-		for _, n := range level {
-			if err := cs.compCtrl.StartNode(ctx, n); err != nil {
-				failed[n.Id] = err.Error()
-			} else {
-				cs.registerNode(n)
-			}
+	for _, rs := range cs.state.ActiveResources() {
+		if rs.ProviderID == "" || !rs.ResourceType.IsStartable() {
+			continue
 		}
+		node := &compute.Node{
+			Name:         rs.ID.Name,
+			Id:           rs.ProviderID,
+			ResourceType: rs.ResourceType,
+			Status:       compute.Created,
+		}
+		if err := cs.controller.Start(ctx, node); err != nil {
+			failed[rs.ID.Name] = err.Error()
+			continue
+		}
+		cs.registerNode(node)
 	}
 
 	if len(failed) != 0 {
-		return fmt.Errorf("The following nodes failed to start => %s", failed)
+		return fmt.Errorf("the following nodes failed to start => %s", failed)
 	}
-
 	return nil
 }
 
+// StopCluster stops all resources in reverse dependency order.
 func (cs *CoreService) StopCluster(ctx context.Context) error {
+	if err := cs.ValidateCluster(); err != nil {
+		return err
+	}
+	if cs.state == nil {
+		return fmt.Errorf("no cluster state")
+	}
+
 	failed := make(map[string]string)
-	err := cs.ValidateCluster()
-	if err != nil {
-		return err
-	}
+	active := cs.state.ActiveResources()
 
-	levels, err := cs.graph.ReverseLevels()
-	if err != nil {
-		return err
-	}
-
-	for _, level := range levels {
-		for _, n := range level {
-			if err := cs.compCtrl.StopNode(ctx, n); err != nil {
-				failed[n.Id] = err.Error()
-			}
+	for _, rs := range active {
+		if rs.ProviderID == "" {
+			continue
+		}
+		node := &compute.Node{
+			Name:   rs.ID.Name,
+			Id:     rs.ProviderID,
+			Status: compute.Up,
+		}
+		if err := cs.controller.Stop(ctx, node); err != nil {
+			failed[rs.ID.Name] = err.Error()
 		}
 	}
 
 	if len(failed) != 0 {
-		return fmt.Errorf("The following nodes failed to stop => %s", failed)
+		return fmt.Errorf("the following nodes failed to stop => %s", failed)
 	}
-
 	return nil
 }
 
+// TeardownCluster tears down all resources using the destroy plan + executor.
 func (cs *CoreService) TeardownCluster(ctx context.Context) error {
-	failed := make(map[string]string)
-	err := cs.ValidateCluster()
-	if err != nil {
+	if err := cs.ValidateCluster(); err != nil {
 		return err
 	}
-
-	levels, err := cs.graph.ReverseLevels()
-	if err != nil {
-		return err
+	if cs.state == nil {
+		return fmt.Errorf("no cluster state")
 	}
 
-	for _, level := range levels {
-		for _, n := range level {
-			cs.deregisterNode(n)
-			if err := cs.compCtrl.RemoveNode(ctx, n); err != nil {
-				failed[n.Id] = err.Error()
+	// Deregister all from service discovery first
+	cs.deregisterAllNodes()
+
+	plan := cs.planner.DestroyPlan(cs.state)
+	if !plan.HasChanges() {
+		return nil
+	}
+
+	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeDestroy)
+
+	if execResult.HasFailures() {
+		failed := make(map[string]string)
+		for _, ar := range execResult.Results {
+			if !ar.Success {
+				failed[ar.ResourceName] = ar.Error
 			}
 		}
-	}
-
-	if len(failed) != 0 {
 		return fmt.Errorf("Failed to destroy the following nodes => %s", failed)
 	}
 
 	networkName := "helios-" + cs.conf.Name
-	_ = cs.compCtrl.RemoveNetwork(ctx, networkName)
+	if nm, ok := cs.networkManager(); ok {
+		_ = nm.RemoveNetwork(ctx, networkName)
+	}
 
 	return nil
 }
 
-func (cs *CoreService) PlanUpdate(desired *model.HCluster) (*graph.Plan, error) {
-	if cs.graph == nil {
-		return nil, fmt.Errorf("no current graph to diff against")
+// PlanUpdate generates an infra plan by comparing the new desired state against
+// the current cluster resource state.
+func (cs *CoreService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPlan, error) {
+	if cs.state == nil {
+		return nil, fmt.Errorf("no current state to diff against")
 	}
 
-	targets := make([]graph.DiffTarget, len(desired.Services))
-	deps := make(map[string][]string, len(desired.Services))
-	for i, svc := range desired.Services {
-		targets[i] = graph.DiffTarget{
-			Name:       svc.Name,
-			Image:      svc.Image,
-			Command:    svc.Command,
-			Entrypoint: svc.Entrypoint,
-			Restart:    compute.RestartPolicy(svc.Restart),
-			Replicas:   svc.Replicas,
-			DependsOn:  svc.DependsOn,
-		}
-		deps[svc.Name] = svc.DependsOn
-	}
-
-	return graph.Diff(targets, deps, cs.graph)
+	plan := cs.planner.Plan(desired, cs.state, nil)
+	return plan, nil
 }
 
-func (cs *CoreService) ApplyPlan(ctx context.Context, plan *graph.Plan, desired *model.HCluster) error {
+// ApplyPlan executes a previously generated plan and updates internal state.
+func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, desired *model.DesiredState) error {
 	if plan == nil || !plan.HasChanges() {
 		return nil
 	}
 
-	svcMap := make(map[string]model.HService, len(desired.Services))
-	for _, svc := range desired.Services {
-		svcMap[svc.Name] = svc
+	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
+
+	// Update desired state and config to reflect the new target
+	cs.desired = desired
+	cs.conf = &model.HCluster{
+		Name:     desired.ClusterName,
+		Services: desired.ToHServices(),
 	}
 
-	failed := make(map[string]string)
-	networkName := "helios-" + cs.conf.Name
-	applied := make(map[string]*compute.Node)
-
-	for _, level := range plan.Levels() {
-		for _, action := range level {
-			var err error
-			switch action.Op {
-			case graph.OpCreate:
-				node, createErr := cs.applyCreate(ctx, svcMap[action.Name], networkName)
-				if createErr != nil {
-					err = createErr
-				} else {
-					applied[action.Name] = node
-				}
-			case graph.OpUpdate:
-				node, updateErr := cs.applyUpdate(ctx, action.Node, svcMap[action.Name], networkName)
-				if updateErr != nil {
-					err = updateErr
-				} else {
-					applied[action.Name] = node
-				}
-			case graph.OpDestroy:
-				err = cs.applyDestroy(ctx, action.Node)
-			case graph.OpNoop:
-				continue
-			}
-			if err != nil {
-				failed[action.Name] = err.Error()
-			}
+	// Add new resources to state tracking
+	for _, dr := range desired.Resources {
+		if cs.state.ResourceByName(dr.ID.Name) == nil {
+			rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
+			cs.state.UpsertResource(*rs)
 		}
 	}
 
-	newGraph, err := cs.GenGraph(desired.Services)
-	if err != nil {
-		return fmt.Errorf("rebuilding graph after apply: %w", err)
-	}
+	// Register successfully created resources
+	cs.registerAllActiveNodes()
 
-	for _, n := range newGraph.Nodes() {
-		if created, ok := applied[n.Name]; ok {
-			n.Id = created.Id
-			n.Status = created.Status
-		} else if old := cs.graph.Get(n.Name); old != nil {
-			n.Id = old.Id
-			n.Status = old.Status
+	if execResult.HasFailures() {
+		failed := make(map[string]string)
+		for _, ar := range execResult.Results {
+			if !ar.Success {
+				failed[ar.ResourceName] = ar.Error
+			}
 		}
-	}
-
-	cs.SetGraph(newGraph)
-	cs.conf = desired
-
-	if len(failed) != 0 {
 		return fmt.Errorf("the following actions failed => %v", failed)
 	}
 
@@ -528,6 +563,24 @@ func (cs *CoreService) registerNode(node *compute.Node) {
 	_ = cs.registrar.RegisterService(reg)
 }
 
+func (cs *CoreService) registerAllActiveNodes() {
+	if cs.registrar == nil || cs.state == nil || cs.conf == nil {
+		return
+	}
+	for _, rs := range cs.state.Resources {
+		if rs.Status != model.ResStatusActive || rs.ProviderID == "" {
+			continue
+		}
+		svc := cs.findService(rs.ID.Name)
+		if svc == nil {
+			continue
+		}
+		node := &compute.Node{Name: rs.ID.Name, Id: rs.ProviderID}
+		reg := RegistrationFromService(*svc, node, cs.conf.Name)
+		_ = cs.registrar.RegisterService(reg)
+	}
+}
+
 func (cs *CoreService) findService(name string) *model.HService {
 	if cs.conf == nil {
 		return nil
@@ -547,58 +600,42 @@ func (cs *CoreService) deregisterNode(node *compute.Node) {
 	_ = cs.registrar.DeregisterService(node.Id)
 }
 
-func (cs *CoreService) applyCreate(ctx context.Context, svc model.HService, network string) (*compute.Node, error) {
-	node := NodeFromService(svc)
-	node.Networks = append(node.Networks, network)
-
-	id, err := cs.compCtrl.CreateNode(ctx, node)
-	if err != nil {
-		return nil, fmt.Errorf("create %s: %w", svc.Name, err)
+func (cs *CoreService) deregisterAllNodes() {
+	if cs.registrar == nil || cs.state == nil {
+		return
 	}
-	node.Id = id
-
-	if err := cs.compCtrl.StartNode(ctx, node); err != nil {
-		return node, fmt.Errorf("start %s: %w", svc.Name, err)
+	for _, rs := range cs.state.Resources {
+		if rs.ProviderID == "" {
+			continue
+		}
+		_ = cs.registrar.DeregisterService(rs.ProviderID)
 	}
-
-	cs.registerNode(node)
-	return node, nil
 }
 
-func (cs *CoreService) applyUpdate(ctx context.Context, old *compute.Node, svc model.HService, network string) (*compute.Node, error) {
-	cs.deregisterNode(old)
-
-	if old.Status == compute.Up {
-		if err := cs.compCtrl.StopNode(ctx, old); err != nil {
-			return nil, fmt.Errorf("stop %s for update: %w", old.Name, err)
-		}
+func (cs *CoreService) CreateNetwork(ctx context.Context, name string) error {
+	nm, ok := cs.networkManager()
+	if !ok {
+		return fmt.Errorf("no provider with network support registered")
 	}
-
-	if old.Status == compute.Created || old.Status == compute.Down {
-		if err := cs.compCtrl.RemoveNode(ctx, old); err != nil {
-			return nil, fmt.Errorf("remove %s for update: %w", old.Name, err)
-		}
-	}
-
-	return cs.applyCreate(ctx, svc, network)
+	return nm.CreateNetwork(ctx, name)
 }
 
-func (cs *CoreService) applyDestroy(ctx context.Context, node *compute.Node) error {
-	cs.deregisterNode(node)
+func (cs *CoreService) ConnectNetwork(ctx context.Context, resourceID, networkName string) error {
+	nm, ok := cs.networkManager()
+	if !ok {
+		return fmt.Errorf("no provider with network support registered")
+	}
+	return nm.ConnectNetwork(ctx, resourceID, networkName)
+}
 
-	if node.Status == compute.Up {
-		if err := cs.compCtrl.StopNode(ctx, node); err != nil {
-			return fmt.Errorf("stop %s: %w", node.Name, err)
+func (cs *CoreService) networkManager() (infra.NetworkManager, bool) {
+	providers := cs.registry.Providers()
+	for _, p := range providers {
+		if nm, ok := p.(infra.NetworkManager); ok {
+			return nm, true
 		}
 	}
-
-	if node.Status == compute.Created || node.Status == compute.Down {
-		if err := cs.compCtrl.RemoveNode(ctx, node); err != nil {
-			return fmt.Errorf("remove %s: %w", node.Name, err)
-		}
-	}
-
-	return nil
+	return nil, false
 }
 
 func (cs CoreService) Receive(actx actor.Context) {
@@ -609,28 +646,45 @@ func (cs CoreService) Receive(actx actor.Context) {
 }
 
 type CoreArgs struct {
-	Stub       *compCtrl.ComputeController
-	Conf       *model.HCluster
-	ScalerArgs compCtrl.ControllerArgs
-	Registrar  ServiceRegistrar
+	Conf      *model.HCluster
+	Registry  *infra.Registry
+	Registrar ServiceRegistrar
 }
 
 func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
-	var ctrl compCtrl.ComputeController
-	if args.Stub != nil {
-		ctrl = *args.Stub
-	} else {
-		var err error
-		ctrl, err = compCtrl.NewComputeController(ctx, args.ScalerArgs)
-		if err != nil {
-			panic(err)
-		}
+	reg := args.Registry
+	if reg == nil {
+		reg = infra.NewRegistry()
 	}
+
+	controller := infra.NewResourceController(reg)
+	observer := infra.NewClusterObserver(controller)
+	planner := infra.NewInfraPlanner()
+	executor := infra.NewPlanExecutor(controller)
+	opExecutor := infra.NewOperationExecutor(executor)
+	reconciler := infra.NewReconciler(observer, planner, opExecutor,
+		infra.WithReconcilePolicy(infra.PolicyAutoCorrect),
+	)
 
 	return CoreService{
 		ActorService: model.NewBaseActorService("Core"),
 		conf:         args.Conf,
-		compCtrl:     ctrl,
 		registrar:    args.Registrar,
+		registry:     reg,
+		controller:   controller,
+		observer:     observer,
+		planner:      planner,
+		executor:     executor,
+		opExecutor:   opExecutor,
+		reconciler:   reconciler,
 	}
+}
+
+func appendUnique(slice []string, val string) []string {
+	for _, s := range slice {
+		if s == val {
+			return slice
+		}
+	}
+	return append(slice, val)
 }

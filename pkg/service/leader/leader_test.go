@@ -1,32 +1,19 @@
 package leader
 
 import (
-	"context"
 	"testing"
 
-	compCtrl "github.com/KyloRilo/helios/pkg/controller/compute"
+	pb "github.com/KyloRilo/helios/pkg/api/proto"
+	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	"github.com/KyloRilo/helios/pkg/model"
-	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/service/core"
 )
 
-type CompStub struct{ compCtrl.ComputeController }
-
-func (c CompStub) CreateNode(_ context.Context, _ *compute.Node) (string, error) {
-	return "test-id", nil
-}
-
-func (c CompStub) StartNode(_ context.Context, _ *compute.Node) error { return nil }
-func (c CompStub) StopNode(_ context.Context, _ *compute.Node) error  { return nil }
-func (c CompStub) RemoveNode(_ context.Context, _ *compute.Node) error { return nil }
-
 func stubLeader(t *testing.T, conf *model.HCluster) *LeaderService {
 	t.Helper()
-	stub := compCtrl.ComputeController(CompStub{})
 	l, err := NewLeader(t.Context(), LeaderArgs{
 		Stub: true,
 		CoreArgs: core.CoreArgs{
-			Stub: &stub,
 			Conf: conf,
 		},
 	})
@@ -131,7 +118,7 @@ func TestLeaderRejectsOperationsWhenNotLeader(t *testing.T) {
 		t.Errorf("TeardownCluster: expected ErrNotLeader, got %v", err)
 	}
 
-	if _, err := l.PlanUpdate(&model.HCluster{}); err != ErrNotLeader {
+	if _, err := l.PlanUpdate(model.NewDesiredState(model.HCluster{})); err != ErrNotLeader {
 		t.Errorf("PlanUpdate: expected ErrNotLeader, got %v", err)
 	}
 }
@@ -151,6 +138,113 @@ func TestLeaderStubInit(t *testing.T) {
 	}
 	if l.GetServiceName() != "Leader" {
 		t.Errorf("expected service name 'Leader', got '%s'", l.GetServiceName())
+	}
+}
+
+func TestHandleListOperations_NilRaft(t *testing.T) {
+	l := stubLeader(t, genClusterConfig())
+	resp := l.handleListOperations(&pb.ListOperationsRequest{ClusterName: "test"})
+	if len(resp.Operations) != 0 {
+		t.Errorf("expected empty operations with nil raft, got %d", len(resp.Operations))
+	}
+}
+
+func TestHandleGetOperation_NilRaft(t *testing.T) {
+	l := stubLeader(t, genClusterConfig())
+	resp := l.handleGetOperation(&pb.GetOperationRequest{OperationId: "op-1"})
+	if resp.Error == "" {
+		t.Error("expected error with nil raft")
+	}
+}
+
+func TestHandleListOperations_WithRaft(t *testing.T) {
+	l := stubLeader(t, genClusterConfig())
+	rs := heliosRaft.NewRaftServiceForTest()
+	l.raft = rs
+
+	op := model.NewOperation("test-cluster", model.OpTypeApply, "rev1")
+	task := model.NewTask(op.ID, "api", "create")
+	task.Transition(model.TaskDispatched)
+	task.Transition(model.TaskRunning)
+	task.Transition(model.TaskSucceeded)
+	op.AddTasks(task)
+	rs.FSM().InsertOperation(*op)
+
+	resp := l.handleListOperations(&pb.ListOperationsRequest{ClusterName: "test-cluster"})
+	if len(resp.Operations) != 1 {
+		t.Fatalf("expected 1 operation, got %d", len(resp.Operations))
+	}
+
+	summary := resp.Operations[0]
+	if summary.Id != op.ID {
+		t.Errorf("id: got %s", summary.Id)
+	}
+	if summary.Type != string(model.OpTypeApply) {
+		t.Errorf("type: got %s", summary.Type)
+	}
+	if summary.TotalTasks != 1 {
+		t.Errorf("total tasks: got %d", summary.TotalTasks)
+	}
+	if summary.SucceededTasks != 1 {
+		t.Errorf("succeeded tasks: got %d", summary.SucceededTasks)
+	}
+}
+
+func TestHandleGetOperation_Found(t *testing.T) {
+	l := stubLeader(t, genClusterConfig())
+	rs := heliosRaft.NewRaftServiceForTest()
+	l.raft = rs
+
+	op := model.NewOperation("test-cluster", model.OpTypeApply, "rev1")
+	op.Transition(model.OpAccepted)
+	op.Transition(model.OpRunning)
+	task := model.NewTask(op.ID, "db", "create")
+	task.Transition(model.TaskDispatched)
+	task.Transition(model.TaskRunning)
+	task.Transition(model.TaskFailed)
+	task.SetError("image pull failed")
+	op.AddTasks(task)
+	rs.FSM().InsertOperation(*op)
+
+	resp := l.handleGetOperation(&pb.GetOperationRequest{OperationId: op.ID})
+	if resp.Error != "" {
+		t.Fatalf("unexpected error: %s", resp.Error)
+	}
+
+	detail := resp.Operation
+	if detail.Id != op.ID {
+		t.Errorf("id: got %s", detail.Id)
+	}
+	if detail.Status != string(model.OpRunning) {
+		t.Errorf("status: got %s", detail.Status)
+	}
+	if len(detail.Tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(detail.Tasks))
+	}
+	if detail.Tasks[0].Error != "image pull failed" {
+		t.Errorf("task error: got %s", detail.Tasks[0].Error)
+	}
+	if detail.Tasks[0].Status != string(model.TaskFailed) {
+		t.Errorf("task status: got %s", detail.Tasks[0].Status)
+	}
+}
+
+func TestHandleGetOperation_NotFound(t *testing.T) {
+	l := stubLeader(t, genClusterConfig())
+	rs := heliosRaft.NewRaftServiceForTest()
+	l.raft = rs
+
+	resp := l.handleGetOperation(&pb.GetOperationRequest{OperationId: "nonexistent"})
+	if resp.Error == "" {
+		t.Error("expected not found error")
+	}
+}
+
+func TestHandleConvergence_NilConsul(t *testing.T) {
+	l := stubLeader(t, genClusterConfig())
+	resp := l.handleConvergence(&pb.ConvergenceRequest{ClusterName: "test"})
+	if resp.Error == "" {
+		t.Error("expected error with nil consul")
 	}
 }
 

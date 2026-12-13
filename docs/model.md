@@ -14,7 +14,14 @@ HCL manifests are parsed into a `HManifest > HCluster > HService` hierarchy. All
 - **HCluster** — named cluster with `[]HService`. Validates name, services, and that the dependency graph is acyclic.
 - **HService** — a container definition. Must have `Image` XOR `Build`. Supports optional sub-blocks `Healthchecks` (repeatable labeled block), `Resources`, and `Build` (context, dockerfile, args, target). Valid restart policies: `""`, `no`, `always`, `on-failure`, `unless-stopped`. See [HCL Config](hcl-config.md) for the healthcheck schema.
 - **LeaderConfig** / **WorkerConfig** — separate top-level configs for node binaries. Leader has `Name`, `ClusterName` (shared Proto.Actor cluster name, defaults to `"helios"`), `Host`, `Port`, `NodeID`, `RaftDir`, `RaftBind`, `Bootstrap`, `RaftPeers`, `OTLPEndpoint` (optional OTLP gRPC endpoint for telemetry export, e.g. `"otel-collector:4317"`), `VaultAddr`, `VaultToken`, `ManifestPath` (when set, triggers bootstrap mode — the leader creates all infrastructure from this manifest file), `Healthchecks`. Worker has `Name`, `ClusterName`, `Host`, `Port`, `ProjectDir` (path to mounted project directory for builds).
-- **ClusterState** (`state.go`) — serializable cluster state for CLI persistence. Contains cluster name, network name, manifest path, and `[]NodeState` (name, container ID, status, dependencies). Methods: `UpdateNodes`, `Save`, `LoadState`, `RemoveState`. State files live in `.helios/<cluster>.state.json`. `MigrateState(clusterName, src, dst StateStore)` atomically loads from one store and saves to another (used to rotate from file-based to Consul KV during bootstrap). `NewFileStateStoreWithDir(dir)` creates a file store at a custom directory (used inside bootstrap containers).
+- **ClusterState** (`state.go`) — serializable cluster state for CLI persistence. Contains optional `ClusterID` and `Revision` fields (omitted in legacy data), cluster name, network name, manifest path, and `[]NodeState` (name, container ID, status, dependencies). Methods: `UpdateNodes`, `Save`, `LoadState`, `RemoveState`. State files live in `.helios/<cluster>.state.json`. `MigrateState(clusterName, src, dst StateStore)` atomically loads from one store and saves to another (used to rotate from file-based to Consul KV during bootstrap). `NewFileStateStoreWithDir(dir)` creates a file store at a custom directory (used inside bootstrap containers). `DesiredStateStore` interface (`SaveDesiredState`, `LoadDesiredState`, `LoadDesiredStateByRevision`, `ListDesiredStateRevisions`, `PruneDesiredStateRevisions`, `DeleteDesiredState`) is defined alongside `StateStore` for desired-state persistence to Consul KV, with `DefaultDesiredStateRetention = 10`.
+- **Cluster Identity and Revision** (`revision.go`) — `ClusterID(name)` returns a deterministic UUID v5 for a cluster name (fixed Helios namespace). `ConfigRevision(HCluster)` returns a `sha256:` content hash of a canonically normalized cluster config. Normalization sorts services by name, maps by key, and string slices alphabetically, ensuring equivalent configs always produce the same hash regardless of declaration or iteration order. All deployment-relevant fields are included. `ResourceRevision(*compute.Node)` computes a SHA-256 content hash of an individual resource's definition fields (name, type, image, cmd, ports, env, volumes, properties, scope, etc.) — runtime state (Id, Status, Outputs) is excluded. Same definition always produces the same hash regardless of map iteration order.
+- **Operation and Task Lifecycle** (`operation.go`) — `Operation` represents a durable mutating request (apply/destroy/refresh) with globally unique ID, cluster identity, revision reference, idempotency key, fencing token slot, and schema version. `IdempotencyKeyFor(cluster, opType, revision)` derives a deterministic SHA-256-based key; `NewOperation` populates it automatically. `NewOperationWithKey` accepts a caller-supplied key for client-driven dedup. `PayloadFingerprint()` hashes the immutable request fields for conflict detection. State machine: `Pending → Accepted → Running → {Succeeded, Failed, Interrupted, NeedsIntervention}` with `Rejected`/`Superseded` from earlier states. `Task` represents a unit of work within an operation (per-resource action) with its own state machine: `Pending → Dispatched → Running → {Succeeded, Failed, Unknown}` with `Skipped`. All transitions are enforced by `Transition()` which rejects invalid moves. Terminal states (`IsTerminal`) are distinguished from retryable (`IsRetryable`: `Interrupted` for ops, `Unknown` for tasks). Timestamps tracked at each lifecycle boundary. Helper methods: `AddTasks`, `TaskByID`, `TaskByResource`, `PendingTasks`, `AllTasksTerminal`, `HasFailedTasks`. JSON-serializable with no fields for secret values.
+- **Observed State Model** (`observed.go`) — `ObservedState` is a point-in-time snapshot of what a provider reports about a cluster's resources. Each `ObservedResource` carries a `ResourceID` (same as desired), provider-native ID, `ObservationStatus` (`found`/`not_found`/`unknown`), `ResourceHealth` (`healthy`/`unhealthy`/`degraded`/`unknown`), observed attributes (`Attrs` map), observation timestamp, source, and optional error. `unknown` status explicitly represents provider errors/timeouts and must NOT be treated as deletion. `Declared` flag distinguishes managed resources from orphans (found but undeclared). `CorrelateWithDesired()` marks each resource declared/undeclared and adds `not_found` entries for desired resources missing from observation. Query methods: `PresentResources()`, `UnknownResources()`, `Orphans()`, `ResourceByName()`, `ResourceMap()`. Constructors: `NewFoundResource`, `NewNotFoundResource`, `NewUnknownResource`. JSON round-trip via `Marshal()`/`UnmarshalObservedState()`.
+- **Resource State Model** (`resource_state.go`) — `ResourceState` is the unified state of a single infrastructure resource, tying together desired config, observed provider state, and execution metadata. Fields: `ResourceID`, `Provider`, `ProviderID` (assigned after creation), `ResourceType`, `ResourceStatus`, `DesiredRev`, `LastObservation` (`ObservationSnapshot`), `LastOperation` (`OperationRef`), timestamps. `ResourceStatus` lifecycle: `pending → creating → active → updating/drifted/destroying → destroyed/failed`, with `unknown` for unresolvable states. State machine enforced by `Transition()` which rejects invalid moves via `validResourceTransitions` map. Failed and unknown states allow recovery transitions (retry). `IsTerminal()` returns true only for `destroyed`. `IsActionable()` returns true for states that accept new operations (pending/active/drifted/failed). `ClusterResourceState` holds all resource states for a cluster with query methods: `ResourceByName`, `ResourceMap`, `ActiveResources` (non-terminal), `FailedResources`, `UpsertResource` (add-or-replace by name). JSON round-trip via `Marshal()`/`UnmarshalClusterResourceState()`. `ResourceStateStore` interface (`state.go`): `SaveResourceState` (whole cluster), `LoadResourceState`, `SaveSingleResourceState` (per-resource with CAS concurrency), `DeleteResourceState`. Implemented by `ConsulStateStore` using Consul KV — cluster state at `helios/clusters/{name}/resources/state`, individual resources at `helios/clusters/{name}/resources/items/{resource}` with CAS via `ModifyIndex` for safe concurrent updates.
+- **Desired State Model** (`desired.go`) — `DesiredState` is the normalized, versioned representation of what a cluster should look like, produced from HCL evaluation via `NewDesiredState(HCluster)`. Each resource has a stable `ResourceID` (cluster + scope + name), a provider tag (`"docker"`), a `ResourceType` (defaults to `"container"` via `EffectiveType()`), a `ServiceSpec` containing container/service-specific fields, and an optional `Properties map[string]any` for provider-specific configuration (e.g., VPC CIDR blocks, instance types). `ResourceID.Scope` supports hierarchical construct scoping (e.g., `network/subnets`); `String()` renders as `cluster/scope/name` when scope is set, `cluster/name` otherwise. `QualifiedName()` returns `scope/name` or just `name`. The model carries `ClusterID` and `Revision` from HELIOS-002. Bridge methods: `DiffTargets()` produces `graph.DiffTarget` for the existing plan engine, `ToHServices()` converts back for code expecting HCL-originated types, `DependencyMap()` returns the graph, `ResourceMap()` returns a name-indexed lookup. JSON round-trip via `Marshal()`/`UnmarshalDesiredState()`. Secret values are stored as references (e.g. `vault:secret/...`), not resolved values. Persisted to Consul KV via `DesiredStateStore` interface (`state.go`), implemented by `ConsulStateStore`. Key schema: `helios/clusters/{name}/desired/current` (mutable pointer to latest snapshot), `helios/clusters/{name}/desired/revisions/{revision}` (immutable revision snapshots written with CAS `ModifyIndex=0` — existing revisions are never overwritten). `SchemaVersion` field (currently 1) enables forward-compatible deserialization; `UnmarshalDesiredState` rejects versions newer than supported, accepts version 0 (legacy/missing field). `DesiredStateStore` methods: `SaveDesiredState` (writes revision snapshot + current pointer), `LoadDesiredState`/`LoadDesiredStateByRevision`, `ListDesiredStateRevisions`, `PruneDesiredStateRevisions(clusterName, keep)` (deletes oldest by Consul `CreateIndex`, retaining `keep` most recent; default retention: `DefaultDesiredStateRetention = 10`), `DeleteDesiredState`. `CoreService.PlanUpdate` and `ApplyPlan` accept `*DesiredState`; `LeaderService` converts `HCluster → DesiredState` at the proto handler boundary, persists before applying, and prunes old revisions after successful apply.
+
+- **Convergence Model** (`convergence.go`) — `ComputeConvergence(clusterName, desired, resources, now)` compares `DesiredState` against `ClusterResourceState` to produce a `ConvergenceReport`. Per-resource status: `converged` (active + found), `missing` (not in resource state, pending, or observed not_found), `changed` (drifted or failed), `unhealthy` (unhealthy/degraded health), `orphaned` (in resource state but not desired, non-terminal only), `unknown` (observation unknown or unresolvable). Cluster-level `ConvergenceStatus`: `converged` (all resources converged), `drifted` (any missing/changed/orphaned), `incomplete` (unhealthy but no drift), `unknown` (any unknown or no resources). Stale detection: observations older than `StalenessThreshold` (5 minutes) are flagged. `ConvergenceSummary` holds counts by status plus stale count. Either input can be nil — the report degrades gracefully. `FormatConvergenceReport()` produces human-readable text output. Used by the leader's `handleConvergence` handler (reads desired + resource state from Consul KV) and exposed via `ConvergenceRequest`/`ConvergenceResponse` proto messages and the CLI `convergence` command.
 
 Each config type has `Parse*()` (from string) and `Read*File()` (from disk) constructors.
 
@@ -30,19 +37,41 @@ Each config type has `Parse*()` (from string) and `Read*File()` (from disk) cons
 
 > `pkg/model/compute/node.go`
 
-The `Node` struct represents a container with all its configuration (image, ports, env, volumes, healthcheck, resources, etc.) plus runtime state (`Id`, `Status`).
+The `Node` struct is the universal resource representation for all infrastructure resource types (containers, networks, VPCs, instances, volumes, etc.). It carries resource identity (`Name`, `Id`, `Scope`), lifecycle state (`Status`), resource type (`ResourceType`), container-specific configuration (image, ports, env, volumes, healthcheck, resources), provider-specific properties (`Properties map[string]any`), and execution outputs (`Outputs map[string]string`).
+
+`ResourceType` identifies the kind of infrastructure resource. Zero value defaults to `container` (via `EffectiveType()`). `IsStartable()` returns true for types with Start/Stop semantics (container, ec2_instance); false for create/destroy-only types (vpc, subnet, security_group, etc.).
+
+`Properties` carries provider-specific configuration that doesn't fit common fields (e.g., `SubnetCIDR`, `InstanceType`, `AvailabilityZone`). Accessed via `GetProperty(key)` and set via `WithProperty(key, value)` or `WithProperties(map)`.
+
+`Outputs` stores provider-generated values populated during execution (e.g., `vpc_id`, `subnet_id`, `private_ip`). Accessed via `GetOutput(key)` and `SetOutput(key, value)`.
+
+`Scope` records the hierarchical position in a construct tree (e.g., `prod/network/public`).
+
+**Serialization:** All `Node` fields carry JSON tags (`json:"field_name,omitempty"`). Nested types (`Context`, `Healthcheck`, `Resources`) also have JSON tags. Full JSON round-trip is supported, including `Properties map[string]any` containing `ResourceRef` values (which serialize with a `_ref` marker and can be recognized post-deserialization via `infra.IsResourceRef()`).
 
 **Construction** uses the functional options pattern: `NewNode(opts ...NodeOption)` where each `With*` function sets a field. `NewNode` defaults to `Status = Ready` only if no `WithStatus()` option was applied (i.e., status is still `Init` after all options run).
 
-### Status State Machine
+### Lifecycle Categories
 
+`LifecycleCategory` distinguishes resources with full Start/Stop semantics from create/destroy-only resources. `ResourceType.LifecycleCategory()` returns the appropriate category.
+
+**Full lifecycle** (containers, EC2 instances — `IsStartable() == true`):
 ```
-Init → Ready → Created → Updating → Up → Down → Destroyed
-                                                    ↓
-                             Error ← (any state)
+Init → Ready → Created → Up → Down → Destroyed
+                  ↓        ↓     ↑
+                  └→ Updating → Up
+Error ← (any state) → Ready | Destroyed
 ```
 
-Statuses are defined here as string constants, but **transitions are not enforced in the model layer** — that happens in `pkg/controller/compute/` via `CompImpl.isValidStatus()`.
+**Create/destroy only** (VPC, subnet, security group, network, volume, IAM — `IsStartable() == false`):
+```
+Init → Ready → Created → Destroyed
+Error ← (any state) → Ready | Destroyed
+```
+
+`ValidTransitions(rt)` returns the transition map for a resource type. `IsValidTransition(rt, from, to)` checks whether a specific transition is valid.
+
+Status constants are defined in the model layer. **Transitions are enforced in `pkg/controller/compute/`** via `CompImpl` — the `getExpectedStatusesForType()` method dispatches on `node.EffectiveType()` to select the correct state machine. Start/Stop are rejected for non-startable resource types.
 
 ---
 
@@ -86,13 +115,21 @@ Two entry points: `BuildEvalContext(src, filename)` returns an eval context + bo
 
 Binds a `Graph` topology to `compute.Node` objects. Provides `Levels()` (startup order) and `ReverseLevels()` (teardown order) returning `[][]*compute.Node`. Construction validates that topology nodes and compute nodes match 1:1.
 
+**`FromNodes([]*compute.Node) (*ClusterGraph, error)`** — The primary bridge from construct synthesis to execution ordering. Extracts the dependency map from each node's `DependsOn` field, builds a `Graph`, validates it (cycle detection), and wraps the result. This is the entry point for construct-generated resources: `ClusterConstruct.Synthesize()` → `FromNodes()` → `ClusterGraph`.
+
+**Validation:** `ValidateGraph(cg, ...NodeValidator) error` validates a graph independently of provisioning — checks for empty names, duplicate identities (scope-qualified), and runs optional `NodeValidator` callbacks for provider-specific checks. Returns `*ValidationError` with all failures.
+
+**Serialization:** `ClusterGraph` implements `json.Marshaler`/`json.Unmarshaler`. Serialized form includes `SchemaVersion` (currently 1), node data, and dependency edges. `UnsupportedVersionError` returned for unknown versions.
+
+**Inspection:** `ByType(ResourceType)`, `ByScope(scope)`, `Dependencies(name)`, `Scopes()` — query nodes by type, scope, direct dependencies, or enumerate distinct scopes. All return sorted results. No provider execution required.
+
 ### Plan & Diff
 
 > `pkg/model/graph/plan.go`
 
 `Diff(desired, desiredDeps, current)` compares a desired `[]DiffTarget` against a `ClusterGraph` and produces a `Plan` with actions: `OpCreate`, `OpUpdate`, `OpDestroy`, `OpNoop`. Actions are organized into dependency-respecting levels.
 
-Currently only diffs 5 fields: image, command, entrypoint, restart, replicas. Many node fields (ports, env, volumes, healthcheck, resources, etc.) are not compared.
+Currently only diffs 5 fields: image, command, entrypoint, restart, replicas. Many node fields (ports, env, volumes, healthcheck, resources, etc.) are not compared. The `ResourceRevision` function in `revision.go` provides content-addressed diffing of full node definitions, which will replace `DiffTarget` field-by-field comparison.
 
 ---
 

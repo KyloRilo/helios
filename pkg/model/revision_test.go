@@ -1,0 +1,444 @@
+package model
+
+import (
+	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model/compute"
+)
+
+func TestClusterID_Deterministic(t *testing.T) {
+	id1 := ClusterID("production")
+	id2 := ClusterID("production")
+	if id1 != id2 {
+		t.Errorf("same name produced different IDs: %s vs %s", id1, id2)
+	}
+}
+
+func TestClusterID_DifferentNames(t *testing.T) {
+	id1 := ClusterID("production")
+	id2 := ClusterID("staging")
+	if id1 == id2 {
+		t.Errorf("different names produced same ID: %s", id1)
+	}
+}
+
+func TestClusterID_Format(t *testing.T) {
+	id := ClusterID("test")
+	if len(id) != 36 {
+		t.Errorf("expected UUID format (36 chars) but got %d chars: %s", len(id), id)
+	}
+}
+
+func TestConfigRevision_Deterministic(t *testing.T) {
+	c := HCluster{
+		Name: "test",
+		Services: []HService{
+			{Name: "db", Image: "postgres:16"},
+			{Name: "web", Image: "nginx:latest", DependsOn: []string{"db"}},
+		},
+	}
+	rev1 := ConfigRevision(c)
+	rev2 := ConfigRevision(c)
+	if rev1 != rev2 {
+		t.Errorf("same config produced different revisions:\n  %s\n  %s", rev1, rev2)
+	}
+}
+
+func TestConfigRevision_ServiceOrderIrrelevant(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{
+			{Name: "db", Image: "postgres:16"},
+			{Name: "web", Image: "nginx:latest"},
+		},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{
+			{Name: "web", Image: "nginx:latest"},
+			{Name: "db", Image: "postgres:16"},
+		},
+	}
+	if ConfigRevision(c1) != ConfigRevision(c2) {
+		t.Error("reordered services produced different revisions")
+	}
+}
+
+func TestConfigRevision_MapOrderIrrelevant(t *testing.T) {
+	mkCluster := func(env map[string]string) HCluster {
+		return HCluster{
+			Name: "test",
+			Services: []HService{
+				{Name: "app", Image: "myapp", Environment: env},
+			},
+		}
+	}
+
+	// Go maps have nondeterministic iteration; build two maps with same content.
+	env1 := map[string]string{"A": "1", "B": "2", "C": "3"}
+	env2 := map[string]string{"C": "3", "A": "1", "B": "2"}
+
+	rev1 := ConfigRevision(mkCluster(env1))
+	rev2 := ConfigRevision(mkCluster(env2))
+	if rev1 != rev2 {
+		t.Error("same environment in different map order produced different revisions")
+	}
+}
+
+func TestConfigRevision_ChangedImageDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name:     "test",
+		Services: []HService{{Name: "web", Image: "nginx:1.25"}},
+	}
+	c2 := HCluster{
+		Name:     "test",
+		Services: []HService{{Name: "web", Image: "nginx:1.26"}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different images produced same revision")
+	}
+}
+
+func TestConfigRevision_ChangedEnvDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "app", Image: "myapp",
+			Environment: map[string]string{"DB_HOST": "db-1"},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "app", Image: "myapp",
+			Environment: map[string]string{"DB_HOST": "db-2"},
+		}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different environment produced same revision")
+	}
+}
+
+func TestConfigRevision_ChangedPortsDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Ports: map[string]string{"8080": "80"},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Ports: map[string]string{"9090": "80"},
+		}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different ports produced same revision")
+	}
+}
+
+func TestConfigRevision_ChangedHealthcheckDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Healthchecks: []Healthcheck{{Name: "hc", Interval: "10s"}},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Healthchecks: []Healthcheck{{Name: "hc", Interval: "30s"}},
+		}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different healthcheck interval produced same revision")
+	}
+}
+
+func TestConfigRevision_ChangedResourcesDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Resources: &Resources{CPULimit: "0.5"},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Resources: &Resources{CPULimit: "1.0"},
+		}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different resources produced same revision")
+	}
+}
+
+func TestConfigRevision_ChangedBuildDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name:  "app",
+			Build: &Build{Context: ".", Dockerfile: "Dockerfile", Target: "dev"},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name:  "app",
+			Build: &Build{Context: ".", Dockerfile: "Dockerfile", Target: "prod"},
+		}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different build target produced same revision")
+	}
+}
+
+func TestConfigRevision_AddedServiceDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name:     "test",
+		Services: []HService{{Name: "web", Image: "nginx"}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{
+			{Name: "web", Image: "nginx"},
+			{Name: "db", Image: "postgres"},
+		},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("added service produced same revision")
+	}
+}
+
+func TestConfigRevision_ChangedClusterNameDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name:     "prod",
+		Services: []HService{{Name: "web", Image: "nginx"}},
+	}
+	c2 := HCluster{
+		Name:     "staging",
+		Services: []HService{{Name: "web", Image: "nginx"}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different cluster names produced same revision")
+	}
+}
+
+func TestConfigRevision_Prefix(t *testing.T) {
+	rev := ConfigRevision(HCluster{
+		Name:     "test",
+		Services: []HService{{Name: "web", Image: "nginx"}},
+	})
+	if len(rev) < 7 || rev[:7] != "sha256:" {
+		t.Errorf("expected sha256: prefix, got %s", rev)
+	}
+}
+
+func TestConfigRevision_DependsOnOrderIrrelevant(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			DependsOn: []string{"db", "cache"},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			DependsOn: []string{"cache", "db"},
+		}},
+	}
+	if ConfigRevision(c1) != ConfigRevision(c2) {
+		t.Error("reordered depends_on produced different revisions")
+	}
+}
+
+func TestConfigRevision_HealthcheckOrderIrrelevant(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Healthchecks: []Healthcheck{
+				{Name: "hc-a", Interval: "10s"},
+				{Name: "hc-b", Interval: "30s"},
+			},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Healthchecks: []Healthcheck{
+				{Name: "hc-b", Interval: "30s"},
+				{Name: "hc-a", Interval: "10s"},
+			},
+		}},
+	}
+	if ConfigRevision(c1) != ConfigRevision(c2) {
+		t.Error("reordered healthchecks produced different revisions")
+	}
+}
+
+func TestConfigRevision_FormattingOnlyNoChange(t *testing.T) {
+	hcl1 := `cluster "test" {
+  service "web" {
+    image = "nginx:latest"
+    environment = {
+      "A" = "1"
+      "B" = "2"
+    }
+  }
+}`
+	hcl2 := `cluster "test" {
+    service "web" {
+        image       = "nginx:latest"
+        environment = {
+            "B" = "2"
+            "A" = "1"
+        }
+    }
+}`
+	m1, err := ParseManifest(hcl1)
+	if err != nil {
+		t.Fatalf("parse hcl1: %v", err)
+	}
+	m2, err := ParseManifest(hcl2)
+	if err != nil {
+		t.Fatalf("parse hcl2: %v", err)
+	}
+	if ConfigRevision(m1.Clusters[0]) != ConfigRevision(m2.Clusters[0]) {
+		t.Error("formatting-only HCL change produced different revision")
+	}
+}
+
+func TestConfigRevision_ChangedVolumesDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "app", Image: "myapp",
+			Volumes: map[string]string{"/data": "/data"},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "app", Image: "myapp",
+			Volumes: map[string]string{"/data": "/mnt/data"},
+		}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different volumes produced same revision")
+	}
+}
+
+func TestConfigRevision_ChangedLabelsDiffers(t *testing.T) {
+	c1 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "app", Image: "myapp",
+			Labels: map[string]string{"tier": "frontend"},
+		}},
+	}
+	c2 := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "app", Image: "myapp",
+			Labels: map[string]string{"tier": "backend"},
+		}},
+	}
+	if ConfigRevision(c1) == ConfigRevision(c2) {
+		t.Error("different labels produced same revision")
+	}
+}
+
+func TestResourceRevision_Deterministic(t *testing.T) {
+	n := compute.NewNode(
+		compute.WithName("web"),
+		compute.WithImage("nginx:latest"),
+		compute.WithPorts(compute.Ports{"8080": "80"}),
+	)
+	rev1 := ResourceRevision(n)
+	rev2 := ResourceRevision(n)
+	if rev1 != rev2 {
+		t.Errorf("same node produced different revisions: %s vs %s", rev1, rev2)
+	}
+}
+
+func TestResourceRevision_DifferentImageDiffers(t *testing.T) {
+	n1 := compute.NewNode(compute.WithName("web"), compute.WithImage("nginx:1.25"))
+	n2 := compute.NewNode(compute.WithName("web"), compute.WithImage("nginx:1.26"))
+	if ResourceRevision(n1) == ResourceRevision(n2) {
+		t.Error("different images should produce different revisions")
+	}
+}
+
+func TestResourceRevision_IgnoresRuntimeState(t *testing.T) {
+	n1 := compute.NewNode(compute.WithName("web"), compute.WithImage("nginx"))
+	n2 := compute.NewNode(compute.WithName("web"), compute.WithImage("nginx"), compute.WithId("abc123"))
+	n2.SetOutput("container_id", "xyz")
+
+	if ResourceRevision(n1) != ResourceRevision(n2) {
+		t.Error("runtime state (Id, Outputs) should not affect revision")
+	}
+}
+
+func TestResourceRevision_IncludesResourceType(t *testing.T) {
+	n1 := compute.NewNode(compute.WithName("net"), compute.WithResourceType(compute.ResNetwork))
+	n2 := compute.NewNode(compute.WithName("net"), compute.WithResourceType(compute.ResVPC))
+	if ResourceRevision(n1) == ResourceRevision(n2) {
+		t.Error("different resource types should produce different revisions")
+	}
+}
+
+func TestResourceRevision_IncludesProperties(t *testing.T) {
+	n1 := compute.NewNode(
+		compute.WithName("vpc"),
+		compute.WithResourceType(compute.ResVPC),
+		compute.WithProperties(map[string]any{"cidr": "10.0.0.0/16"}),
+	)
+	n2 := compute.NewNode(
+		compute.WithName("vpc"),
+		compute.WithResourceType(compute.ResVPC),
+		compute.WithProperties(map[string]any{"cidr": "172.16.0.0/16"}),
+	)
+	if ResourceRevision(n1) == ResourceRevision(n2) {
+		t.Error("different properties should produce different revisions")
+	}
+}
+
+func TestResourceRevision_IncludesScope(t *testing.T) {
+	n1 := compute.NewNode(compute.WithName("web"), compute.WithScope("prod/compute"))
+	n2 := compute.NewNode(compute.WithName("web"), compute.WithScope("staging/compute"))
+	if ResourceRevision(n1) == ResourceRevision(n2) {
+		t.Error("different scopes should produce different revisions")
+	}
+}
+
+func TestResourceRevision_Prefix(t *testing.T) {
+	n := compute.NewNode(compute.WithName("web"), compute.WithImage("nginx"))
+	rev := ResourceRevision(n)
+	if len(rev) < 7 || rev[:7] != "sha256:" {
+		t.Errorf("expected sha256: prefix, got %s", rev)
+	}
+}
+
+func TestResourceRevision_MapOrderIrrelevant(t *testing.T) {
+	n1 := compute.NewNode(
+		compute.WithName("web"),
+		compute.WithEnv(map[string]string{"A": "1", "B": "2", "C": "3"}),
+	)
+	n2 := compute.NewNode(
+		compute.WithName("web"),
+		compute.WithEnv(map[string]string{"C": "3", "A": "1", "B": "2"}),
+	)
+	if ResourceRevision(n1) != ResourceRevision(n2) {
+		t.Error("map order should not affect resource revision")
+	}
+}

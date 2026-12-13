@@ -1,0 +1,280 @@
+package model
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"sort"
+
+	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/google/uuid"
+)
+
+var heliosNamespace = uuid.MustParse("a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d")
+
+// ClusterID returns a deterministic UUID v5 for a cluster name.
+func ClusterID(clusterName string) string {
+	return uuid.NewSHA1(heliosNamespace, []byte(clusterName)).String()
+}
+
+// ConfigRevision computes a SHA-256 content hash of a normalized HCluster.
+// Equivalent configurations produce the same hash regardless of map iteration
+// order or service declaration order.
+func ConfigRevision(cluster HCluster) string {
+	norm := normalizeCluster(cluster)
+	data, _ := json.Marshal(norm)
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("sha256:%x", sum)
+}
+
+type normalizedCluster struct {
+	Name     string              `json:"name"`
+	Services []normalizedService `json:"services"`
+}
+
+type normalizedService struct {
+	Name         string              `json:"name"`
+	Image        string              `json:"image,omitempty"`
+	Build        *normalizedBuild    `json:"build,omitempty"`
+	Command      string              `json:"command,omitempty"`
+	Entrypoint   string              `json:"entrypoint,omitempty"`
+	WorkingDir   string              `json:"working_dir,omitempty"`
+	User         string              `json:"user,omitempty"`
+	Hostname     string              `json:"hostname,omitempty"`
+	Restart      string              `json:"restart,omitempty"`
+	Replicas     int                 `json:"replicas,omitempty"`
+	EnvFile      string              `json:"env_file,omitempty"`
+	Ports        [][2]string         `json:"ports,omitempty"`
+	Volumes      [][2]string         `json:"volumes,omitempty"`
+	Environment  [][2]string         `json:"environment,omitempty"`
+	Labels       [][2]string         `json:"labels,omitempty"`
+	Expose       []string            `json:"expose,omitempty"`
+	Networks     []string            `json:"networks,omitempty"`
+	DependsOn    []string            `json:"depends_on,omitempty"`
+	Healthchecks []normalizedHC      `json:"healthchecks,omitempty"`
+	Resources    *normalizedRes      `json:"resources,omitempty"`
+}
+
+type normalizedBuild struct {
+	Context    string      `json:"context"`
+	Dockerfile string      `json:"dockerfile"`
+	Args       [][2]string `json:"args,omitempty"`
+	Target     string      `json:"target,omitempty"`
+}
+
+type normalizedHC struct {
+	Name                   string `json:"name"`
+	Interval               string `json:"interval,omitempty"`
+	Timeout                string `json:"timeout,omitempty"`
+	Test                   string `json:"test,omitempty"`
+	HTTP                   string `json:"http,omitempty"`
+	Method                 string `json:"method,omitempty"`
+	TCP                    string `json:"tcp,omitempty"`
+	UDP                    string `json:"udp,omitempty"`
+	GRPC                   string `json:"grpc,omitempty"`
+	Args                   []string `json:"args,omitempty"`
+	TLSSkipVerify          bool   `json:"tls_skip_verify,omitempty"`
+	GRPCUseTLS             bool   `json:"grpc_use_tls,omitempty"`
+	Retries                int    `json:"retries,omitempty"`
+	StartPeriod            string `json:"start_period,omitempty"`
+	SuccessBeforePassing   int    `json:"success_before_passing,omitempty"`
+	FailuresBeforeCritical int    `json:"failures_before_critical,omitempty"`
+	DeregisterAfter        string `json:"deregister_after,omitempty"`
+}
+
+type normalizedRes struct {
+	CPULimit          string `json:"cpu_limit,omitempty"`
+	MemoryLimit       string `json:"memory_limit,omitempty"`
+	CPUReservation    string `json:"cpu_reservation,omitempty"`
+	MemoryReservation string `json:"memory_reservation,omitempty"`
+}
+
+func normalizeCluster(c HCluster) normalizedCluster {
+	svcs := make([]normalizedService, len(c.Services))
+	for i, s := range c.Services {
+		svcs[i] = normalizeService(s)
+	}
+	sort.Slice(svcs, func(i, j int) bool { return svcs[i].Name < svcs[j].Name })
+	return normalizedCluster{Name: c.Name, Services: svcs}
+}
+
+func normalizeService(s HService) normalizedService {
+	ns := normalizedService{
+		Name:       s.Name,
+		Image:      s.Image,
+		Command:    s.Command,
+		Entrypoint: s.Entrypoint,
+		WorkingDir: s.WorkingDir,
+		User:       s.User,
+		Hostname:   s.Hostname,
+		Restart:    s.Restart,
+		Replicas:   s.Replicas,
+		EnvFile:    s.EnvFile,
+		Ports:      sortedMap(s.Ports),
+		Volumes:    sortedMap(s.Volumes),
+		Environment: sortedMap(s.Environment),
+		Labels:     sortedMap(s.Labels),
+		Expose:     sortedStrings(s.Expose),
+		Networks:   sortedStrings(s.Networks),
+		DependsOn:  sortedStrings(s.DependsOn),
+	}
+
+	if s.Build != nil {
+		ns.Build = &normalizedBuild{
+			Context:    s.Build.Context,
+			Dockerfile: s.Build.Dockerfile,
+			Args:       sortedMap(s.Build.Args),
+			Target:     s.Build.Target,
+		}
+	}
+
+	if len(s.Healthchecks) > 0 {
+		hcs := make([]normalizedHC, len(s.Healthchecks))
+		for i, hc := range s.Healthchecks {
+			hcs[i] = normalizedHC{
+				Name:                   hc.Name,
+				Interval:               hc.Interval,
+				Timeout:                hc.Timeout,
+				Test:                   hc.Test,
+				HTTP:                   hc.HTTP,
+				Method:                 hc.Method,
+				TCP:                    hc.TCP,
+				UDP:                    hc.UDP,
+				GRPC:                   hc.GRPC,
+				Args:                   hc.Args,
+				TLSSkipVerify:          hc.TLSSkipVerify,
+				GRPCUseTLS:             hc.GRPCUseTLS,
+				Retries:                hc.Retries,
+				StartPeriod:            hc.StartPeriod,
+				SuccessBeforePassing:   hc.SuccessBeforePassing,
+				FailuresBeforeCritical: hc.FailuresBeforeCritical,
+				DeregisterAfter:        hc.DeregisterAfter,
+			}
+		}
+		sort.Slice(hcs, func(i, j int) bool { return hcs[i].Name < hcs[j].Name })
+		ns.Healthchecks = hcs
+	}
+
+	if s.Resources != nil {
+		ns.Resources = &normalizedRes{
+			CPULimit:          s.Resources.CPULimit,
+			MemoryLimit:       s.Resources.MemoryLimit,
+			CPUReservation:    s.Resources.CPUReservation,
+			MemoryReservation: s.Resources.MemoryReservation,
+		}
+	}
+
+	return ns
+}
+
+func sortedMap(m map[string]string) [][2]string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([][2]string, len(keys))
+	for i, k := range keys {
+		pairs[i] = [2]string{k, m[k]}
+	}
+	return pairs
+}
+
+func sortedStrings(s []string) []string {
+	if len(s) == 0 {
+		return nil
+	}
+	out := make([]string, len(s))
+	copy(out, s)
+	sort.Strings(out)
+	return out
+}
+
+type normalizedNode struct {
+	Name         string              `json:"name"`
+	ResourceType string              `json:"resource_type"`
+	Image        string              `json:"image,omitempty"`
+	Cmd          string              `json:"cmd,omitempty"`
+	Entrypoint   string              `json:"entrypoint,omitempty"`
+	WorkingDir   string              `json:"working_dir,omitempty"`
+	User         string              `json:"user,omitempty"`
+	Hostname     string              `json:"hostname,omitempty"`
+	Restart      string              `json:"restart,omitempty"`
+	Replicas     int                 `json:"replicas,omitempty"`
+	EnvFile      string              `json:"env_file,omitempty"`
+	Scope        string              `json:"scope,omitempty"`
+	Ports        [][2]string         `json:"ports,omitempty"`
+	Volumes      [][2]string         `json:"volumes,omitempty"`
+	Env          [][2]string         `json:"env,omitempty"`
+	Labels       [][2]string         `json:"labels,omitempty"`
+	Properties   [][2]string         `json:"properties,omitempty"`
+	Expose       []string            `json:"expose,omitempty"`
+	Networks     []string            `json:"networks,omitempty"`
+	DependsOn    []string            `json:"depends_on,omitempty"`
+}
+
+func normalizeNode(n *compute.Node) normalizedNode {
+	nn := normalizedNode{
+		Name:         n.Name,
+		ResourceType: string(n.EffectiveType()),
+		Image:        n.Image,
+		Cmd:          n.Cmd,
+		Entrypoint:   n.Entrypoint,
+		WorkingDir:   n.WorkingDir,
+		User:         n.User,
+		Hostname:     n.Hostname,
+		Restart:      string(n.Restart),
+		Replicas:     n.Replicas,
+		EnvFile:      n.EnvFile,
+		Scope:        n.Scope,
+		Ports:        sortedMap(portsToMap(n.Ports)),
+		Volumes:      sortedMap(n.Volumes),
+		Env:          sortedMap(n.Env),
+		Labels:       sortedMap(n.Labels),
+		Properties:   sortedAnyMap(n.Properties),
+		Expose:       sortedStrings(n.Expose),
+		Networks:     sortedStrings(n.Networks),
+		DependsOn:    sortedStrings(n.DependsOn),
+	}
+	return nn
+}
+
+func portsToMap(p compute.Ports) map[string]string {
+	if p == nil {
+		return nil
+	}
+	m := make(map[string]string, len(p))
+	for k, v := range p {
+		m[k] = v
+	}
+	return m
+}
+
+func sortedAnyMap(m map[string]any) [][2]string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	pairs := make([][2]string, len(keys))
+	for i, k := range keys {
+		pairs[i] = [2]string{k, fmt.Sprintf("%v", m[k])}
+	}
+	return pairs
+}
+
+// ResourceRevision computes a SHA-256 content hash of a compute.Node's
+// definition fields (excluding runtime state like Id, Status, Outputs).
+// Same resource configuration always produces the same hash.
+func ResourceRevision(n *compute.Node) string {
+	norm := normalizeNode(n)
+	data, _ := json.Marshal(norm)
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("sha256:%x", sum)
+}

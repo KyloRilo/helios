@@ -1,0 +1,335 @@
+package model
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+
+	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/model/graph"
+)
+
+const desiredStateSchemaVersion = 1
+
+type DesiredState struct {
+	SchemaVersion int               `json:"schema_version"`
+	ClusterID     string            `json:"cluster_id"`
+	ClusterName   string            `json:"cluster_name"`
+	Revision      string            `json:"revision"`
+	Resources     []DesiredResource `json:"resources"`
+}
+
+type ResourceID struct {
+	Cluster string `json:"cluster"`
+	Name    string `json:"name"`
+	Scope   string `json:"scope,omitempty"`
+}
+
+func (id ResourceID) String() string {
+	if id.Scope != "" {
+		return id.Cluster + "/" + id.Scope + "/" + id.Name
+	}
+	return id.Cluster + "/" + id.Name
+}
+
+func (id ResourceID) QualifiedName() string {
+	if id.Scope != "" {
+		return id.Scope + "/" + id.Name
+	}
+	return id.Name
+}
+
+type DesiredResource struct {
+	ID           ResourceID           `json:"id"`
+	Provider     string               `json:"provider"`
+	ResourceType compute.ResourceType `json:"resource_type,omitempty"`
+	Service      ServiceSpec          `json:"service"`
+	Properties   map[string]any       `json:"properties,omitempty"`
+	DependsOn    []string             `json:"depends_on,omitempty"`
+}
+
+type ServiceSpec struct {
+	Image        string            `json:"image,omitempty"`
+	Build        *BuildSpec        `json:"build,omitempty"`
+	Command      string            `json:"command,omitempty"`
+	Entrypoint   string            `json:"entrypoint,omitempty"`
+	WorkingDir   string            `json:"working_dir,omitempty"`
+	User         string            `json:"user,omitempty"`
+	Hostname     string            `json:"hostname,omitempty"`
+	Restart      string            `json:"restart,omitempty"`
+	Replicas     int               `json:"replicas,omitempty"`
+	EnvFile      string            `json:"env_file,omitempty"`
+	Ports        map[string]string `json:"ports,omitempty"`
+	Volumes      map[string]string `json:"volumes,omitempty"`
+	Environment  map[string]string `json:"environment,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Expose       []string          `json:"expose,omitempty"`
+	Networks     []string          `json:"networks,omitempty"`
+	Healthchecks []HealthcheckSpec `json:"healthchecks,omitempty"`
+	Resources    *ResourcesSpec    `json:"resources,omitempty"`
+}
+
+type BuildSpec struct {
+	Context    string            `json:"context"`
+	Dockerfile string            `json:"dockerfile"`
+	Args       map[string]string `json:"args,omitempty"`
+	Target     string            `json:"target,omitempty"`
+}
+
+type HealthcheckSpec struct {
+	Name     string `json:"name"`
+	Interval string `json:"interval,omitempty"`
+	Timeout  string `json:"timeout,omitempty"`
+
+	Test   string   `json:"test,omitempty"`
+	HTTP   string   `json:"http,omitempty"`
+	Method string   `json:"method,omitempty"`
+	TCP    string   `json:"tcp,omitempty"`
+	UDP    string   `json:"udp,omitempty"`
+	GRPC   string   `json:"grpc,omitempty"`
+	Args   []string `json:"args,omitempty"`
+
+	TLSSkipVerify bool `json:"tls_skip_verify,omitempty"`
+	GRPCUseTLS    bool `json:"grpc_use_tls,omitempty"`
+
+	Retries     int    `json:"retries,omitempty"`
+	StartPeriod string `json:"start_period,omitempty"`
+
+	SuccessBeforePassing   int    `json:"success_before_passing,omitempty"`
+	FailuresBeforeCritical int    `json:"failures_before_critical,omitempty"`
+	DeregisterAfter        string `json:"deregister_after,omitempty"`
+}
+
+type ResourcesSpec struct {
+	CPULimit          string `json:"cpu_limit,omitempty"`
+	MemoryLimit       string `json:"memory_limit,omitempty"`
+	CPUReservation    string `json:"cpu_reservation,omitempty"`
+	MemoryReservation string `json:"memory_reservation,omitempty"`
+}
+
+// NewDesiredState produces a normalized desired-state from an evaluated HCluster.
+// Resources are sorted by name for deterministic ordering.
+func NewDesiredState(cluster HCluster) *DesiredState {
+	ds := &DesiredState{
+		SchemaVersion: desiredStateSchemaVersion,
+		ClusterID:     ClusterID(cluster.Name),
+		ClusterName:   cluster.Name,
+		Revision:      ConfigRevision(cluster),
+		Resources:     make([]DesiredResource, len(cluster.Services)),
+	}
+
+	for i, svc := range cluster.Services {
+		ds.Resources[i] = desiredResourceFromService(cluster.Name, svc)
+	}
+
+	sort.Slice(ds.Resources, func(i, j int) bool {
+		return ds.Resources[i].ID.Name < ds.Resources[j].ID.Name
+	})
+
+	return ds
+}
+
+func desiredResourceFromService(clusterName string, svc HService) DesiredResource {
+	r := DesiredResource{
+		ID:        ResourceID{Cluster: clusterName, Name: svc.Name},
+		Provider:  "docker",
+		DependsOn: svc.DependsOn,
+		Service: ServiceSpec{
+			Image:       svc.Image,
+			Command:     svc.Command,
+			Entrypoint:  svc.Entrypoint,
+			WorkingDir:  svc.WorkingDir,
+			User:        svc.User,
+			Hostname:    svc.Hostname,
+			Restart:     svc.Restart,
+			Replicas:    svc.Replicas,
+			EnvFile:     svc.EnvFile,
+			Ports:       svc.Ports,
+			Volumes:     svc.Volumes,
+			Environment: svc.Environment,
+			Labels:      svc.Labels,
+			Expose:      svc.Expose,
+			Networks:    svc.Networks,
+		},
+	}
+
+	if svc.Build != nil {
+		r.Service.Build = &BuildSpec{
+			Context:    svc.Build.Context,
+			Dockerfile: svc.Build.Dockerfile,
+			Args:       svc.Build.Args,
+			Target:     svc.Build.Target,
+		}
+	}
+
+	if len(svc.Healthchecks) > 0 {
+		r.Service.Healthchecks = make([]HealthcheckSpec, len(svc.Healthchecks))
+		for i, hc := range svc.Healthchecks {
+			r.Service.Healthchecks[i] = HealthcheckSpec{
+				Name:                   hc.Name,
+				Interval:               hc.Interval,
+				Timeout:                hc.Timeout,
+				Test:                   hc.Test,
+				HTTP:                   hc.HTTP,
+				Method:                 hc.Method,
+				TCP:                    hc.TCP,
+				UDP:                    hc.UDP,
+				GRPC:                   hc.GRPC,
+				Args:                   hc.Args,
+				TLSSkipVerify:          hc.TLSSkipVerify,
+				GRPCUseTLS:             hc.GRPCUseTLS,
+				Retries:                hc.Retries,
+				StartPeriod:            hc.StartPeriod,
+				SuccessBeforePassing:   hc.SuccessBeforePassing,
+				FailuresBeforeCritical: hc.FailuresBeforeCritical,
+				DeregisterAfter:        hc.DeregisterAfter,
+			}
+		}
+	}
+
+	if svc.Resources != nil {
+		r.Service.Resources = &ResourcesSpec{
+			CPULimit:          svc.Resources.CPULimit,
+			MemoryLimit:       svc.Resources.MemoryLimit,
+			CPUReservation:    svc.Resources.CPUReservation,
+			MemoryReservation: svc.Resources.MemoryReservation,
+		}
+	}
+
+	return r
+}
+
+// EffectiveType returns the resource type, defaulting to "container" when unset.
+func (r *DesiredResource) EffectiveType() compute.ResourceType {
+	if r.ResourceType == "" {
+		return compute.ResContainer
+	}
+	return r.ResourceType
+}
+
+// ResourceMap returns resources indexed by name for fast lookup.
+func (ds *DesiredState) ResourceMap() map[string]*DesiredResource {
+	m := make(map[string]*DesiredResource, len(ds.Resources))
+	for i := range ds.Resources {
+		m[ds.Resources[i].ID.Name] = &ds.Resources[i]
+	}
+	return m
+}
+
+// DependencyMap returns the dependency graph as name → []dependency-name.
+func (ds *DesiredState) DependencyMap() map[string][]string {
+	deps := make(map[string][]string, len(ds.Resources))
+	for _, r := range ds.Resources {
+		deps[r.ID.Name] = r.DependsOn
+	}
+	return deps
+}
+
+// DiffTargets produces the DiffTarget slice consumed by graph.Diff,
+// bridging the desired-state model to the existing plan engine.
+func (ds *DesiredState) DiffTargets() []graph.DiffTarget {
+	targets := make([]graph.DiffTarget, len(ds.Resources))
+	for i, r := range ds.Resources {
+		targets[i] = graph.DiffTarget{
+			Name:       r.ID.Name,
+			Image:      r.Service.Image,
+			Command:    r.Service.Command,
+			Entrypoint: r.Service.Entrypoint,
+			Restart:    compute.RestartPolicy(r.Service.Restart),
+			Replicas:   r.Service.Replicas,
+			DependsOn:  r.DependsOn,
+		}
+	}
+	return targets
+}
+
+// ToHServices converts back to HService slice for consumption by
+// code that still expects HCL-originated types (e.g. NodeFromService).
+func (ds *DesiredState) ToHServices() []HService {
+	svcs := make([]HService, len(ds.Resources))
+	for i, r := range ds.Resources {
+		svc := HService{
+			Name:        r.ID.Name,
+			Image:       r.Service.Image,
+			Command:     r.Service.Command,
+			Entrypoint:  r.Service.Entrypoint,
+			WorkingDir:  r.Service.WorkingDir,
+			User:        r.Service.User,
+			Hostname:    r.Service.Hostname,
+			Restart:     r.Service.Restart,
+			Replicas:    r.Service.Replicas,
+			EnvFile:     r.Service.EnvFile,
+			Ports:       r.Service.Ports,
+			Volumes:     r.Service.Volumes,
+			Environment: r.Service.Environment,
+			Labels:      r.Service.Labels,
+			Expose:      r.Service.Expose,
+			Networks:    r.Service.Networks,
+			DependsOn:   r.DependsOn,
+		}
+
+		if r.Service.Build != nil {
+			svc.Build = &Build{
+				Context:    r.Service.Build.Context,
+				Dockerfile: r.Service.Build.Dockerfile,
+				Args:       r.Service.Build.Args,
+				Target:     r.Service.Build.Target,
+			}
+		}
+
+		if len(r.Service.Healthchecks) > 0 {
+			svc.Healthchecks = make([]Healthcheck, len(r.Service.Healthchecks))
+			for j, hc := range r.Service.Healthchecks {
+				svc.Healthchecks[j] = Healthcheck{
+					Name:                   hc.Name,
+					Interval:               hc.Interval,
+					Timeout:                hc.Timeout,
+					Test:                   hc.Test,
+					HTTP:                   hc.HTTP,
+					Method:                 hc.Method,
+					TCP:                    hc.TCP,
+					UDP:                    hc.UDP,
+					GRPC:                   hc.GRPC,
+					Args:                   hc.Args,
+					TLSSkipVerify:          hc.TLSSkipVerify,
+					GRPCUseTLS:             hc.GRPCUseTLS,
+					Retries:                hc.Retries,
+					StartPeriod:            hc.StartPeriod,
+					SuccessBeforePassing:   hc.SuccessBeforePassing,
+					FailuresBeforeCritical: hc.FailuresBeforeCritical,
+					DeregisterAfter:        hc.DeregisterAfter,
+				}
+			}
+		}
+
+		if r.Service.Resources != nil {
+			svc.Resources = &Resources{
+				CPULimit:          r.Service.Resources.CPULimit,
+				MemoryLimit:       r.Service.Resources.MemoryLimit,
+				CPUReservation:    r.Service.Resources.CPUReservation,
+				MemoryReservation: r.Service.Resources.MemoryReservation,
+			}
+		}
+
+		svcs[i] = svc
+	}
+	return svcs
+}
+
+// Marshal returns a deterministic JSON serialization.
+func (ds *DesiredState) Marshal() ([]byte, error) {
+	return json.Marshal(ds)
+}
+
+// UnmarshalDesiredState restores a DesiredState from JSON.
+// Returns an error if the schema version is newer than supported.
+func UnmarshalDesiredState(data []byte) (*DesiredState, error) {
+	ds := &DesiredState{}
+	if err := json.Unmarshal(data, ds); err != nil {
+		return nil, err
+	}
+	if ds.SchemaVersion > desiredStateSchemaVersion {
+		return nil, fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
+	}
+	return ds, nil
+}

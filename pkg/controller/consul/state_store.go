@@ -3,6 +3,7 @@ package consul
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/hashicorp/consul/api"
@@ -20,6 +21,30 @@ func NewStateStore(client *api.Client) *StateStore {
 
 func clusterKey(cluster string) string {
 	return fmt.Sprintf("%s/%s/state", kvPrefix, cluster)
+}
+
+func desiredKey(cluster string) string {
+	return fmt.Sprintf("%s/%s/desired/current", kvPrefix, cluster)
+}
+
+func desiredRevisionKey(cluster, revision string) string {
+	return fmt.Sprintf("%s/%s/desired/revisions/%s", kvPrefix, cluster, revision)
+}
+
+func desiredRevisionPrefix(cluster string) string {
+	return fmt.Sprintf("%s/%s/desired/revisions/", kvPrefix, cluster)
+}
+
+func resourceStateKey(cluster string) string {
+	return fmt.Sprintf("%s/%s/resources/state", kvPrefix, cluster)
+}
+
+func singleResourceKey(cluster, resourceName string) string {
+	return fmt.Sprintf("%s/%s/resources/items/%s", kvPrefix, cluster, resourceName)
+}
+
+func singleResourcePrefix(cluster string) string {
+	return fmt.Sprintf("%s/%s/resources/items/", kvPrefix, cluster)
 }
 
 func nodeKeyPrefix(cluster string) string {
@@ -87,6 +112,189 @@ func (s *StateStore) list(prefix string) (api.KVPairs, error) {
 		return nil, fmt.Errorf("consul kv list %q: %w", prefix, err)
 	}
 	return pairs, nil
+}
+
+func (s *StateStore) SaveDesiredState(cluster string, data []byte) error {
+	pair := &api.KVPair{
+		Key:   desiredKey(cluster),
+		Value: data,
+	}
+	_, err := s.kv.Put(pair, nil)
+	if err != nil {
+		return fmt.Errorf("consul kv put desired state for %q: %w", cluster, err)
+	}
+	return nil
+}
+
+func (s *StateStore) LoadDesiredState(cluster string) ([]byte, error) {
+	pair, _, err := s.kv.Get(desiredKey(cluster), nil)
+	if err != nil {
+		return nil, fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
+	}
+	if pair == nil {
+		return nil, &KeyNotFoundError{Key: desiredKey(cluster)}
+	}
+	return pair.Value, nil
+}
+
+func (s *StateStore) DeleteDesiredState(cluster string) error {
+	return s.delete(desiredKey(cluster))
+}
+
+// SaveDesiredRevision writes a revision-keyed snapshot using CAS with
+// ModifyIndex=0, so an existing revision is never overwritten.
+func (s *StateStore) SaveDesiredRevision(cluster, revision string, data []byte) error {
+	key := desiredRevisionKey(cluster, revision)
+	success, _, err := s.kv.CAS(&api.KVPair{
+		Key:         key,
+		Value:       data,
+		ModifyIndex: 0,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("consul kv cas desired revision %q: %w", key, err)
+	}
+	// success=false means the key already exists — that's fine, the
+	// revision is immutable and the existing content is correct.
+	_ = success
+	return nil
+}
+
+func (s *StateStore) LoadDesiredRevision(cluster, revision string) ([]byte, error) {
+	key := desiredRevisionKey(cluster, revision)
+	pair, _, err := s.kv.Get(key, nil)
+	if err != nil {
+		return nil, fmt.Errorf("consul kv get desired revision %q: %w", key, err)
+	}
+	if pair == nil {
+		return nil, &KeyNotFoundError{Key: key}
+	}
+	return pair.Value, nil
+}
+
+// ListDesiredRevisions returns the revision strings stored for a cluster,
+// ordered by Consul's lexicographic key ordering.
+func (s *StateStore) ListDesiredRevisions(cluster string) ([]string, error) {
+	prefix := desiredRevisionPrefix(cluster)
+	pairs, err := s.list(prefix)
+	if err != nil {
+		return nil, err
+	}
+	revisions := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		rev := strings.TrimPrefix(pair.Key, prefix)
+		if rev != "" {
+			revisions = append(revisions, rev)
+		}
+	}
+	return revisions, nil
+}
+
+// DeleteDesiredRevision removes a single revision snapshot.
+func (s *StateStore) DeleteDesiredRevision(cluster, revision string) error {
+	return s.delete(desiredRevisionKey(cluster, revision))
+}
+
+// PruneDesiredRevisions deletes the oldest revision snapshots, keeping at
+// most keep revisions. Ordering uses Consul's CreateIndex (write order).
+// Returns the number of revisions deleted.
+func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error) {
+	prefix := desiredRevisionPrefix(cluster)
+	pairs, err := s.list(prefix)
+	if err != nil {
+		return 0, err
+	}
+	if len(pairs) <= keep {
+		return 0, nil
+	}
+
+	sort.Slice(pairs, func(i, j int) bool {
+		return pairs[i].CreateIndex < pairs[j].CreateIndex
+	})
+
+	toDelete := pairs[:len(pairs)-keep]
+	deleted := 0
+	for _, pair := range toDelete {
+		if err := s.delete(pair.Key); err != nil {
+			return deleted, err
+		}
+		deleted++
+	}
+	return deleted, nil
+}
+
+func (s *StateStore) SaveResourceState(cluster string, data []byte) error {
+	pair := &api.KVPair{
+		Key:   resourceStateKey(cluster),
+		Value: data,
+	}
+	_, err := s.kv.Put(pair, nil)
+	if err != nil {
+		return fmt.Errorf("consul kv put resource state for %q: %w", cluster, err)
+	}
+	return nil
+}
+
+func (s *StateStore) LoadResourceState(cluster string) ([]byte, error) {
+	pair, _, err := s.kv.Get(resourceStateKey(cluster), nil)
+	if err != nil {
+		return nil, fmt.Errorf("consul kv get resource state for %q: %w", cluster, err)
+	}
+	if pair == nil {
+		return nil, &KeyNotFoundError{Key: resourceStateKey(cluster)}
+	}
+	return pair.Value, nil
+}
+
+func (s *StateStore) DeleteResourceState(cluster string) error {
+	if err := s.delete(resourceStateKey(cluster)); err != nil {
+		return err
+	}
+	return s.deleteTree(singleResourcePrefix(cluster))
+}
+
+// SaveSingleResource writes a single resource state entry using CAS.
+// The ModifyIndex from the existing entry is used for optimistic concurrency.
+func (s *StateStore) SaveSingleResource(cluster, resourceName string, data []byte) error {
+	key := singleResourceKey(cluster, resourceName)
+
+	existing, _, err := s.kv.Get(key, nil)
+	if err != nil {
+		return fmt.Errorf("consul kv get %q for CAS: %w", key, err)
+	}
+
+	pair := &api.KVPair{
+		Key:   key,
+		Value: data,
+	}
+	if existing != nil {
+		pair.ModifyIndex = existing.ModifyIndex
+		success, _, err := s.kv.CAS(pair, nil)
+		if err != nil {
+			return fmt.Errorf("consul kv cas %q: %w", key, err)
+		}
+		if !success {
+			return fmt.Errorf("consul kv cas %q: concurrent modification", key)
+		}
+		return nil
+	}
+
+	_, err = s.kv.Put(pair, nil)
+	if err != nil {
+		return fmt.Errorf("consul kv put %q: %w", key, err)
+	}
+	return nil
+}
+
+func (s *StateStore) LoadSingleResource(cluster, resourceName string) ([]byte, error) {
+	key := singleResourceKey(cluster, resourceName)
+	pair, _, err := s.kv.Get(key, nil)
+	if err != nil {
+		return nil, fmt.Errorf("consul kv get %q: %w", key, err)
+	}
+	if pair == nil {
+		return nil, &KeyNotFoundError{Key: key}
+	}
+	return pair.Value, nil
 }
 
 func (s *StateStore) SaveClusterMeta(meta *ClusterMeta) error {
