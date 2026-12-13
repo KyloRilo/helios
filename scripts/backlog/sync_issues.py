@@ -359,6 +359,50 @@ def set_issue_milestone(repo, issue, milestone_number, dry_run):
     return True
 
 
+def reconcile_generated_issue(repo, issue, story, dry_run):
+    """Refresh generated fields while preserving manually managed issue data."""
+    body = issue.get("body") or ""
+    is_generated = f"<!-- helios-story-id: {story.story_id} -->" in body
+    if not is_generated:
+        print(f"skip generated-field reconciliation for non-generated #{issue['number']}")
+        return
+
+    desired_body = issue_body(story)
+    desired_title = story.issue_title
+    if issue.get("title") != desired_title or body != desired_body:
+        if dry_run:
+            print(f"[dry-run] refresh generated content for #{issue['number']}")
+        else:
+            run(
+                [
+                    "gh",
+                    "api",
+                    "--method",
+                    "PATCH",
+                    f"repos/{repo}/issues/{issue['number']}",
+                    "-f",
+                    f"title={desired_title}",
+                    "-f",
+                    f"body={desired_body}",
+                ]
+            )
+            print(f"refreshed generated content for #{issue['number']}")
+
+    currently_closed = str(issue.get("state", "")).lower() == "closed"
+    if story.is_done and not currently_closed:
+        if dry_run:
+            print(f"[dry-run] close #{issue['number']} because the backlog marks it done")
+        else:
+            run(["gh", "issue", "close", str(issue["number"]), "--repo", repo, "--reason", "completed"])
+            print(f"closed #{issue['number']} because the backlog marks it done")
+    elif not story.is_done and currently_closed:
+        if dry_run:
+            print(f"[dry-run] reopen #{issue['number']} because the backlog no longer marks it done")
+        else:
+            run(["gh", "issue", "reopen", str(issue["number"]), "--repo", repo])
+            print(f"reopened #{issue['number']} because the backlog no longer marks it done")
+
+
 def sync_issue_labels(repo, issue, stories, dry_run):
     desired = {label for story in stories for label in story.labels}
     current = {label["name"] for label in (issue.get("labels") or {}).get("nodes", [])}
@@ -577,6 +621,8 @@ def main():
         issue_type = types.pop() if len(types) == 1 else "task"
         set_issue_type(args.repo, issue, issue_type, type_ids, args.dry_run)
         sync_issue_labels(args.repo, issue, label_targets[issue_number][1], args.dry_run)
+        if len(label_targets[issue_number][1]) == 1:
+            reconcile_generated_issue(args.repo, issue, label_targets[issue_number][1][0], args.dry_run)
     return 0
 
 
