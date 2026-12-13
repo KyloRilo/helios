@@ -74,6 +74,30 @@ GitHub Actions (`.github/workflows/ci.yml`):
 - **Steps:** `go build -v ./...` → `go test -v ./...`
 - **Not in CI:** integration tests, proto generation, linting
 
+### Backlog Issue Synchronization
+
+`.github/workflows/backlog-issues.yml` synchronizes reviewed story batches from `docs/backlog/` into GitHub issues after they merge to `master`. It runs on `docs/backlog/**` changes and supports manual `workflow_dispatch` recovery.
+
+The parser and synchronizer live in `scripts/backlog/sync_issues.py`:
+
+```bash
+# Parse and display stories without contacting GitHub
+python3 scripts/backlog/sync_issues.py --list
+
+# Preview issue creation
+python3 scripts/backlog/sync_issues.py --all --dry-run
+
+# Synchronize all batches (uses the current gh authentication)
+python3 scripts/backlog/sync_issues.py --all
+
+# Synchronize only one batch
+python3 scripts/backlog/sync_issues.py docs/backlog/2026-12-13-execution-foundations.md
+```
+
+New issues are assigned to `KyloRilo` by default and receive `story`, priority, and phase labels. Set `BACKLOG_ASSIGNEE` to override the default owner. Existing story IDs are matched against issue titles and `helios-story-id` markers so reruns do not create duplicates. Stories marked `Done` in the completion tracker are created closed with the `completed` label.
+
+Before merging a backlog batch, manually cross-reference it with `docs/backlog/`, open and closed GitHub issues, existing implementation, and architecture docs. The review contract for future Helios review-app automation is documented in `docs/backlog/README.md`.
+
 ## Config Loading
 
 - `HELIOS_CONFIG_FILE` env var overrides the default config path for the CLI and TUI
