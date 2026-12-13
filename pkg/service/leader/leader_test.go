@@ -1,12 +1,14 @@
 package leader
 
 import (
+	"encoding/json"
 	"testing"
 
 	pb "github.com/KyloRilo/helios/pkg/api/proto"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/service/core"
+	"github.com/hashicorp/raft"
 )
 
 func stubLeader(t *testing.T, conf *model.HCluster) *LeaderService {
@@ -21,6 +23,23 @@ func stubLeader(t *testing.T, conf *model.HCluster) *LeaderService {
 		t.Fatalf("NewLeader: %v", err)
 	}
 	return l
+}
+
+func applyTestCommand(t *testing.T, rs *heliosRaft.RaftService, cmdType heliosRaft.CmdType, payload interface{}) {
+	t.Helper()
+	cmd, err := heliosRaft.MakeCommand(cmdType, payload)
+	if err != nil {
+		t.Fatalf("MakeCommand: %v", err)
+	}
+	data, err := json.Marshal(cmd)
+	if err != nil {
+		t.Fatalf("marshal command: %v", err)
+	}
+	if resp := rs.FSM().Apply(&raft.Log{Data: data}); resp != nil {
+		if err, ok := resp.(error); ok {
+			t.Fatalf("apply command: %v", err)
+		}
+	}
 }
 
 func TestParseLeaderConfig(t *testing.T) {
@@ -168,7 +187,7 @@ func TestHandleListOperations_WithRaft(t *testing.T) {
 	task.Transition(model.TaskRunning)
 	task.Transition(model.TaskSucceeded)
 	op.AddTasks(task)
-	rs.FSM().InsertOperation(*op)
+	applyTestCommand(t, rs, heliosRaft.CmdCreateOperation, heliosRaft.CreateOperationPayload{Operation: *op})
 
 	resp := l.handleListOperations(&pb.ListOperationsRequest{ClusterName: "test-cluster"})
 	if len(resp.Operations) != 1 {
@@ -204,7 +223,7 @@ func TestHandleGetOperation_Found(t *testing.T) {
 	task.Transition(model.TaskFailed)
 	task.SetError("image pull failed")
 	op.AddTasks(task)
-	rs.FSM().InsertOperation(*op)
+	applyTestCommand(t, rs, heliosRaft.CmdCreateOperation, heliosRaft.CreateOperationPayload{Operation: *op})
 
 	resp := l.handleGetOperation(&pb.GetOperationRequest{OperationId: op.ID})
 	if resp.Error != "" {

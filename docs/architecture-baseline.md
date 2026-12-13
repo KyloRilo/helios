@@ -113,11 +113,13 @@ The CLI `down` command:
 |---|---|
 | **Storage** | Two BoltDB files per node: `logs.dat` (Raft log store) and `stable.dat` (term, vote). Plus file-based snapshots (retain 3). |
 | **What is replicated** | Election metadata (term, vote, cluster config) **plus operation records and per-cluster active-operation ownership** (HELIOS-020/021/023). |
-| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `update_operation`, `update_task`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes all operations and active-op assignments. |
+| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `update_operation`, `update_task`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes all operations and active-op assignments. Create rejects duplicate operation IDs. |
 | **What is NOT replicated** | Cluster infrastructure state (node IDs, container status), observed state, health data — these remain in Consul KV or in-memory. |
 | **Fencing** | `set_active_op` enforces monotonically increasing fencing tokens per cluster. A stale token is rejected by the FSM. `RaftService.LastIndex()` provides a monotonic base for token generation. |
 | **Per-cluster serialization** | Only one active operation per cluster can exist in the FSM. `set_active_op` replaces only with a higher fencing token. `clear_active_op` requires matching operation ID and token. |
-| **Read queries** | `GetOperation`, `ListOperations`, `NonTerminalOperations`, `GetActiveOp`, `CurrentFencingToken` — served from FSM in-memory state (not through Raft log). |
+| **Read queries** | `GetOperation`, `ListOperations`, `NonTerminalOperations`, `GetActiveOp`, `CurrentFencingToken` — served from FSM in-memory state (not through Raft log). Operation results and snapshots deep-copy tasks and pointer timestamps so callers cannot mutate FSM state. |
+| **Snapshot/restore safety** | `Snapshot()` clones operations under the FSM read lock and releases it before persistence, so `Persist` writes an immutable point-in-time copy without blocking mutations. `Restore` rejects unsupported schema versions, malformed JSON, inconsistent operation/task IDs and statuses, and duplicate idempotency keys, then swaps state atomically only after full validation. |
+| **Operation history retention** | **Currently unbounded.** All operations and idempotency entries are retained indefinitely in memory and included in every Raft snapshot. Monitor memory/snapshot growth; retention/compaction is not yet implemented. |
 
 ### 3.2 Consul KV
 

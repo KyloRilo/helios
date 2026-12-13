@@ -3,8 +3,11 @@ package raft
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	hraft "github.com/hashicorp/raft"
@@ -383,17 +386,49 @@ func TestFSM_SnapshotRestore(t *testing.T) {
 	}
 }
 
-func TestFSM_GetOperation_ReturnsClone(t *testing.T) {
+func TestFSM_ReadMethods_ReturnDeepCopies(t *testing.T) {
 	fsm := NewOperationFSM()
 	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
 	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID, Status: model.OpAccepted,
+	}))
+
+	assertIsolated := func(label string, got *model.Operation) {
+		t.Helper()
+		if got == nil {
+			t.Fatalf("%s: operation not found", label)
+		}
+		got.Status = model.OpSucceeded
+		got.Tasks[0].Status = model.TaskSucceeded
+		*got.AcceptedAt = time.Time{}
+	}
+
+	assertIsolated("GetOperation", fsm.GetOperation(op.ID))
+	assertIsolated("GetOperationByIdempotencyKey", fsm.GetOperationByIdempotencyKey(op.IdempotencyKey))
+
+	list := fsm.ListOperations("prod")
+	if len(list) != 1 {
+		t.Fatalf("ListOperations: expected 1 operation, got %d", len(list))
+	}
+	assertIsolated("ListOperations", &list[0])
+
+	nonTerminal := fsm.NonTerminalOperations()
+	if len(nonTerminal) != 1 {
+		t.Fatalf("NonTerminalOperations: expected 1 operation, got %d", len(nonTerminal))
+	}
+	assertIsolated("NonTerminalOperations", &nonTerminal[0])
 
 	got := fsm.GetOperation(op.ID)
-	got.Status = model.OpSucceeded // mutate the clone
-
-	original := fsm.GetOperation(op.ID)
-	if original.Status != model.OpPending {
-		t.Error("mutation of returned clone affected FSM state")
+	if got.Status != model.OpAccepted {
+		t.Errorf("operation status was mutated through a read result: %s", got.Status)
+	}
+	if got.Tasks[0].Status != model.TaskPending {
+		t.Errorf("task was mutated through a read result: %s", got.Tasks[0].Status)
+	}
+	if got.AcceptedAt == nil || got.AcceptedAt.IsZero() {
+		t.Error("AcceptedAt was mutated through a read result")
 	}
 }
 
@@ -626,6 +661,352 @@ func TestIdempotencyKeyFor_DifferentInputs(t *testing.T) {
 			t.Errorf("duplicate key: %s", k)
 		}
 		seen[k] = true
+	}
+}
+
+func TestFSM_CreateOperation_RejectsDuplicateID(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+
+	duplicate := *op
+	duplicate.IdempotencyKey = ""
+	resp := applyCmd(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: duplicate}))
+	if resp == nil {
+		t.Fatal("expected duplicate operation ID to fail")
+	}
+	if _, ok := resp.(error); !ok {
+		t.Fatalf("expected error, got %T: %v", resp, resp)
+	}
+
+	got := fsm.GetOperation(op.ID)
+	if got == nil || got.IdempotencyKey != op.IdempotencyKey {
+		t.Error("existing operation was modified by duplicate create")
+	}
+}
+
+func TestFSM_Snapshot_IsDeepCopy(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID, Status: model.OpAccepted,
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	mustApply(t, fsm, makeCmd(t, CmdUpdateTask, UpdateTaskPayload{
+		OperationID: op.ID, TaskID: op.Tasks[0].ID, Status: model.TaskDispatched,
+	}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID, Status: model.OpRunning,
+	}))
+
+	s := snap.(*fsmSnapshot)
+	if s.Operations[op.ID].Status != model.OpAccepted {
+		t.Errorf("snapshot operation status changed after mutation: %s", s.Operations[op.ID].Status)
+	}
+	if s.Operations[op.ID].Tasks[0].Status != model.TaskPending {
+		t.Errorf("snapshot task changed after mutation: %s", s.Operations[op.ID].Tasks[0].Status)
+	}
+	if s.Operations[op.ID].AcceptedAt == nil || s.Operations[op.ID].AcceptedAt.IsZero() {
+		t.Error("snapshot AcceptedAt was not preserved")
+	}
+
+	snapshotOp := s.Operations[op.ID]
+	snapshotCopy := snapshotOp.Clone()
+	snapshotCopy.Tasks[0].Status = model.TaskFailed
+	if s.Operations[op.ID].Tasks[0].Status != model.TaskPending {
+		t.Error("snapshot task slice aliases the snapshot copy")
+	}
+}
+
+func TestFSM_Restore_RejectsUnsupportedSchemaVersion(t *testing.T) {
+	fsm := NewOperationFSM()
+	err := fsm.Restore(io.NopCloser(bytes.NewBufferString(`{"schema_version":2,"operations":{},"active_ops":{}}`)))
+	if err == nil {
+		t.Fatal("expected unsupported schema version error")
+	}
+}
+
+func TestFSM_Restore_RejectsMissingSchemaVersion(t *testing.T) {
+	fsm := NewOperationFSM()
+	err := fsm.Restore(io.NopCloser(bytes.NewBufferString(`{"operations":{},"active_ops":{}}`)))
+	if err == nil {
+		t.Fatal("expected missing schema version error")
+	}
+}
+
+func TestFSM_Restore_RejectsMalformedJSON(t *testing.T) {
+	fsm := NewOperationFSM()
+	err := fsm.Restore(io.NopCloser(bytes.NewBufferString(`{"schema_version":1`)))
+	if err == nil {
+		t.Fatal("expected malformed JSON error")
+	}
+}
+
+func TestFSM_Restore_RejectsMismatchedOperationKey(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	data, err := json.Marshal(fsmSnapshot{
+		SchemaVersion: fsmSchemaVersion,
+		Operations:    map[string]model.Operation{"wrong-key": *op},
+		ActiveOps:     map[string]ActiveOp{},
+	})
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+
+	err = fsm.Restore(io.NopCloser(bytes.NewReader(data)))
+	if err == nil {
+		t.Fatal("expected mismatched operation key error")
+	}
+}
+
+func TestFSM_Restore_RejectsDuplicateIdempotencyKeys(t *testing.T) {
+	fsm := NewOperationFSM()
+	op1 := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op2 := model.NewOperation("prod", model.OpTypeApply, "rev2")
+	op2.IdempotencyKey = op1.IdempotencyKey
+	data, err := json.Marshal(fsmSnapshot{
+		SchemaVersion: fsmSchemaVersion,
+		Operations: map[string]model.Operation{
+			op1.ID: *op1,
+			op2.ID: *op2,
+		},
+		ActiveOps: map[string]ActiveOp{},
+	})
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+
+	err = fsm.Restore(io.NopCloser(bytes.NewReader(data)))
+	if err == nil {
+		t.Fatal("expected duplicate idempotency key error")
+	}
+}
+
+func TestFSM_Restore_RejectsInvalidTaskStatus(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+	op.Tasks[0].Status = model.TaskStatus("bogus")
+	data, err := json.Marshal(fsmSnapshot{
+		SchemaVersion: fsmSchemaVersion,
+		Operations:    map[string]model.Operation{op.ID: *op},
+		ActiveOps:     map[string]ActiveOp{},
+	})
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+
+	err = fsm.Restore(io.NopCloser(bytes.NewReader(data)))
+	if err == nil {
+		t.Fatal("expected invalid task status error")
+	}
+}
+
+func TestFSM_Restore_FailureLeavesExistingStateUntouched(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+
+	err := fsm.Restore(io.NopCloser(bytes.NewBufferString(`{"schema_version":2}`)))
+	if err == nil {
+		t.Fatal("expected restore error")
+	}
+	if got := fsm.GetOperation(op.ID); got == nil {
+		t.Fatal("failed restore modified the existing FSM state")
+	}
+}
+
+func TestFSM_ConcurrentTaskUpdatesReadsAndSnapshotPersist(t *testing.T) {
+	fsm := NewOperationFSM()
+	const opCount = 25
+	ops := make([]*model.Operation, 0, opCount)
+	for i := 0; i < opCount; i++ {
+		op := model.NewOperation("prod", model.OpTypeApply, fmt.Sprintf("rev-%d", i))
+		op.AddTasks(model.NewTask("", "web", "create"))
+		mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+		ops = append(ops, op)
+	}
+
+	apply := func(cmdType CmdType, payload interface{}) error {
+		cmd, err := MakeCommand(cmdType, payload)
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(cmd)
+		if err != nil {
+			return err
+		}
+		if resp := fsm.Apply(&hraft.Log{Data: data}); resp != nil {
+			if err, ok := resp.(error); ok {
+				return err
+			}
+		}
+		return nil
+	}
+
+	start := make(chan struct{})
+	done := make(chan struct{})
+	errCh := make(chan error, 3)
+	var wg sync.WaitGroup
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(done)
+		<-start
+		for _, op := range ops {
+			commands := []struct {
+				type_   CmdType
+				payload interface{}
+			}{
+				{CmdUpdateOperation, UpdateOperationPayload{OperationID: op.ID, Status: model.OpAccepted}},
+				{CmdUpdateOperation, UpdateOperationPayload{OperationID: op.ID, Status: model.OpRunning}},
+				{CmdUpdateTask, UpdateTaskPayload{OperationID: op.ID, TaskID: op.Tasks[0].ID, Status: model.TaskDispatched}},
+				{CmdUpdateTask, UpdateTaskPayload{OperationID: op.ID, TaskID: op.Tasks[0].ID, Status: model.TaskRunning}},
+				{CmdUpdateTask, UpdateTaskPayload{OperationID: op.ID, TaskID: op.Tasks[0].ID, Status: model.TaskSucceeded}},
+				{CmdUpdateOperation, UpdateOperationPayload{OperationID: op.ID, Status: model.OpSucceeded}},
+			}
+			for _, cmd := range commands {
+				if err := apply(cmd.type_, cmd.payload); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			op := ops[i%len(ops)]
+			got := fsm.GetOperation(op.ID)
+			_ = fsm.GetOperationByIdempotencyKey(op.IdempotencyKey)
+			_ = fsm.ListOperations("prod")
+			_ = fsm.NonTerminalOperations()
+			if got != nil && len(got.Tasks) > 0 {
+				got.Tasks[0].Status = model.TaskFailed
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			snap, err := fsm.Snapshot()
+			if err != nil {
+				errCh <- err
+				return
+			}
+			var buf bytes.Buffer
+			if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Errorf("concurrent FSM operation: %v", err)
+	}
+
+	for _, op := range ops {
+		got := fsm.GetOperation(op.ID)
+		if got == nil || got.Status != model.OpSucceeded {
+			t.Fatalf("final operation state for %s: %#v", op.ID, got)
+		}
+		if len(got.Tasks) != 1 || got.Tasks[0].Status != model.TaskSucceeded {
+			t.Fatalf("final task state for %s: %#v", op.ID, got.Tasks)
+		}
+	}
+}
+
+func TestFSM_SnapshotPersistOutsideLock(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID, Status: model.OpAccepted,
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	mustApply(t, fsm, makeCmd(t, CmdUpdateTask, UpdateTaskPayload{
+		OperationID: op.ID, TaskID: op.Tasks[0].ID, Status: model.TaskDispatched,
+	}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID, Status: model.OpRunning,
+	}))
+
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+
+	var decoded fsmSnapshot
+	if err := json.Unmarshal(buf.Bytes(), &decoded); err != nil {
+		t.Fatalf("unmarshal persisted snapshot: %v", err)
+	}
+	if decoded.Operations[op.ID].Status != model.OpAccepted {
+		t.Errorf("persisted snapshot observes later mutation: %s", decoded.Operations[op.ID].Status)
+	}
+	if decoded.Operations[op.ID].Tasks[0].Status != model.TaskPending {
+		t.Errorf("persisted snapshot observes later task mutation: %s", decoded.Operations[op.ID].Tasks[0].Status)
+	}
+}
+
+func TestFSM_Restore_RestoresValidSnapshot(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+
+	if err := fsm.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))); err != nil {
+		t.Fatalf("restore valid snapshot: %v", err)
+	}
+	got := fsm.GetOperation(op.ID)
+	if got == nil {
+		t.Fatal("operation missing after valid restore")
+	}
+	if got.ID == "" || len(got.Tasks) != 1 || got.Tasks[0].ID == "" {
+		t.Errorf("restored operation malformed: %#v", got)
 	}
 }
 
