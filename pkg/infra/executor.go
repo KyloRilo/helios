@@ -3,6 +3,7 @@ package infra
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"sync"
 
@@ -66,6 +67,28 @@ type PlanExecutor struct {
 	concurrency int
 }
 
+type operationContext struct {
+	id       string
+	opType   model.OpType
+	revision string
+}
+
+const stateLockStripes = 64
+
+var stateLocks [stateLockStripes]sync.Mutex
+
+func stateMutex(state *model.ClusterResourceState) *sync.Mutex {
+	if state == nil {
+		return &stateLocks[0]
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(state.ClusterID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(state.ClusterName))
+	idx := h.Sum32() % stateLockStripes
+	return &stateLocks[idx]
+}
+
 func NewPlanExecutor(controller *ResourceController, opts ...ExecutorOption) *PlanExecutor {
 	e := &PlanExecutor{
 		controller:  controller,
@@ -85,6 +108,15 @@ func (e *PlanExecutor) Execute(
 	ctx context.Context,
 	plan *InfraPlan,
 	clusterState *model.ClusterResourceState,
+) *ExecutionResult {
+	return e.execute(ctx, plan, clusterState, nil)
+}
+
+func (e *PlanExecutor) execute(
+	ctx context.Context,
+	plan *InfraPlan,
+	clusterState *model.ClusterResourceState,
+	opCtx *operationContext,
 ) *ExecutionResult {
 	result := &ExecutionResult{ClusterName: plan.ClusterName}
 
@@ -145,7 +177,7 @@ func (e *PlanExecutor) Execute(
 			continue
 		}
 
-		levelResults := e.executeLevel(ctx, runnable, clusterState)
+		levelResults := e.executeLevel(ctx, runnable, clusterState, opCtx)
 		result.Results = append(result.Results, levelResults...)
 
 		for _, lr := range levelResults {
@@ -252,9 +284,10 @@ func (e *PlanExecutor) executeLevel(
 	ctx context.Context,
 	level []InfraAction,
 	clusterState *model.ClusterResourceState,
+	opCtx *operationContext,
 ) []ActionResult {
 	if len(level) == 1 {
-		ar := e.executeAction(ctx, level[0], clusterState)
+		ar := e.executeAction(ctx, level[0], clusterState, opCtx)
 		return []ActionResult{ar}
 	}
 
@@ -268,7 +301,7 @@ func (e *PlanExecutor) executeLevel(
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[idx] = e.executeAction(ctx, a, clusterState)
+			results[idx] = e.executeAction(ctx, a, clusterState, opCtx)
 		}(i, action)
 	}
 
@@ -280,11 +313,16 @@ func (e *PlanExecutor) executeAction(
 	ctx context.Context,
 	action InfraAction,
 	clusterState *model.ClusterResourceState,
+	opCtx *operationContext,
 ) ActionResult {
 	ar := ActionResult{
 		ResourceName: action.ResourceName,
 		Op:           action.Op,
 	}
+
+	mu := stateMutex(clusterState)
+	mu.Lock()
+	defer mu.Unlock()
 
 	rs := clusterState.ResourceByName(action.ResourceName)
 	node, err := e.nodeForAction(action, rs)
@@ -295,97 +333,193 @@ func (e *PlanExecutor) executeAction(
 
 	switch action.Op {
 	case InfraOpCreate:
-		if rs != nil {
-			rs.Transition(model.ResStatusCreating)
+		// Duplicate/concurrent submissions may observe an already-created
+		// resource. Treat that as success instead of issuing a second create
+		// or forcing an invalid state transition.
+		if rs != nil && rs.ProviderID != "" &&
+			(rs.Status == model.ResStatusActive || rs.Status == model.ResStatusCreating) {
+			ar.ProviderID = rs.ProviderID
+			e.recordSuccess(rs, action, opCtx)
+			ar.Success = true
+			return ar
+		}
+		if rs != nil && rs.Status == model.ResStatusDestroyed {
+			rs.Status = model.ResStatusPending
+		}
+		if !e.transition(rs, model.ResStatusCreating, &ar) {
+			return ar
 		}
 		id, err := e.controller.Create(ctx, node)
 		if err != nil {
-			ar.Error = err.Error()
-			if rs != nil {
-				rs.Transition(model.ResStatusFailed)
-			}
-			return ar
+			return e.failAction(rs, ar, err)
 		}
 		ar.ProviderID = id
-		ar.Success = true
 		if rs != nil {
 			rs.SetProviderID(id)
-			rs.Transition(model.ResStatusActive)
 		}
+		if err := e.startIfNeeded(ctx, node, action); err != nil {
+			return e.failAction(rs, ar, err)
+		}
+		if !e.transition(rs, model.ResStatusActive, &ar) {
+			return ar
+		}
+		e.recordSuccess(rs, action, opCtx)
+		ar.Success = true
 
 	case InfraOpUpdate:
-		if rs != nil && rs.Status == model.ResStatusActive {
-			rs.Transition(model.ResStatusUpdating)
-		} else if rs != nil && rs.Status == model.ResStatusDrifted {
-			rs.Transition(model.ResStatusUpdating)
-		}
-		node.Status = compute.Created
-		err := e.controller.Remove(ctx, node)
-		if err != nil {
-			ar.Error = fmt.Sprintf("remove for update: %v", err)
-			if rs != nil {
-				rs.Transition(model.ResStatusFailed)
+		if rs != nil {
+			if err := rs.Transition(model.ResStatusUpdating); err != nil {
+				ar.Error = err.Error()
+				return ar
 			}
-			return ar
 		}
-		node.Status = compute.Ready
+		if err := e.removeForUpdate(ctx, node, rs); err != nil {
+			return e.failAction(rs, ar, err)
+		}
 		id, err := e.controller.Create(ctx, node)
 		if err != nil {
-			ar.Error = fmt.Sprintf("recreate for update: %v", err)
-			if rs != nil {
-				rs.Transition(model.ResStatusFailed)
-			}
-			return ar
+			return e.failAction(rs, ar, fmt.Errorf("recreate for update: %w", err))
 		}
 		ar.ProviderID = id
-		ar.Success = true
 		if rs != nil {
 			rs.SetProviderID(id)
-			rs.Transition(model.ResStatusActive)
 		}
+		if err := e.startIfNeeded(ctx, node, action); err != nil {
+			return e.failAction(rs, ar, err)
+		}
+		if !e.transition(rs, model.ResStatusActive, &ar) {
+			return ar
+		}
+		e.recordSuccess(rs, action, opCtx)
+		ar.Success = true
 
 	case InfraOpReplace:
-		if rs != nil && (rs.Status == model.ResStatusFailed) {
-			rs.Transition(model.ResStatusCreating)
+		if rs != nil && rs.Status != model.ResStatusFailed {
+			ar.Error = fmt.Sprintf("replace requires failed resource, got %s", rs.Status)
+			return ar
+		}
+		// Remove any provider resource left behind by the failed attempt
+		// before creating the replacement.
+		if rs != nil && rs.ProviderID != "" {
+			node.Id = rs.ProviderID
+			node.Status = compute.Created
+			if err := e.controller.Remove(ctx, node); err != nil {
+				return e.failAction(rs, ar, fmt.Errorf("remove for replace: %w", err))
+			}
+			node.Id = ""
+			rs.ProviderID = ""
+		}
+		if !e.transition(rs, model.ResStatusCreating, &ar) {
+			return ar
 		}
 		id, err := e.controller.Create(ctx, node)
 		if err != nil {
-			ar.Error = err.Error()
-			if rs != nil {
-				rs.Transition(model.ResStatusFailed)
-			}
-			return ar
+			return e.failAction(rs, ar, err)
 		}
 		ar.ProviderID = id
-		ar.Success = true
 		if rs != nil {
 			rs.SetProviderID(id)
-			rs.Transition(model.ResStatusActive)
 		}
-
-	case InfraOpDelete:
-		if rs != nil {
-			rs.Transition(model.ResStatusDestroying)
+		if err := e.startIfNeeded(ctx, node, action); err != nil {
+			return e.failAction(rs, ar, err)
 		}
-		node.Status = compute.Created
-		err := e.controller.Remove(ctx, node)
-		if err != nil {
-			ar.Error = err.Error()
-			if rs != nil {
-				rs.Transition(model.ResStatusFailed)
-			}
+		if !e.transition(rs, model.ResStatusActive, &ar) {
 			return ar
 		}
+		e.recordSuccess(rs, action, opCtx)
 		ar.Success = true
-		if rs != nil {
-			rs.Transition(model.ResStatusDestroyed)
+
+	case InfraOpDelete:
+		if !e.transition(rs, model.ResStatusDestroying, &ar) {
+			if rs != nil {
+				return ar
+			}
 		}
+		node.Status = compute.Created
+		if err := e.controller.Remove(ctx, node); err != nil {
+			return e.failAction(rs, ar, err)
+		}
+		if rs != nil {
+			if !e.transition(rs, model.ResStatusDestroyed, &ar) {
+				return ar
+			}
+		}
+		e.recordSuccess(rs, action, opCtx)
+		ar.Success = true
 
 	case InfraOpNoop, InfraOpUnknown:
 		ar.Success = true
 	}
 
 	return ar
+}
+
+func (e *PlanExecutor) transition(rs *model.ResourceState, to model.ResourceStatus, ar *ActionResult) bool {
+	if rs == nil {
+		return true
+	}
+	if err := rs.Transition(to); err != nil {
+		ar.Error = err.Error()
+		return false
+	}
+	return true
+}
+
+func (e *PlanExecutor) failAction(rs *model.ResourceState, ar ActionResult, err error) ActionResult {
+	ar.Error = err.Error()
+	if rs != nil {
+		_ = rs.Transition(model.ResStatusFailed)
+	}
+	return ar
+}
+
+func (e *PlanExecutor) startIfNeeded(ctx context.Context, node *compute.Node, action InfraAction) error {
+	if !action.ResourceType.IsStartable() {
+		return nil
+	}
+	node.Status = compute.Created
+	if err := e.controller.Start(ctx, node); err != nil {
+		return fmt.Errorf("start %s: %w", action.ResourceName, err)
+	}
+	return nil
+}
+
+func (e *PlanExecutor) removeForUpdate(ctx context.Context, node *compute.Node, rs *model.ResourceState) error {
+	if rs != nil && rs.Status == model.ResStatusUpdating {
+		node.Status = compute.Created
+	}
+	if err := e.controller.Remove(ctx, node); err != nil {
+		return fmt.Errorf("remove for update: %w", err)
+	}
+	node.Status = compute.Ready
+	return nil
+}
+
+func (e *PlanExecutor) recordSuccess(rs *model.ResourceState, action InfraAction, opCtx *operationContext) {
+	if rs == nil {
+		return
+	}
+	if action.DesiredRev != "" {
+		rs.DesiredRev = action.DesiredRev
+	}
+	if opCtx != nil && opCtx.id != "" {
+		rs.RecordOperation(opCtx.id, opCtx.opType, opCtx.revision)
+	}
+}
+
+func ensureResourceForAction(state *model.ClusterResourceState, action InfraAction, revision string) {
+	if state == nil || action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
+		return
+	}
+	mu := stateMutex(state)
+	mu.Lock()
+	defer mu.Unlock()
+	if state.ResourceByName(action.ResourceName) != nil {
+		return
+	}
+	rs := model.NewResourceState(action.ResourceID, action.Provider, action.ResourceType, revision)
+	rs.DependsOn = append([]string(nil), action.DependsOn...)
+	state.UpsertResource(*rs)
 }
 
 // nodeForAction builds the provider-facing node from the desired resource

@@ -479,6 +479,16 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 		return nil
 	}
 
+	// Ensure every desired resource is tracked before execution so the
+	// executor can persist provider IDs and operation metadata.
+	for _, dr := range desired.Resources {
+		if cs.state.ResourceByName(dr.ID.Key()) == nil {
+			rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
+			rs.DependsOn = append([]string(nil), dr.DependsOn...)
+			cs.state.UpsertResource(*rs)
+		}
+	}
+
 	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
 
 	// Update desired state and config to reflect the new target
@@ -486,15 +496,6 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 	cs.conf = &model.HCluster{
 		Name:     desired.ClusterName,
 		Services: desired.ToHServices(),
-	}
-
-	// Add new resources to state tracking
-	for _, dr := range desired.Resources {
-		if cs.state.ResourceByName(dr.ID.Key()) == nil {
-			rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
-			rs.DependsOn = append([]string(nil), dr.DependsOn...)
-			cs.state.UpsertResource(*rs)
-		}
 	}
 
 	// Register successfully created resources

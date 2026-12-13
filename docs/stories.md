@@ -15,9 +15,9 @@ The earlier work is not discarded. Existing code may be reused, repaired, or rep
 Verified against the working tree on 2026-12-13:
 
 - `make`, `make build`, `make unit`, `make race`, `go vet ./...`, and `make integration-compile` pass. The four previously failing core tests now pass.
-- Docker lifecycle integration still requires executor lifecycle/state work in HELIOS-204 and the release verification in HELIOS-231; it is not part of the unit baseline.
+- Docker lifecycle integration still requires the release verification in HELIOS-231; it is not part of the unit baseline.
 - `pkg/provider/docker` adapts the existing Docker controller to `infra.Provider`, and `pkg/provider.NewDefaultRegistry` registers it for CLI and leader construction. Executor configuration/state gaps remain.
-- The executor still does not start created resources and does not update desired revisions/operation metadata after execution.
+- The executor now starts startable resources and updates provider IDs, desired revisions, and operation metadata; durable persistence of that state is still covered by HELIOS-220.
 - Desired revisions, provider IDs, resource state, and operation history are not consistently persisted.
 - Raft operation records, idempotency, per-cluster serialization, fencing, recovery, and retry policy exist largely as unconnected libraries.
 - Normal leaders do not hydrate their configuration and resource state before serving plans or mutations.
@@ -51,7 +51,7 @@ A story is complete only when:
 | HELIOS-201 | Provide and register a production Docker provider | P0 | HELIOS-200 | Done — 2026-12-13 |
 | HELIOS-202 | Establish canonical scoped resource identity | P0 | — | Done — 2026-12-13 |
 | HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Done — 2026-12-13 |
-| HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Not started |
+| HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Done — 2026-12-13 |
 | HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Not started |
 | HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Not started |
 | HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Not started |
@@ -242,16 +242,34 @@ Define and enforce the complete per-resource lifecycle in `PlanExecutor`, includ
 
 ### Acceptance criteria
 
-- [ ] Newly created startable resources are started before being marked active.
-- [ ] Create/destroy-only resources are never sent start or stop operations.
-- [ ] Desired resources are inserted into cluster resource state before execution begins.
-- [ ] Provider IDs are recorded as soon as create succeeds.
-- [ ] Successful actions update `DesiredRev`, `LastOperation`, status, and timestamps.
-- [ ] Invalid state transitions are returned as errors rather than ignored.
-- [ ] Delete removes or terminalizes state only after provider success.
-- [ ] Update and replace have explicit resource-specific semantics and do not leave the old provider resource orphaned.
-- [ ] A second plan after a successful apply is a no-op.
-- [ ] Tests assert provider call order, full state transitions, provider IDs, revision advancement, and partial failures.
+### Completed
+
+The executor now executes the complete lifecycle for startable resources: create → start → active. Create/destroy-only resources skip start/stop. Resource state transitions are checked and surfaced as errors instead of silently ignored. New resources are inserted into cluster state before execution, so provider IDs, desired revisions, and last-operation metadata are recorded as each action succeeds.
+
+`PlanExecutor` and `InfraPlanner` share bounded lock striping for `ClusterResourceState` so planning and execution can safely run concurrently without an unbounded lock registry. Successful applies now re-plan as no-ops. OperationExecutor passes operation identity into executor updates and ensures resource state exists before task execution.
+
+### Acceptance criteria
+
+- [x] Newly created startable resources are started before being marked active.
+- [x] Create/destroy-only resources are never sent start or stop operations.
+- [x] Desired resources are inserted into cluster resource state before execution begins.
+- [x] Provider IDs are recorded as soon as create succeeds.
+- [x] Successful actions update `DesiredRev`, `LastOperation`, status, and timestamps.
+- [x] Invalid state transitions are returned as errors rather than ignored.
+- [x] Delete removes or terminalizes state only after provider success.
+- [x] Update and replace have explicit resource-specific semantics and do not leave the old provider resource orphaned.
+- [x] A second plan after a successful apply is a no-op.
+- [x] Tests assert provider call order, full state transitions, provider IDs, revision advancement, and partial failures.
+
+### Verification
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 

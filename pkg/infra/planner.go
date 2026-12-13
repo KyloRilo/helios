@@ -152,6 +152,10 @@ func (ip *InfraPlanner) Plan(
 		DesiredRev:  desired.Revision,
 	}
 
+	mu := stateMutex(current)
+	mu.Lock()
+	defer mu.Unlock()
+
 	currentMap := make(map[string]*model.ResourceState)
 	if current != nil {
 		currentMap = current.ResourceMap()

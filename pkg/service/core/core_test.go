@@ -518,3 +518,50 @@ func TestHealthMonitorWarningStatusTriggersRestart(t *testing.T) {
 		t.Error("expected warning status to trigger restart")
 	}
 }
+
+func TestApplyPlanReplanIsNoop(t *testing.T) {
+	tp := newTestProvider()
+	svc := initCreatedCluster(t, tp)
+
+	desired := desiredFromCluster(&model.HCluster{
+		Name: "test-cluster",
+		Services: []model.HService{
+			{Name: "db", Image: "postgres"},
+			{Name: "api", Image: "myapp:latest", DependsOn: []string{"db"}},
+			{Name: "web", Image: "nginx", DependsOn: []string{"api"}},
+		},
+	})
+
+	plan, err := svc.PlanUpdate(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyPlan(t.Context(), plan, desired); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	webRS := svc.ResourceState().ResourceByName("web")
+	if webRS == nil {
+		t.Fatal("expected web resource state")
+	}
+	if webRS.Status != model.ResStatusActive {
+		t.Fatalf("web status = %s", webRS.Status)
+	}
+	if webRS.ProviderID == "" {
+		t.Fatal("expected web provider ID")
+	}
+	if webRS.DesiredRev != desired.Revision {
+		t.Fatalf("desired revision = %q, want %q", webRS.DesiredRev, desired.Revision)
+	}
+	if webRS.LastOperation == nil || webRS.LastOperation.OperationID == "" {
+		t.Fatalf("last operation not recorded: %#v", webRS.LastOperation)
+	}
+
+	replan, err := svc.PlanUpdate(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replan.HasChanges() {
+		t.Fatalf("expected no-op replan, got %#v", replan.Actions)
+	}
+}
