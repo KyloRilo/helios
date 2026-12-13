@@ -1,0 +1,45 @@
+name: Backlog issues
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'docs/backlog/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+# Queue rather than cancel: interrupting issue creation can leave a partially
+# applied batch. The next run remains safe because story IDs are idempotent.
+concurrency:
+  group: backlog-issue-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Synchronize all backlog batches
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKLOG_ASSIGNEE: KyloRilo
+        run: python3 scripts/backlog/sync_issues.py --all
+
+      - name: Synchronize changed backlog batches
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKLOG_ASSIGNEE: KyloRilo
+        shell: bash
+        run: |
+          # Reconcile every batch. GitHub keeps only one pending run per
+          # concurrency group, so a per-push diff can drop an earlier batch.
+          python3 scripts/backlog/sync_issues.py --all

@@ -84,6 +84,7 @@ A story is complete only when:
 ## HELIOS-200: Restore a truthful build and test baseline
 
 **Priority:** P0  
+**Issue type:** Task
 **Type:** Build / Test
 
 ### Current gap
@@ -121,6 +122,7 @@ go vet ./...               PASS
 ## HELIOS-201: Provide and register a production Docker provider
 
 **Priority:** P0  
+**Issue type:** Feature
 **Type:** Provider / Composition
 
 ### Current gap
@@ -156,6 +158,7 @@ HELIOS_DOCKER_TESTS=1 go test ./pkg/provider/docker -run TestProviderDockerLifec
 ## HELIOS-202: Establish canonical scoped resource identity
 
 **Priority:** P0  
+**Issue type:** Task
 **Type:** Domain model / State
 
 ### Current gap
@@ -193,6 +196,7 @@ go vet ./...               PASS
 ## HELIOS-203: Preserve complete desired resources through planning and execution
 
 **Priority:** P0  
+**Issue type:** Bug
 **Type:** Planning / Execution
 
 ### Current gap
@@ -230,6 +234,7 @@ go vet ./...               PASS
 ## HELIOS-204: Correct executor lifecycle and resource-state updates
 
 **Priority:** P0  
+**Issue type:** Bug
 **Type:** Execution / State
 
 ### Current gap
@@ -276,6 +281,7 @@ go vet ./...               PASS
 ## HELIOS-205: Make resource revisions complete and canonical
 
 **Priority:** P1  
+**Issue type:** Bug
 **Type:** Planning / Identity
 
 ### Current gap
@@ -315,6 +321,7 @@ go vet ./...               PASS
 ## HELIOS-206: Repair service expansion and resource references
 
 **Priority:** P1  
+**Issue type:** Bug
 **Type:** Expansion / Providers
 
 ### Completed
@@ -352,6 +359,7 @@ git diff --check           PASS
 ## HELIOS-207: Make plan and apply errors explicit
 
 **Priority:** P0  
+**Issue type:** Bug
 **Type:** API / CLI
 
 ### Current gap
@@ -374,6 +382,7 @@ Leader planning errors are encoded only in `PlanUpdateResponse.Summary` while `H
 ## HELIOS-210: Wire durable operation coordination through Raft
 
 **Priority:** P0  
+**Issue type:** Feature
 **Type:** Distributed systems / Operations
 
 ### Current gap
@@ -401,6 +410,7 @@ Introduce a coordinator through which every apply, destroy, recovery, and correc
 ## HELIOS-211: Fix Raft FSM isolation, snapshot, and restore safety
 
 **Priority:** P0  
+**Issue type:** Bug
 **Type:** Raft / Concurrency
 
 ### Current gap
@@ -422,6 +432,7 @@ FSM read methods and snapshots shallow-copy `model.Operation`, leaving `Tasks` a
 ## HELIOS-212: Implement usable leader recovery
 
 **Priority:** P0  
+**Issue type:** Feature
 **Type:** Recovery / Leadership
 
 ### Current gap
@@ -445,6 +456,7 @@ Recovery has no production implementation of its store/writer interfaces, is nev
 ## HELIOS-213: Enforce worker fencing and coordinator loss semantics
 
 **Priority:** P0  
+**Issue type:** Bug
 **Type:** Worker / Security
 
 ### Current gap
@@ -466,6 +478,7 @@ Recovery has no production implementation of its store/writer interfaces, is nev
 ## HELIOS-214: Wire timeout, retry, and intervention policies
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** Reliability
 
 ### Current gap
@@ -490,6 +503,7 @@ Retry and timeout policies exist as helpers but are not used by the executor or 
 ## HELIOS-220: Correct Consul state persistence semantics
 
 **Priority:** P0  
+**Issue type:** Bug
 **Type:** Persistence / Consul
 
 ### Current gap
@@ -512,6 +526,7 @@ Single-resource creation has a read-then-put race. Desired revision/current writ
 ## HELIOS-221: Hydrate leader state before serving requests
 
 **Priority:** P0  
+**Issue type:** Task
 **Type:** Leader / Recovery
 
 ### Current gap
@@ -532,6 +547,7 @@ Normal leaders construct Core with no cluster config and do not load desired or 
 ## HELIOS-222: Run reconciliation safely as a leader-owned workflow
 
 **Priority:** P0  
+**Issue type:** Task
 **Type:** Reconciliation / Concurrency
 
 ### Current gap
@@ -555,6 +571,7 @@ Reconciliation runs only as a one-shot call during `CreateCluster`. There is no 
 ## HELIOS-223: Remove secrets from durable state and diagnostics
 
 **Priority:** P0  
+**Issue type:** Bug
 **Type:** Security
 
 ### Current gap
@@ -575,6 +592,7 @@ Literal environment values are copied into desired state and retained in Consul 
 ## HELIOS-224: Make Consul migration and rollback safe
 
 **Priority:** P1  
+**Issue type:** Bug
 **Type:** Migration / Operations
 
 ### Current gap
@@ -599,6 +617,7 @@ Migration writes resources and a global version non-atomically, marks a global v
 ## HELIOS-230: Harden construct and graph edge cases
 
 **Priority:** P1  
+**Issue type:** Bug
 **Type:** Constructs / Graph / API quality
 
 ### Current gap
@@ -623,6 +642,7 @@ Several edge-case defects remain outside the critical integration path: construc
 ## HELIOS-231: Add end-to-end and failure-injection verification
 
 **Priority:** P0  
+**Issue type:** Task
 **Type:** Testing / Release gate
 
 ### Current gap
@@ -661,6 +681,7 @@ The initial reference stack remains OpenTelemetry Collector, Prometheus, Grafana
 ## HELIOS-240: Define the observability architecture and telemetry identity
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** Architecture / Telemetry model
 
 ### Current gap
@@ -695,6 +716,7 @@ The canonical attribute set should include, where available:
 ## HELIOS-241: Manage the OpenTelemetry Collector lifecycle
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** Observability infrastructure
 
 ### Current gap
@@ -724,6 +746,7 @@ Represent the collector as desired observability infrastructure and manage it th
 ## HELIOS-242: Configure telemetry backends and the reference stack
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** Backend integration / Security
 
 ### Current gap
@@ -752,6 +775,7 @@ Add backend configuration for Prometheus metrics, Loki logs, Tempo traces, and G
 ## HELIOS-243: Implement metrics and health telemetry
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** Metrics / Health
 
 ### Current gap
@@ -780,6 +804,7 @@ Standardize Helios control-plane, worker, provider, reconciliation, operation, c
 ## HELIOS-244: Implement centralized logging
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** Logging / Workload telemetry
 
 ### Current gap
@@ -809,6 +834,7 @@ Collect stdout/stderr from managed workloads through the Docker provider or a pr
 ## HELIOS-245: Implement tracing and telemetry correlation
 
 **Priority:** P2  
+**Issue type:** Feature
 **Type:** Tracing / Correlation
 
 ### Current gap
@@ -837,6 +863,7 @@ Enable OTLP trace ingestion across workers, support W3C Trace Context propagatio
 ## HELIOS-246: Expose unified operational views and queries
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** CLI / API / Dashboards
 
 ### Current gap
@@ -865,6 +892,7 @@ Extend existing CLI/proto conventions rather than creating a separate telemetry 
 ## HELIOS-247: Add declarative observability configuration
 
 **Priority:** P1  
+**Issue type:** Feature
 **Type:** HCL / Desired state / Secrets
 
 ### Current gap
@@ -928,6 +956,7 @@ cluster "production" {
 ## HELIOS-248: Verify the observability vertical slice
 
 **Priority:** P1  
+**Issue type:** Task
 **Type:** Integration / Product validation
 
 ### Current gap
