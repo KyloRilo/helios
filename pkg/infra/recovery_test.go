@@ -31,9 +31,9 @@ func (s *mockOpStore) CurrentFencingToken(clusterName string) uint64 {
 }
 
 type mockOpWriter struct {
-	updates    []opUpdate
-	cleared    []opClear
-	activated  []opActivate
+	updates   []opUpdate
+	cleared   []opClear
+	activated []opActivate
 }
 
 type opUpdate struct {

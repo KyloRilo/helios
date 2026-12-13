@@ -1,40 +1,54 @@
+.PHONY: default build unit race integration-compile integration fmt-check tidy-check check cli up down validate ui
 
-
+# Default target: build and run unit tests.
 default: build unit
 
-build:
+# Verify-only targets never rewrite source or module files.
+fmt-check:
+	@files=$$(gofmt -l .); \
+	if [ -n "$$files" ]; then \
+		echo "gofmt required:"; \
+		echo "$$files"; \
+		exit 1; \
+	fi
+
+tidy-check:
+	go mod tidy -diff
+
+check: fmt-check tidy-check
+
+build: check
 	go build ./...
 
-unit:
+unit: build
 	go test ./pkg/... ./cmd/...
 
-race:
+race: build
 	go test -race ./pkg/... ./cmd/...
 
-integration-compile:
+integration-compile: build
 	go test -run '^$$' ./test/integration/...
+
+integration: build integration-compile
+	go test -v ./test/integration/... -timeout 600s
 
 gen-proto:
 	protoc --go_out=. --go_opt=paths=source_relative \
     --go-grpc_out=. --go-grpc_opt=paths=source_relative \
     pkg/api/proto/*.proto
 
-integration:
-	go test -v ./test/integration/... -timeout 600s
-
-cli:
+cli: build
 	go build -o bin/helios/helios ./cmd/cli/
 
-up:
+up: build
 	go run ./cmd/cli/ up bin/helios/local-dev.cluster.hcl
 
-down:
+down: build
 	go run ./cmd/cli/ down bin/helios/local-dev.cluster.hcl
 
-validate:
+validate: build
 	go run ./cmd/cli/ validate bin/helios/local-dev.cluster.hcl
 
 ui: export HELIOS_CONFIG_FILE = ./bin/helios/local.cluster.hcl
 ui: unit
 	go run ./cmd/ui/
-

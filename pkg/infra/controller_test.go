@@ -18,8 +18,8 @@ type testProvider struct {
 	removeErr error
 }
 
-func (p *testProvider) Name() string                              { return p.name }
-func (p *testProvider) SupportedTypes() []compute.ResourceType    { return p.types }
+func (p *testProvider) Name() string                           { return p.name }
+func (p *testProvider) SupportedTypes() []compute.ResourceType { return p.types }
 func (p *testProvider) Capabilities() []ResourceCapability {
 	caps := make([]ResourceCapability, len(p.types))
 	for i, t := range p.types {

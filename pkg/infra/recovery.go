@@ -13,10 +13,10 @@ import (
 type RecoveryAction string
 
 const (
-	RecoveryResume      RecoveryAction = "resume"
-	RecoverySupersede   RecoveryAction = "supersede"
-	RecoveryIntervene   RecoveryAction = "needs_intervention"
-	RecoveryNoop        RecoveryAction = "noop"
+	RecoveryResume    RecoveryAction = "resume"
+	RecoverySupersede RecoveryAction = "supersede"
+	RecoveryIntervene RecoveryAction = "needs_intervention"
+	RecoveryNoop      RecoveryAction = "noop"
 )
 
 // RecoveryDecision records the outcome for a single recovered operation.
@@ -73,8 +73,8 @@ func WithRecoveryTimeout(d time.Duration) RecoveryOption {
 // state for uncertain tasks, and decides whether to resume, supersede, or
 // escalate each operation.
 type OperationRecovery struct {
-	store    OperationStore
-	writer   OperationWriter
+	store       OperationStore
+	writer      OperationWriter
 	stateLoader model.ResourceStateStore
 	observer    *ClusterObserver
 	timeout     time.Duration

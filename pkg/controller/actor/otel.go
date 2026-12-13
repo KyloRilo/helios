@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"net/http"
 
-	bridgeOT "go.opentelemetry.io/otel/bridge/opentracing"
 	"go.opentelemetry.io/otel"
+	bridgeOT "go.opentelemetry.io/otel/bridge/opentracing"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	promExporter "go.opentelemetry.io/otel/exporters/prometheus"
