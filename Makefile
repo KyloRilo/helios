@@ -1,4 +1,6 @@
-.PHONY: default build unit race integration-compile integration fmt-check tidy-check check cli up down validate ui
+.PHONY: default build unit race integration-compile integration fmt-check tidy-check check test-makefile cli up down validate ui
+
+CLI_BIN := bin/helios/helios
 
 # Default target: build and run unit tests.
 default: build unit
@@ -32,13 +34,18 @@ integration-compile: build
 integration: build integration-compile
 	go test -v ./test/integration/... -timeout 600s
 
+test-makefile:
+	./scripts/test-makefile.sh
+
 gen-proto:
 	protoc --go_out=. --go_opt=paths=source_relative \
     --go-grpc_out=. --go-grpc_opt=paths=source_relative \
     pkg/api/proto/*.proto
 
-cli: build
-	go build -o bin/helios/helios ./cmd/cli/
+$(CLI_BIN): build
+	go build -o $@ ./cmd/cli/
+
+cli: $(CLI_BIN)
 
 up: build
 	go run ./cmd/cli/ up bin/helios/local-dev.cluster.hcl

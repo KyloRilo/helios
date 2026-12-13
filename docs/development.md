@@ -22,8 +22,11 @@ make tidy-check
 # Run both hygiene checks
 make check
 
-# Build CLI binary to bin/helios/helios
+# Build CLI binary to bin/helios/helios (rebuilds when sources change)
 make cli
+
+# Validate Makefile prerequisites without building or running tests
+make test-makefile
 
 # Run TUI (sets HELIOS_CONFIG_FILE, builds, then runs cmd/ui/)
 make ui
@@ -35,8 +38,15 @@ make gen-proto
 `fmt-check` and `tidy-check` are **verify-only**: they fail when `gofmt` or
 `go mod tidy` would change files, and never rewrite the working tree. `build`
 depends on both checks, so `make`, `make unit`, `make race`, and the
-integration targets all inherit the same prerequisites. `gen-proto` is the only
-Make target that intentionally mutates generated source.
+integration targets all inherit the same prerequisites. `test-makefile` uses
+`make -n` to verify target ordering and confirms hygiene checks do not alter
+`go.mod` or `go.sum`. `gen-proto` is the only Make target that intentionally
+mutates generated source; keep it out of read-only CI paths.
+
+Parallel `make -j` is safe for independent targets that do not share output
+artifacts, such as `fmt-check` and `tidy-check`. Serialize targets that write
+the same artifact (`cli` writes `bin/helios/helios`) or share Docker resources
+(`integration`).
 
 ## Test Commands
 
