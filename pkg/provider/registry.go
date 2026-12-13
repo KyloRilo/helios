@@ -28,7 +28,7 @@ func NewRegistry(providers ...infra.Provider) (*infra.Registry, error) {
 // requiring a live Docker daemon.
 type RegistryFactory func(ctx context.Context) (*infra.Registry, error)
 
-const sensitiveKeyPattern = `(?:secret[_-]?access[_-]?key|client[_-]?secret|secret|token|password|passwd|api[_-]?key|access[_-]?key(?:[_-]?id)?|session[_-]?token)`
+const sensitiveKeyPattern = `(?:[a-z0-9]+[_-])*(?:secret[_-]?access[_-]?key|client[_-]?secret|secret|token|password|passwd|api[_-]?key|access[_-]?key(?:[_-]?id)?|session[_-]?token)`
 
 var (
 	secretPattern                = regexp.MustCompile(`(?i)(` + sensitiveKeyPattern + `)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)

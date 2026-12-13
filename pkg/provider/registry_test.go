@@ -41,6 +41,9 @@ func TestNewRegistryFromFactoryRedactsSecretsFromMessage(t *testing.T) {
 		{name: "json single quoted", input: `{'token':'json token'}`, secret: "json token"},
 		{name: "json aws access key", input: `{"aws_access_key_id":"AKIA1234567890ABCDEF"}`, secret: "AKIA1234567890ABCDEF"},
 		{name: "json secret access key", input: `{"secret_access_key":"json aws secret"}`, secret: "json aws secret"},
+		{name: "json aws secret access key", input: `{"aws_secret_access_key":"json aws secret"}`, secret: "json aws secret"},
+		{name: "json aws session token", input: `{"aws_session_token":"json aws token"}`, secret: "json aws token"},
+		{name: "json gcp api key", input: `{"gcp_api_key":"json gcp key"}`, secret: "json gcp key"},
 	}
 
 	for _, tc := range cases {
