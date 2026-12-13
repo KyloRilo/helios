@@ -1,0 +1,59 @@
+name: Backlog issues
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'docs/backlog/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: backlog-issue-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Synchronize all backlog batches
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKLOG_ASSIGNEE: KyloRilo
+        run: python3 scripts/backlog/sync_issues.py --all
+
+      - name: Synchronize changed backlog batches
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BACKLOG_ASSIGNEE: KyloRilo
+        shell: bash
+        run: |
+          before="${{ github.event.before }}"
+          if [[ -z "$before" || "$before" =~ ^0+$ ]]; then
+            changed=$(git diff-tree --no-commit-id --name-only -r --diff-filter=AMR "${{ github.sha }}" -- docs/backlog)
+          else
+            changed=$(git diff --name-only --diff-filter=AMR "$before" "${{ github.sha }}" -- docs/backlog)
+          fi
+
+          files=()
+          while IFS= read -r file; do
+            if [[ "$file" == *.md && -f "$file" ]]; then
+              files+=("$file")
+            fi
+          done <<< "$changed"
+
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "No added, modified, or renamed backlog batches to synchronize."
+            exit 0
+          fi
+
+          python3 scripts/backlog/sync_issues.py "${files[@]}"

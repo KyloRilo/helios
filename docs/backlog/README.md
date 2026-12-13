@@ -1,0 +1,45 @@
+# Backlog Batches
+
+Backlog batches are reviewed documents that become GitHub issues after they merge to `master`.
+
+## Batch format
+
+- Store each batch as `YYYY-MM-DD-short-description.md` in this directory.
+- Keep one canonical `HELIOS-###` identity per story.
+- Include a completion tracker row with `Story`, `Title`, `Priority`, `Depends on`, and `Status` columns.
+- Define stories with `## HELIOS-###: Story title` headings.
+- Group stories under `# Phase N — Phase title` headings.
+- Include `**Priority:** P0`, `P1`, or `P2` in each story and keep it consistent with the tracker.
+- Keep acceptance criteria in the story section; the complete section becomes the issue body.
+
+## Review and ingestion
+
+1. Create a branch named `backlog/<batch-name>` and add or update one batch file.
+2. Cross-reference the proposed stories against `docs/backlog/`, open and closed GitHub issues, existing implementation, and the architecture/design docs.
+3. Open a pull request labeled `backlog` and `P0`, `P1`, or `P2` as appropriate. Assign it to the backlog owner.
+4. Review scope, acceptance criteria, dependencies, and cross-references in that pull request. Both the native OpenAI reviewer and the Helios review application review these changes.
+5. Merge the reviewed batch to `master`.
+6. The `Backlog issues` workflow detects changes under `docs/backlog/`, parses the merged batch, and creates one issue per new story.
+
+The workflow never creates duplicate issues for a story ID already present in an issue title or issue-body marker. It assigns new issues to the configured backlog owner and applies `story`, priority, and phase labels. Stories already marked `Done` in the tracker are created closed with the `completed` label.
+
+## Manual recovery
+
+Run the workflow manually from GitHub Actions to synchronize all batches, or run locally:
+
+```bash
+python3 scripts/backlog/sync_issues.py --all --dry-run
+python3 scripts/backlog/sync_issues.py --all
+python3 scripts/backlog/sync_issues.py docs/backlog/2026-12-13-execution-foundations.md
+```
+
+## Review application contract
+
+Generated issues contain these markers:
+
+```text
+<!-- helios-story-id: HELIOS-### -->
+<!-- helios-backlog-source: docs/backlog/<batch>.md -->
+```
+
+Backlog pull requests are identified by changes under `docs/backlog/` and the `backlog` label. The Helios review application can use that boundary to perform story-to-backlog and story-to-implementation cross-reference checks before merge. Until that automation is connected, those checks remain part of manual review.

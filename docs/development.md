@@ -7,11 +7,8 @@ Technical reference for building, testing, and CI workflows.
 ## Build Commands
 
 ```bash
-# Build everything and run unit tests
+# Build everything (tidy, build, run unit tests)
 make
-
-# Build only
-make build
 
 # Build CLI binary to bin/helios/helios
 make cli
@@ -26,23 +23,16 @@ make gen-proto
 ## Test Commands
 
 ```bash
-# Unit tests (no Docker required)
-make unit
-
-# Unit tests with the race detector
-make race
-
-# Compile Docker integration tests without running them
-make integration-compile
+# Run unit tests only (no Docker required — tests use stub controllers)
+go test -v ./pkg/...
 
 # Run a single test
 go test -v -run TestCreateNodeSuccess ./pkg/controller/compute/
 
-# Run Docker integration tests (requires Docker, 10min timeout)
+# Run integration tests (requires Docker, 10min timeout)
 make integration
 
-# Equivalent to `make unit`
-go test ./pkg/... ./cmd/...
+# Default make target passes -docker-path and -docker-file flags to go test
 ```
 
 ## Testing Patterns
@@ -63,14 +53,6 @@ Tests drive through lifecycle stages (create → start → stop → remove) veri
 
 See `pkg/controller/compute/compute_test.go` for the full pattern.
 
-### Provider Tests
-
-`pkg/provider/docker/provider_test.go` uses a fake legacy compute controller for adapter translation and lifecycle tests. A real Docker lifecycle test is opt-in so the default unit suite does not require a daemon:
-
-```bash
-HELIOS_DOCKER_TESTS=1 go test ./pkg/provider/docker -run TestProviderDockerLifecycle -count=1
-```
-
 ### Service Tests
 
 Similar approach — define small named stub types that embed `CompStub` (which itself embeds `ComputeController` interface) and override individual methods. Tests verify lifecycle success paths and error propagation.
@@ -87,11 +69,34 @@ Standard table-driven tests for config parsing, node construction, graph operati
 
 GitHub Actions (`.github/workflows/ci.yml`):
 
-- **Triggers:** push/PR to `master`, plus manual `workflow_dispatch` for Docker integration
+- **Triggers:** push/PR to `master`
 - **Environment:** Go 1.26.0
-- **Jobs:** `build` → `go build ./...`; `unit` → `go test ./pkg/... ./cmd/...`; `race` → `go test -race ./pkg/... ./cmd/...`; `integration-compile` → compile-only for `./test/integration/...`
-- **Docker integration:** runs only on manual `workflow_dispatch` via `make integration`
-- **Not in CI:** proto generation, linting
+- **Steps:** `go build -v ./...` → `go test -v ./...`
+- **Not in CI:** integration tests, proto generation, linting
+
+### Backlog Issue Synchronization
+
+`.github/workflows/backlog-issues.yml` synchronizes reviewed story batches from `docs/backlog/` into GitHub issues after they merge to `master`. It runs on `docs/backlog/**` changes and supports manual `workflow_dispatch` recovery.
+
+The parser and synchronizer live in `scripts/backlog/sync_issues.py`:
+
+```bash
+# Parse and display stories without contacting GitHub
+python3 scripts/backlog/sync_issues.py --list
+
+# Preview issue creation
+python3 scripts/backlog/sync_issues.py --all --dry-run
+
+# Synchronize all batches (uses the current gh authentication)
+python3 scripts/backlog/sync_issues.py --all
+
+# Synchronize only one batch
+python3 scripts/backlog/sync_issues.py docs/backlog/2026-12-13-execution-foundations.md
+```
+
+New issues are assigned to `KyloRilo` by default and receive `story`, priority, and phase labels. Set `BACKLOG_ASSIGNEE` to override the default owner. Existing story IDs are matched against issue titles and `helios-story-id` markers so reruns do not create duplicates. Stories marked `Done` in the completion tracker are created closed with the `completed` label.
+
+Before merging a backlog batch, manually cross-reference it with `docs/backlog/`, open and closed GitHub issues, existing implementation, and architecture docs. The review contract for future Helios review-app automation is documented in `docs/backlog/README.md`.
 
 ## Config Loading
 
