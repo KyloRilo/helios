@@ -469,8 +469,9 @@ func newCoreService(cluster *model.HCluster, cc *consul.ConsulController) (core.
 		return core.CoreService{}, err
 	}
 	cs := core.NewCoreService(ctx, core.CoreArgs{
-		Conf:     cluster,
-		Registry: registry,
+		Conf:      cluster,
+		Registry:  registry,
+		Expanders: provider.NewDefaultExpanderRegistry(),
 	})
 	if cc != nil {
 		cs.SetRegistrar(&cliRegistrar{ctrl: cc})

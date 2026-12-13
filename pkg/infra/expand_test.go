@@ -397,3 +397,97 @@ func TestDockerExpander_ResourceLimits(t *testing.T) {
 		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
 	}
 }
+
+func TestExpandServices_PreservesProviderAndBuild(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(NewDockerExpander())
+
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "api"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Build: &model.BuildSpec{
+				Context:    "./api",
+				Dockerfile: "Dockerfile",
+				Args:       map[string]string{"GO": "1.26"},
+				Target:     "runtime",
+			},
+			Environment: map[string]string{"A": "B"},
+			Ports:       map[string]string{"8080": "80"},
+			Volumes:     map[string]string{"/data": "/data"},
+			Healthchecks: []model.HealthcheckSpec{{
+				Test:     "curl localhost",
+				Interval: "10s",
+			}},
+			Resources: &model.ResourcesSpec{CPULimit: "1.0", MemoryLimit: "512m"},
+		},
+	}
+
+	expanded, err := ExpandServices(expandDesiredState("prod", resource), reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
+	}
+	r := expanded.Resources[0]
+	if r.Provider != "docker" {
+		t.Errorf("provider = %q, want docker", r.Provider)
+	}
+	if r.Service.Build == nil || r.Service.Build.Context != "./api" ||
+		r.Service.Build.Dockerfile != "Dockerfile" || r.Service.Build.Target != "runtime" {
+		t.Fatalf("build not preserved: %#v", r.Service.Build)
+	}
+	if r.Service.Environment["A"] != "B" || r.Service.Ports["8080"] != "80" ||
+		r.Service.Volumes["/data"] != "/data" {
+		t.Fatalf("service fields not preserved: %#v", r.Service)
+	}
+	if len(r.Service.Healthchecks) != 1 || r.Service.Healthchecks[0].Test != "curl localhost" {
+		t.Fatalf("healthchecks not preserved: %#v", r.Service.Healthchecks)
+	}
+	if r.Service.Resources == nil || r.Service.Resources.CPULimit != "1.0" {
+		t.Fatalf("resources not preserved: %#v", r.Service.Resources)
+	}
+	if _, leaked := r.Properties[ProviderMetadataKey]; leaked {
+		t.Fatal("internal provider metadata should not leak into desired properties")
+	}
+}
+
+func TestExpandServices_AWSProviderPreserved(t *testing.T) {
+	reg := NewExpanderRegistry()
+	reg.Register(&fakeExpander{provider: "aws"})
+
+	state := expandDesiredState("prod", model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "db"},
+		Provider: "aws",
+		Service:  model.ServiceSpec{Image: "ami-123"},
+	})
+
+	expanded, err := ExpandServices(state, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
+	}
+	if expanded.Resources[0].Provider != "aws" {
+		t.Fatalf("provider = %q, want aws", expanded.Resources[0].Provider)
+	}
+}
+
+type fakeExpander struct {
+	provider string
+}
+
+func (f *fakeExpander) Provider() string { return f.provider }
+func (f *fakeExpander) Expand(string, model.DesiredResource) (Construct, error) {
+	c := NewConstruct("child")
+	c.AddResource(&compute.Node{
+		Name:         "res",
+		ResourceType: compute.ResContainer,
+		Properties: map[string]any{
+			ProviderMetadataKey: f.provider,
+		},
+	})
+	return c, nil
+}

@@ -131,7 +131,7 @@ func TestCluster_Synthesize_MergesDependencies(t *testing.T) {
 		if n.Name == "subnet" {
 			found := false
 			for _, d := range n.DependsOn {
-				if d == "vpc" {
+				if d == "vpc" || d == "prod/network/vpc" {
 					found = true
 				}
 			}

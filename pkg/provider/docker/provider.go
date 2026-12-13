@@ -190,6 +190,11 @@ func (p *Provider) Translate(resource model.DesiredResource) (*infra.ResourceTra
 	}
 
 	resource = resource.Clone()
+	for key := range resource.Properties {
+		if key == infra.ProviderMetadataKey || key == "_output_declarations" {
+			delete(resource.Properties, key)
+		}
+	}
 	opts := []compute.NodeOption{
 		compute.WithName(resource.ID.Name),
 		compute.WithScope(resource.ID.Scope),
@@ -223,11 +228,23 @@ func (p *Provider) Translate(resource model.DesiredResource) (*infra.ResourceTra
 	}
 	for _, hc := range resource.Service.Healthchecks {
 		opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
-			Test:        hc.Test,
-			Interval:    hc.Interval,
-			Timeout:     hc.Timeout,
-			Retries:     hc.Retries,
-			StartPeriod: hc.StartPeriod,
+			Name:                   hc.Name,
+			Test:                   hc.Test,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			Args:                   hc.Args,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			Retries:                hc.Retries,
+			StartPeriod:            hc.StartPeriod,
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
 		}))
 		break
 	}

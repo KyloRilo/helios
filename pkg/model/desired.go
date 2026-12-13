@@ -11,12 +11,20 @@ import (
 
 const desiredStateSchemaVersion = 1
 
+type PublicOutput struct {
+	ResourceID ResourceID `json:"resource_id"`
+	OutputKey  string     `json:"output_key"`
+	OutputName string     `json:"output_name,omitempty"`
+}
+
 type DesiredState struct {
-	SchemaVersion int               `json:"schema_version"`
-	ClusterID     string            `json:"cluster_id"`
-	ClusterName   string            `json:"cluster_name"`
-	Revision      string            `json:"revision"`
-	Resources     []DesiredResource `json:"resources"`
+	SchemaVersion int                     `json:"schema_version"`
+	ClusterID     string                  `json:"cluster_id"`
+	ClusterName   string                  `json:"cluster_name"`
+	Revision      string                  `json:"revision"`
+	Resources     []DesiredResource       `json:"resources"`
+	Outputs       map[string]PublicOutput `json:"outputs,omitempty"`
+	Expanded      bool                    `json:"expanded,omitempty"`
 }
 
 type ResourceID struct {
@@ -154,9 +162,13 @@ func NewDesiredState(cluster HCluster) *DesiredState {
 }
 
 func desiredResourceFromService(clusterName string, svc HService) DesiredResource {
+	provider := svc.Provider
+	if provider == "" {
+		provider = "docker"
+	}
 	r := DesiredResource{
 		ID:        ResourceID{Cluster: clusterName, Name: svc.Name},
-		Provider:  "docker",
+		Provider:  provider,
 		DependsOn: svc.DependsOn,
 		Service: ServiceSpec{
 			Image:       svc.Image,
@@ -353,11 +365,23 @@ func (r DesiredResource) ToNode() *compute.Node {
 	}
 	for _, hc := range r.Service.Healthchecks {
 		opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
-			Test:        hc.Test,
-			Interval:    hc.Interval,
-			Timeout:     hc.Timeout,
-			Retries:     hc.Retries,
-			StartPeriod: hc.StartPeriod,
+			Name:                   hc.Name,
+			Test:                   hc.Test,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			Args:                   hc.Args,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			Retries:                hc.Retries,
+			StartPeriod:            hc.StartPeriod,
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
 		}))
 		break
 	}
@@ -451,6 +475,7 @@ func (ds *DesiredState) ToHServices() []HService {
 	for i, r := range ds.Resources {
 		svc := HService{
 			Name:        r.ID.Name,
+			Provider:    r.Provider,
 			Image:       r.Service.Image,
 			Command:     r.Service.Command,
 			Entrypoint:  r.Service.Entrypoint,

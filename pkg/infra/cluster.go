@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 )
 
@@ -89,11 +90,11 @@ func (c *ClusterConstruct) Synthesize() ([]*compute.Node, error) {
 	// Check for name collisions across constructs at the flattened level
 	seen := make(map[string]*compute.Node)
 	for _, n := range allNodes {
-		key := n.Scope + "/" + n.Name
+		key := compute.ResourceKey(n)
 		if existing, ok := seen[key]; ok {
 			c.errors = append(c.errors, fmt.Errorf(
-				"resource name collision: %q and %q both resolve to %s/%s",
-				existing.Name, n.Name, n.Scope, n.Name,
+				"resource name collision: %q and %q both resolve to %s",
+				existing.Name, n.Name, key,
 			))
 		}
 		seen[key] = n
@@ -103,9 +104,29 @@ func (c *ClusterConstruct) Synthesize() ([]*compute.Node, error) {
 		return nil, c.joinErrors()
 	}
 
-	// Validate references and merge dependencies
+	// Validate references and merge dependencies. Construct outputs are
+	// added to the node output index so references to exposed outputs resolve.
 	outputIndex := BuildOutputIndex(allNodes)
-	refErrors := ValidateReferences(allNodes, outputIndex)
+	constructOutputs := make(map[string]ConstructOutput)
+	for _, construct := range c.constructs {
+		for key, output := range CollectOutputs(construct, scope) {
+			constructOutputs[key] = output
+		}
+	}
+	MergeOutputIndex(outputIndex, constructOutputs)
+	publicOutputs := make(map[string]model.PublicOutput)
+	for key, out := range constructOutputs {
+		id := model.ResourceID{Cluster: c.name, Name: out.ResourceName}
+		if i := strings.LastIndex(out.ResourceName, "/"); i >= 0 {
+			id.Scope = out.ResourceName[:i]
+			id.Name = out.ResourceName[i+1:]
+		}
+		public := model.PublicOutput{ResourceID: id, OutputKey: out.OutputKey, OutputName: out.OutputName}
+		alias := strings.TrimPrefix(key, c.name+"/")
+		publicOutputs[alias] = public
+		publicOutputs[key] = public
+	}
+	refErrors := ValidateReferencesWithOutputs(allNodes, outputIndex, publicOutputs)
 	if len(refErrors) > 0 {
 		for _, e := range refErrors {
 			c.errors = append(c.errors, e)

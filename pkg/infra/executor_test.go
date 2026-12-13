@@ -709,3 +709,302 @@ func TestExecutor_PassesFullDesiredResourceToProvider(t *testing.T) {
 		t.Fatal("provider mutations must not alter the planned desired resource")
 	}
 }
+
+type referenceAwareProvider struct {
+	base    *execProvider
+	nodes   []*compute.Node
+	outputs map[string]string
+}
+
+func (p *referenceAwareProvider) Name() string { return p.base.Name() }
+func (p *referenceAwareProvider) SupportedTypes() []compute.ResourceType {
+	return p.base.SupportedTypes()
+}
+func (p *referenceAwareProvider) Supports(rt compute.ResourceType) bool { return p.base.Supports(rt) }
+func (p *referenceAwareProvider) Capabilities() []ResourceCapability {
+	return p.base.Capabilities()
+}
+func (p *referenceAwareProvider) Start(ctx context.Context, n *compute.Node) error {
+	return p.base.Start(ctx, n)
+}
+func (p *referenceAwareProvider) Stop(ctx context.Context, n *compute.Node) error {
+	return p.base.Stop(ctx, n)
+}
+func (p *referenceAwareProvider) Remove(ctx context.Context, n *compute.Node) error {
+	return p.base.Remove(ctx, n)
+}
+func (p *referenceAwareProvider) Inspect(ctx context.Context, n *compute.Node) (*model.ObservedResource, error) {
+	return p.base.Inspect(ctx, n)
+}
+func (p *referenceAwareProvider) List(ctx context.Context, rt compute.ResourceType) ([]*compute.Node, error) {
+	return p.base.List(ctx, rt)
+}
+func (p *referenceAwareProvider) ValidateResource(model.DesiredResource) error { return nil }
+func (p *referenceAwareProvider) Translate(resource model.DesiredResource) (*ResourceTranslation, error) {
+	return &ResourceTranslation{
+		Source:       resource.ID,
+		Provider:     resource.Provider,
+		ResourceType: resource.EffectiveType(),
+		Node: &compute.Node{
+			Name:         resource.ID.Name,
+			Scope:        resource.ID.Scope,
+			ResourceType: resource.EffectiveType(),
+			Properties:   resource.Properties,
+		},
+	}, nil
+}
+func (p *referenceAwareProvider) Create(_ context.Context, n *compute.Node) (string, error) {
+	p.nodes = append(p.nodes, n)
+	if p.outputs != nil {
+		n.Outputs = p.outputs
+	}
+	return "id-" + n.Name, nil
+}
+
+func TestExecutor_ResolvesReferencesFromState(t *testing.T) {
+	prov := &referenceAwareProvider{
+		base: &execProvider{
+			name:  "aws",
+			types: []compute.ResourceType{compute.ResInstance},
+		},
+		outputs: map[string]string{"instance_id": "i-123"},
+	}
+	executor := NewPlanExecutor(newExecRC(prov))
+
+	vpc := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "vpc"}, "aws", compute.ResVPC, "rev1")
+	vpc.Status = model.ResStatusActive
+	vpc.ProviderID = "vpc-123"
+	vpc.Outputs = map[string]string{"vpc_id": "vpc-123"}
+
+	desired := model.DesiredResource{
+		ID:           model.ResourceID{Cluster: "prod", Name: "instance"},
+		Provider:     "aws",
+		ResourceType: compute.ResInstance,
+		Properties: map[string]any{
+			"vpc_id":             ResourceRef{ResourceName: "vpc", OutputKey: "vpc_id", Ref: true},
+			"security_group_ids": []any{ResourceRef{ResourceName: "sg", OutputKey: "group_id", Ref: true}},
+		},
+	}
+	state := &model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			*vpc,
+			{
+				ID:           model.ResourceID{Cluster: "prod", Name: "sg"},
+				Provider:     "aws",
+				ResourceType: compute.ResSecurityGroup,
+				Status:       model.ResStatusActive,
+				ProviderID:   "sg-123",
+				Outputs:      map[string]string{"group_id": "sg-123"},
+			},
+			*model.NewResourceState(desired.ID, "aws", compute.ResInstance, "rev1"),
+		},
+	}
+	plan := &InfraPlan{
+		ClusterName: "prod",
+		DesiredRev:  "rev1",
+		Actions: []InfraAction{{
+			ResourceName: "instance",
+			ResourceID:   desired.ID,
+			Desired:      &desired,
+			ResourceType: compute.ResInstance,
+			Provider:     "aws",
+			Op:           InfraOpCreate,
+		}},
+	}
+
+	result := executor.Execute(context.Background(), plan, state)
+	if result.HasFailures() {
+		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	}
+	if len(prov.nodes) != 1 {
+		t.Fatalf("expected one provider node, got %d", len(prov.nodes))
+	}
+	created := prov.nodes[0]
+	if created.Properties["vpc_id"] != "vpc-123" {
+		t.Fatalf("vpc_id was not resolved: %#v", created.Properties["vpc_id"])
+	}
+	sgIDs := created.Properties["security_group_ids"].([]any)
+	if len(sgIDs) != 1 || sgIDs[0] != "sg-123" {
+		t.Fatalf("security_group_ids not resolved: %#v", sgIDs)
+	}
+}
+
+func TestExpandPlanExecute_DockerServiceFieldsAndOutputs(t *testing.T) {
+	reg := NewExpanderRegistry()
+	if err := reg.Register(NewDockerExpander()); err != nil {
+		t.Fatal(err)
+	}
+	desired := expandDesiredState("prod", model.DesiredResource{
+		ID:        model.ResourceID{Cluster: "prod", Name: "api"},
+		Provider:  "docker",
+		DependsOn: []string{"db"},
+		Service: model.ServiceSpec{
+			Image:       "myapp:v1",
+			Command:     "serve",
+			Entrypoint:  "/entrypoint",
+			WorkingDir:  "/app",
+			User:        "app",
+			Hostname:    "api-host",
+			Restart:     "always",
+			Replicas:    2,
+			EnvFile:     ".env",
+			Ports:       map[string]string{"8080": "80"},
+			Volumes:     map[string]string{"/data": "/mnt"},
+			Environment: map[string]string{"A": "B"},
+			Labels:      map[string]string{"tier": "web"},
+			Expose:      []string{"9090"},
+			Networks:    []string{"frontend"},
+			Healthchecks: []model.HealthcheckSpec{{
+				Name: "http", Test: "curl localhost", Interval: "10s",
+			}},
+			Resources: &model.ResourcesSpec{CPULimit: "1.0", MemoryLimit: "512m"},
+		},
+	})
+
+	expanded, err := ExpandServices(desired, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !expanded.Expanded {
+		t.Fatal("expanded state must be marked to avoid re-expansion")
+	}
+	if _, err := ExpandServices(expanded, reg); err != nil {
+		t.Fatalf("re-expansion should be idempotent: %v", err)
+	}
+
+	execProv := &lifecycleCapturingProvider{
+		providerName: "docker",
+		types:        []compute.ResourceType{compute.ResContainer},
+		created:      make(map[string]*compute.Node),
+	}
+	planner := NewInfraPlanner()
+	plan := planner.Plan(expanded, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+	if len(plan.Actions) != 1 {
+		t.Fatalf("expected one action, got %#v", plan.Actions)
+	}
+	action := plan.Actions[0]
+	if action.Desired == nil {
+		t.Fatal("action must carry desired resource")
+	}
+	if action.Desired.Provider != "docker" || action.Desired.Service.Image != "myapp:v1" {
+		t.Fatalf("provider/service lost: %#v", action.Desired)
+	}
+	if action.Desired.Service.Build != nil {
+		t.Fatal("image service should not have build")
+	}
+	if action.Desired.Service.Healthchecks[0].Name != "http" ||
+		action.Desired.Service.Resources == nil || action.Desired.Service.Replicas != 2 {
+		t.Fatalf("service fields lost: %#v", action.Desired.Service)
+	}
+
+	executor := NewPlanExecutor(newExecRC(execProv))
+	state := &model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			*model.NewResourceState(expanded.Resources[0].ID, "docker", compute.ResContainer, "rev1"),
+		},
+	}
+	result := executor.Execute(t.Context(), plan, state)
+	if result.HasFailures() {
+		t.Fatalf("execution failed: %#v", result.FailedResources())
+	}
+	node := execProv.created["api"]
+	if node == nil {
+		t.Fatalf("provider did not receive api: %#v", execProv.created)
+	}
+	if node.Image != "myapp:v1" || node.Cmd != "serve" || node.Entrypoint != "/entrypoint" ||
+		node.WorkingDir != "/app" || node.User != "app" || node.Hostname != "api-host" ||
+		node.Restart != compute.RestartPolicy("always") || node.Replicas != 2 ||
+		node.EnvFile != ".env" || node.Ports["8080"] != "80" || node.Volumes["/data"] != "/mnt" ||
+		node.Env["A"] != "B" || node.Labels["tier"] != "web" || node.Expose[0] != "9090" {
+		t.Fatalf("provider node lost service fields: %#v", node)
+	}
+	foundNetwork := false
+	for _, network := range node.Networks {
+		if network == "frontend" {
+			foundNetwork = true
+		}
+	}
+	if !foundNetwork {
+		t.Fatalf("network missing: %v", node.Networks)
+	}
+	if node.Healthcheck == nil || node.Healthcheck.Name != "http" ||
+		node.Resources == nil || node.Resources.CPULimit != "1.0" {
+		t.Fatalf("healthcheck/resources lost: %#v %#v", node.Healthcheck, node.Resources)
+	}
+	if state.ResourceByName("api").ProviderID == "" || state.ResourceByName("api").Status != model.ResStatusActive {
+		t.Fatalf("state not updated: %#v", state.ResourceByName("api"))
+	}
+}
+
+type lifecycleCapturingProvider struct {
+	providerName string
+	types        []compute.ResourceType
+	created      map[string]*compute.Node
+}
+
+func (p *lifecycleCapturingProvider) Name() string { return p.providerName }
+func (p *lifecycleCapturingProvider) SupportedTypes() []compute.ResourceType {
+	return p.types
+}
+func (p *lifecycleCapturingProvider) Supports(rt compute.ResourceType) bool {
+	for _, t := range p.types {
+		if t == rt {
+			return true
+		}
+	}
+	return false
+}
+func (p *lifecycleCapturingProvider) Capabilities() []ResourceCapability {
+	caps := make([]ResourceCapability, len(p.types))
+	for i, t := range p.types {
+		caps[i] = DefaultCapabilities(t)
+	}
+	return caps
+}
+func (p *lifecycleCapturingProvider) Create(_ context.Context, n *compute.Node) (string, error) {
+	p.created[n.Name] = n
+	return "id-" + n.Name, nil
+}
+func (p *lifecycleCapturingProvider) Start(context.Context, *compute.Node) error { return nil }
+func (p *lifecycleCapturingProvider) Stop(context.Context, *compute.Node) error  { return nil }
+func (p *lifecycleCapturingProvider) Remove(context.Context, *compute.Node) error {
+	return nil
+}
+func (p *lifecycleCapturingProvider) Inspect(_ context.Context, n *compute.Node) (*model.ObservedResource, error) {
+	r := model.NewFoundResource("prod", n.Name, p.providerName, n.Id, "test")
+	return &r, nil
+}
+func (p *lifecycleCapturingProvider) List(context.Context, compute.ResourceType) ([]*compute.Node, error) {
+	return nil, nil
+}
+
+func TestExtractResolveReferences_TypedCollectionsAndArrays(t *testing.T) {
+	node := compute.NewNode(compute.WithName("instance"))
+	node.Properties = map[string]any{
+		"array": [3]any{1, ResourceRef{ResourceName: "sg", OutputKey: "group_id", Ref: true}, "x"},
+		"typed_map": map[string]map[string]any{
+			"ref": {"value": ResourceRef{ResourceName: "subnet", OutputKey: "subnet_id", Ref: true}},
+		},
+	}
+	refs := ExtractReferences(node)
+	if len(refs) != 2 {
+		t.Fatalf("expected two refs, got %#v", refs)
+	}
+	resolved := map[string]map[string]string{
+		"sg":     {"group_id": "sg-1"},
+		"subnet": {"subnet_id": "subnet-1"},
+	}
+	if err := ResolveReferences(node, resolved); err != nil {
+		t.Fatal(err)
+	}
+	arr := node.Properties["array"].([3]any)
+	if arr[1] != "sg-1" {
+		t.Fatalf("array ref not resolved: %#v", arr)
+	}
+	typed := node.Properties["typed_map"].(map[string]map[string]any)
+	if typed["ref"]["value"] != "subnet-1" {
+		t.Fatalf("typed map ref not resolved: %#v", typed)
+	}
+}

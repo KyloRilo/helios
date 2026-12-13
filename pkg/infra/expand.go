@@ -3,10 +3,15 @@ package infra
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 )
+
+// ProviderMetadataKey records the provider responsible for an expanded node.
+// It allows expansion to preserve provider attribution across synthesis.
+const ProviderMetadataKey = "_helios_provider"
 
 // ServiceExpander converts a high-level service definition into provider-specific
 // infrastructure resources. This is Core's internal expansion mechanism —
@@ -29,6 +34,15 @@ func NewExpanderRegistry() *ExpanderRegistry {
 	return &ExpanderRegistry{expanders: make(map[string]ServiceExpander)}
 }
 
+// NewDefaultExpanderRegistry returns the built-in expanders. Provider-specific
+// expanders that require configuration (e.g. AWS) are registered by the
+// composition root.
+func NewDefaultExpanderRegistry() *ExpanderRegistry {
+	reg := NewExpanderRegistry()
+	_ = reg.Register(NewDockerExpander())
+	return reg
+}
+
 func (r *ExpanderRegistry) Register(e ServiceExpander) error {
 	name := e.Provider()
 	if _, exists := r.expanders[name]; exists {
@@ -49,6 +63,14 @@ func (r *ExpanderRegistry) Get(provider string) (ServiceExpander, bool) {
 func ExpandServices(state *model.DesiredState, registry *ExpanderRegistry) (*model.DesiredState, error) {
 	if state == nil {
 		return nil, fmt.Errorf("desired state is nil")
+	}
+	if state.Expanded {
+		clone := *state
+		clone.Resources = make([]model.DesiredResource, len(state.Resources))
+		for i := range state.Resources {
+			clone.Resources[i] = state.Resources[i].Clone()
+		}
+		return &clone, nil
 	}
 
 	cluster := NewCluster(state.ClusterName)
@@ -92,27 +114,55 @@ func ExpandServices(state *model.DesiredState, registry *ExpanderRegistry) (*mod
 	for _, resource := range state.Resources {
 		serviceScopes[state.ClusterName+"/"+resource.ID.Name] = true
 	}
-	for i := range expandedResources {
-		id := &expandedResources[i].ID
-		if id.Scope == "" {
-			continue
-		}
-		if serviceScopes[id.Scope] {
-			id.Scope = ""
-		}
+	if err := normalizeExpandedIdentities(expandedResources, serviceScopes); err != nil {
+		return nil, err
 	}
 
 	sort.Slice(expandedResources, func(i, j int) bool {
 		return expandedResources[i].ID.Key() < expandedResources[j].ID.Key()
 	})
 
+	outputs := collectExpandedOutputs(cluster, state.ClusterName, serviceScopes, state.Outputs)
 	return &model.DesiredState{
 		SchemaVersion: state.SchemaVersion,
 		ClusterID:     state.ClusterID,
 		ClusterName:   state.ClusterName,
 		Revision:      state.Revision,
 		Resources:     expandedResources,
+		Outputs:       outputs,
+		Expanded:      true,
 	}, nil
+}
+
+func collectExpandedOutputs(cluster *ClusterConstruct, clusterName string, serviceScopes map[string]bool, inherited map[string]model.PublicOutput) map[string]model.PublicOutput {
+	result := make(map[string]model.PublicOutput, len(inherited))
+	for key, output := range inherited {
+		result[key] = output
+	}
+	for _, construct := range cluster.Constructs() {
+		for key, output := range CollectOutputs(construct, NewScope(clusterName)) {
+			id := model.ResourceID{Cluster: clusterName, Name: output.ResourceName}
+			if i := strings.LastIndex(output.ResourceName, "/"); i >= 0 {
+				id.Scope = output.ResourceName[:i]
+				id.Name = output.ResourceName[i+1:]
+			}
+			if serviceScopes[id.Scope] {
+				id.Scope = ""
+			}
+			public := model.PublicOutput{
+				ResourceID: id,
+				OutputKey:  output.OutputKey,
+				OutputName: output.OutputName,
+			}
+			alias := strings.TrimPrefix(key, clusterName+"/")
+			result[alias] = public
+			result[key] = public
+		}
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
 }
 
 func desiredResourceFromNode(clusterID string, node *compute.Node) model.DesiredResource {
@@ -125,7 +175,7 @@ func desiredResourceFromNode(clusterID string, node *compute.Node) model.Desired
 		Provider:     providerForExpandedNode(node),
 		ResourceType: node.ResourceType,
 		DependsOn:    node.DependsOn,
-		Properties:   node.Properties,
+		Properties:   propertiesWithoutProviderMetadata(node.Properties),
 	}
 
 	r.Service = model.ServiceSpec{
@@ -155,11 +205,23 @@ func desiredResourceFromNode(clusterID string, node *compute.Node) model.Desired
 	}
 	if node.Healthcheck != nil {
 		r.Service.Healthchecks = []model.HealthcheckSpec{{
-			Test:        node.Healthcheck.Test,
-			Interval:    node.Healthcheck.Interval,
-			Timeout:     node.Healthcheck.Timeout,
-			Retries:     node.Healthcheck.Retries,
-			StartPeriod: node.Healthcheck.StartPeriod,
+			Name:                   node.Healthcheck.Name,
+			Test:                   node.Healthcheck.Test,
+			HTTP:                   node.Healthcheck.HTTP,
+			Method:                 node.Healthcheck.Method,
+			TCP:                    node.Healthcheck.TCP,
+			UDP:                    node.Healthcheck.UDP,
+			GRPC:                   node.Healthcheck.GRPC,
+			Args:                   node.Healthcheck.Args,
+			Interval:               node.Healthcheck.Interval,
+			Timeout:                node.Healthcheck.Timeout,
+			Retries:                node.Healthcheck.Retries,
+			StartPeriod:            node.Healthcheck.StartPeriod,
+			TLSSkipVerify:          node.Healthcheck.TLSSkipVerify,
+			GRPCUseTLS:             node.Healthcheck.GRPCUseTLS,
+			SuccessBeforePassing:   node.Healthcheck.SuccessBeforePassing,
+			FailuresBeforeCritical: node.Healthcheck.FailuresBeforeCritical,
+			DeregisterAfter:        node.Healthcheck.DeregisterAfter,
 		}}
 	}
 	if node.Resources != nil {
@@ -174,9 +236,222 @@ func desiredResourceFromNode(clusterID string, node *compute.Node) model.Desired
 	return r
 }
 
+func propertiesWithoutProviderMetadata(properties map[string]any) map[string]any {
+	return clonePropertyMap(properties)
+}
+
+func clonePropertyMap(properties map[string]any) map[string]any {
+	if properties == nil {
+		return nil
+	}
+	result := make(map[string]any, len(properties))
+	for key, value := range properties {
+		if key == ProviderMetadataKey || key == "_output_declarations" {
+			continue
+		}
+		result[key] = clonePropertyValue(value)
+	}
+	return result
+}
+
+func clonePropertyValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return clonePropertyMap(v)
+	case map[string]string:
+		out := make(map[string]string, len(v))
+		for key, item := range v {
+			out[key] = item
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = clonePropertyValue(item)
+		}
+		return out
+	case []string:
+		return append([]string(nil), v...)
+	case []ResourceRef:
+		return append([]ResourceRef(nil), v...)
+	default:
+		return v
+	}
+}
+
+func ExpandConstructsForService(clusterName string, resource model.DesiredResource, registry *ExpanderRegistry) (map[string]ConstructOutput, error) {
+	expander, ok := registry.Get(resource.Provider)
+	if !ok {
+		return nil, nil
+	}
+	construct, err := expander.Expand(clusterName, resource)
+	if err != nil {
+		return nil, err
+	}
+	return CollectOutputs(construct, NewScope(clusterName)), nil
+}
+
+func normalizeExpandedIdentities(resources []model.DesiredResource, serviceScopes map[string]bool) error {
+	keyMap := make(map[string]string, len(resources)*2)
+	finalKeys := make(map[string]string, len(resources))
+	nameKeys := make(map[string][]string, len(resources))
+	newScopes := make([]string, len(resources))
+
+	for i := range resources {
+		oldKey := resources[i].ID.Key()
+		newScope := resources[i].ID.Scope
+		if newScope != "" && serviceScopes[newScope] {
+			newScope = ""
+		}
+		newScopes[i] = newScope
+		newKey := resources[i].ID.Name
+		if newScope != "" {
+			newKey = newScope + "/" + resources[i].ID.Name
+		}
+		keyMap[oldKey] = newKey
+		keyMap[newKey] = newKey
+		finalKeys[newKey] = newKey
+		nameKeys[resources[i].ID.Name] = append(nameKeys[resources[i].ID.Name], newKey)
+	}
+
+	seen := make(map[string]bool, len(resources))
+	for i := range resources {
+		oldScope := resources[i].ID.Scope
+		resources[i].ID.Scope = newScopes[i]
+
+		deps := make([]string, 0, len(resources[i].DependsOn))
+		seenDeps := make(map[string]bool, len(resources[i].DependsOn))
+		for _, dep := range resources[i].DependsOn {
+			mapped := canonicalExpandedName(dep, oldScope, newScopes[i], keyMap, finalKeys, nameKeys)
+			if mapped == "" || mapped == resources[i].ID.Key() {
+				continue
+			}
+			if !seenDeps[mapped] {
+				seenDeps[mapped] = true
+				deps = append(deps, mapped)
+			}
+		}
+		resources[i].DependsOn = deps
+		resources[i].Properties = normalizeRefsInProperties(resources[i].Properties, oldScope, newScopes[i], keyMap, finalKeys, nameKeys)
+
+		key := resources[i].ID.Key()
+		if seen[key] {
+			return fmt.Errorf("expanded resource identity collision: %q", key)
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+func canonicalExpandedName(name, oldScope, newScope string, keyMap, finalKeys map[string]string, nameKeys map[string][]string) string {
+	if name == "" {
+		return ""
+	}
+	if mapped, ok := keyMap[name]; ok {
+		return mapped
+	}
+	if strings.Contains(name, "/") {
+		if _, ok := finalKeys[name]; ok {
+			return name
+		}
+		return name
+	}
+	if oldScope != "" {
+		if mapped, ok := keyMap[oldScope+"/"+name]; ok {
+			return mapped
+		}
+	}
+	candidate := name
+	if newScope != "" {
+		candidate = newScope + "/" + name
+	}
+	if _, ok := finalKeys[candidate]; ok {
+		return candidate
+	}
+	if keys := nameKeys[name]; len(keys) == 1 {
+		return keys[0]
+	}
+	return name
+}
+
+func trimScopePrefix(value, scope string) string {
+	prefix := scope + "/"
+	if strings.HasPrefix(value, prefix) {
+		return strings.TrimPrefix(value, prefix)
+	}
+	return value
+}
+
+func normalizeRefsInProperties(properties map[string]any, oldScope, newScope string, keyMap, finalKeys map[string]string, nameKeys map[string][]string) map[string]any {
+	if properties == nil {
+		return nil
+	}
+	result := make(map[string]any, len(properties))
+	for key, value := range properties {
+		result[key] = normalizeRefValue(value, oldScope, newScope, keyMap, finalKeys, nameKeys)
+	}
+	return result
+}
+
+func normalizeRefValue(value any, oldScope, newScope string, keyMap, finalKeys map[string]string, nameKeys map[string][]string) any {
+	switch v := value.(type) {
+	case ResourceRef:
+		v.ResourceName = canonicalExpandedName(v.ResourceName, oldScope, newScope, keyMap, finalKeys, nameKeys)
+		return v
+	case map[string]any:
+		if ref, ok := IsResourceRef(v); ok {
+			ref.ResourceName = canonicalExpandedName(ref.ResourceName, oldScope, newScope, keyMap, finalKeys, nameKeys)
+			v["_ref"] = true
+			v["resource_name"] = ref.ResourceName
+			v["output_key"] = ref.OutputKey
+			return v
+		}
+		for key, nested := range v {
+			v[key] = normalizeRefValue(nested, oldScope, newScope, keyMap, finalKeys, nameKeys)
+		}
+		return v
+	case []any:
+		for i, nested := range v {
+			v[i] = normalizeRefValue(nested, oldScope, newScope, keyMap, finalKeys, nameKeys)
+		}
+		return v
+	case []map[string]any:
+		for i, nested := range v {
+			v[i] = normalizeRefValue(nested, oldScope, newScope, keyMap, finalKeys, nameKeys).(map[string]any)
+		}
+		return v
+	case []ResourceRef:
+		for i, ref := range v {
+			ref.ResourceName = canonicalExpandedName(ref.ResourceName, oldScope, newScope, keyMap, finalKeys, nameKeys)
+			v[i] = ref
+		}
+		return v
+	case map[string][]any:
+		for key, nested := range v {
+			v[key] = normalizeRefValue(nested, oldScope, newScope, keyMap, finalKeys, nameKeys).([]any)
+		}
+		return v
+	case map[string]map[string]any:
+		for key, nested := range v {
+			v[key] = normalizeRefValue(nested, oldScope, newScope, keyMap, finalKeys, nameKeys).(map[string]any)
+		}
+		return v
+	case [2]any:
+		for i, nested := range v {
+			v[i] = normalizeRefValue(nested, oldScope, newScope, keyMap, finalKeys, nameKeys)
+		}
+		return v
+	default:
+		return value
+	}
+}
+
 func providerForExpandedNode(node *compute.Node) string {
 	if node.Properties != nil {
-		if provider, ok := node.Properties["provider"].(string); ok {
+		if provider, ok := node.Properties[ProviderMetadataKey].(string); ok && provider != "" {
+			return provider
+		}
+		if provider, ok := node.Properties["provider"].(string); ok && provider != "" {
 			return provider
 		}
 	}
@@ -188,6 +463,29 @@ func providerForExpandedNode(node *compute.Node) string {
 	default:
 		return "docker"
 	}
+}
+
+func svcProperties(properties map[string]any) map[string]any {
+	if properties == nil {
+		return nil
+	}
+	result := make(map[string]any, len(properties))
+	for key, value := range properties {
+		if key == ProviderMetadataKey || key == "_output_declarations" {
+			continue
+		}
+		result[key] = clonePropertyValue(value)
+	}
+	return result
+}
+
+func mergeProviderMetadata(properties map[string]any, provider string) map[string]any {
+	result := make(map[string]any, len(properties)+1)
+	for key, value := range properties {
+		result[key] = value
+	}
+	result[ProviderMetadataKey] = provider
+	return result
 }
 
 // DockerExpander converts a service spec into Docker container and network resources.
@@ -219,9 +517,11 @@ func (e *DockerExpander) Expand(clusterName string, resource model.DesiredResour
 		Expose:       svc.Expose,
 		Networks:     svc.Networks,
 		EnvFile:      svc.EnvFile,
+		Replicas:     svc.Replicas,
 		ResourceType: compute.ResContainer,
 		Status:       compute.Ready,
 		DependsOn:    resource.DependsOn,
+		Properties:   mergeProviderMetadata(svcProperties(resource.Properties), "docker"),
 	}
 
 	if svc.Build != nil {
@@ -233,14 +533,26 @@ func (e *DockerExpander) Expand(clusterName string, resource model.DesiredResour
 		}
 	}
 
-	if len(svc.Healthchecks) > 0 && svc.Healthchecks[0].Test != "" {
+	if len(svc.Healthchecks) > 0 {
 		hc := svc.Healthchecks[0]
 		container.Healthcheck = &compute.Healthcheck{
-			Test:        hc.Test,
-			Interval:    hc.Interval,
-			Timeout:     hc.Timeout,
-			Retries:     hc.Retries,
-			StartPeriod: hc.StartPeriod,
+			Name:                   hc.Name,
+			Test:                   hc.Test,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			Args:                   hc.Args,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			Retries:                hc.Retries,
+			StartPeriod:            hc.StartPeriod,
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
 		}
 	}
 

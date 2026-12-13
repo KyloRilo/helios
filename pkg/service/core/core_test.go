@@ -550,7 +550,11 @@ func TestApplyPlanReplanIsNoop(t *testing.T) {
 	if webRS.ProviderID == "" {
 		t.Fatal("expected web provider ID")
 	}
-	webDesired := desired.Lookup("web")
+	expanded, err := svc.expandDesired(desired)
+	if err != nil {
+		t.Fatalf("expand desired: %v", err)
+	}
+	webDesired := expanded.Lookup("web")
 	if webDesired == nil {
 		t.Fatal("web desired resource missing")
 	}
@@ -568,5 +572,55 @@ func TestApplyPlanReplanIsNoop(t *testing.T) {
 	}
 	if replan.HasChanges() {
 		t.Fatalf("expected no-op replan, got %#v", replan.Actions)
+	}
+}
+
+func TestCreateCluster_PreservesServiceConfig(t *testing.T) {
+	tp := newTestProvider()
+	svc := initCluster(t.Context(), tp)
+	if err := svc.CreateCluster(t.Context()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+
+	conf := svc.GetConfig()
+	if conf == nil {
+		t.Fatal("config should be preserved")
+	}
+	if len(conf.Services) != 2 {
+		t.Fatalf("expected 2 services, got %d", len(conf.Services))
+	}
+	if conf.Services[0].Name != "db" || conf.Services[0].Build == nil {
+		t.Fatalf("service-level build config was not preserved: %#v", conf.Services[0])
+	}
+	if svc.DesiredState() == nil || !svc.DesiredState().Expanded {
+		t.Fatal("runtime desired state should be expanded")
+	}
+	if err := svc.StartCluster(t.Context()); err != nil {
+		t.Fatalf("start after expansion: %v", err)
+	}
+}
+
+func TestNewCoreService_ConfiguresReconcilerExpanders(t *testing.T) {
+	tp := newTestProvider()
+	reg := buildRegistry(tp)
+	expanders := infra.NewDefaultExpanderRegistry()
+	svc := NewCoreService(t.Context(), CoreArgs{
+		Conf:      genClusterConfig(),
+		Registry:  reg,
+		Expanders: expanders,
+	})
+
+	// The reconciler observes then plans. Expansion must be configured there so
+	// direct reconciliation paths behave like PlanUpdate.
+	if svc.reconciler == nil {
+		t.Fatal("expected reconciler")
+	}
+	desired := model.NewDesiredState(*genClusterConfig())
+	result := svc.reconciler.Reconcile(t.Context(), desired, initResourceState(desired))
+	if result.Status == infra.ReconcileFailed {
+		t.Fatalf("reconciler expansion failed: %s", result.Error)
+	}
+	if len(result.Plan.Actions) == 0 {
+		t.Fatal("expected expanded plan actions")
 	}
 }

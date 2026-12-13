@@ -21,7 +21,7 @@ Verified against the working tree on 2026-12-13:
 - Desired revisions, provider IDs, resource state, and operation history are not consistently persisted.
 - Raft operation records, idempotency, per-cluster serialization, fencing, recovery, and retry policy exist largely as unconnected libraries.
 - Normal leaders do not hydrate their configuration and resource state before serving plans or mutations.
-- Construct scoping, resource references, revisions, migrations, and several state-store paths still have concrete correctness defects. The shared scoped-key plumbing is now in place; reference/output edge cases remain in HELIOS-206 and HELIOS-230.
+- Construct scoping, resource references, and revisions now have the shared scoped-key and expansion/reference plumbing in place; remaining hardening edges are tracked in HELIOS-230, while migration/state-store paths remain tracked in HELIOS-220/224.
 - Observability is limited to Proto.Actor/OTel setup and a manifest-defined collector. There is no managed collector lifecycle, first-class observability config, workload telemetry discovery, centralized logs, trace storage, or unified telemetry query path.
 
 ### Priority definitions
@@ -53,7 +53,7 @@ A story is complete only when:
 | HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Done — 2026-12-13 |
 | HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Done — 2026-12-13 |
 | HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Done — 2026-12-13 |
-| HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Not started |
+| HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Done — 2026-12-13 |
 | HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Not started |
 | HELIOS-210 | Wire durable operation coordination through Raft | P0 | HELIOS-204 | Not started |
 | HELIOS-211 | Fix Raft FSM isolation, snapshot, and restore safety | P0 | — | Not started |
@@ -317,20 +317,35 @@ go vet ./...               PASS
 **Priority:** P1  
 **Type:** Expansion / Providers
 
-### Current gap
+### Completed
 
-Expansion drops provider attribution and service fields. Nested `ResourceRef` values are invisible to dependency inference and validation. AWS exposed outputs do not match provider output keys, environment-to-tag mapping is ineffective, and Core does not configure expanders for reconciliation.
+Expansion now preserves provider attribution and complete service fields (build, healthchecks, resources, replicas, and provider-specific properties) through planning, translation, and execution. Expanded state is marked to prevent re-expansion; Core configures its reconciler with the intended expander registry and preserves user service config instead of replacing it with infrastructure. Provider and expander registries are composition-aligned: Docker is the production default, AWS expansion remains opt-in until AWS is configured.
+
+References now recurse through maps, slices, and arrays for extraction, validation, dependency inference, and execution-time resolution. Expanded dependencies and references are normalized to canonical scoped identities with deduplication and collision checks. Construct public outputs are carried through `DesiredState` and `InfraPlan`, resolved through `ResourceState.Outputs`, and preserved through operation resumes.
+
+AWS output keys now match the provider (`vpc_id`, `subnet_id`, `group_id`, `instance_id`), environment values merge into the label/tag path without mutating caller maps, and security-group ingress rules are deterministic and accepted by the AWS provider. Full Docker and AWS expansion → planning → provider-input tests assert the actual provider-visible payload.
 
 ### Acceptance criteria
 
-- [ ] Expanded resources retain provider and all service fields, including build, healthchecks, resources, and replicas.
-- [ ] Expansion dependencies are preserved and resolve to expanded resource identities.
-- [ ] Reference extraction, validation, dependency inference, and resolution recurse through maps, slices, and arrays.
-- [ ] AWS `security_group_ids` and other nested references resolve before provider execution.
-- [ ] Exposed output names match the keys written by each provider.
-- [ ] AWS service environment values intended as tags are applied through the provider’s actual tag path.
-- [ ] Core’s reconciler is configured with the intended expander registry when expansion is enabled.
-- [ ] Tests verify full Docker and AWS expansion → planning → provider-input behavior, not just resource counts.
+- [x] Expanded resources retain provider and all service fields, including build, healthchecks, resources, and replicas.
+- [x] Expansion dependencies are preserved and resolve to expanded resource identities.
+- [x] Reference extraction, validation, dependency inference, and resolution recurse through maps, slices, and arrays.
+- [x] AWS `security_group_ids` and other nested references resolve before provider execution.
+- [x] Exposed output names match the keys written by each provider.
+- [x] AWS service environment values intended as tags are applied through the provider’s actual tag path.
+- [x] Core’s reconciler is configured with the intended expander registry when expansion is enabled.
+- [x] Tests verify full Docker and AWS expansion → planning → provider-input behavior, not just resource counts.
+
+### Verification
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+git diff --check           PASS
+```
 
 ---
 

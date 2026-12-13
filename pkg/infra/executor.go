@@ -177,7 +177,7 @@ func (e *PlanExecutor) execute(
 			continue
 		}
 
-		levelResults := e.executeLevel(ctx, runnable, clusterState, opCtx)
+		levelResults := e.executeLevel(ctx, runnable, clusterState, opCtx, plan.Outputs)
 		result.Results = append(result.Results, levelResults...)
 
 		for _, lr := range levelResults {
@@ -285,9 +285,10 @@ func (e *PlanExecutor) executeLevel(
 	level []InfraAction,
 	clusterState *model.ClusterResourceState,
 	opCtx *operationContext,
+	outputs map[string]model.PublicOutput,
 ) []ActionResult {
 	if len(level) == 1 {
-		ar := e.executeAction(ctx, level[0], clusterState, opCtx)
+		ar := e.executeAction(ctx, level[0], clusterState, opCtx, outputs)
 		return []ActionResult{ar}
 	}
 
@@ -301,7 +302,7 @@ func (e *PlanExecutor) executeLevel(
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[idx] = e.executeAction(ctx, a, clusterState, opCtx)
+			results[idx] = e.executeAction(ctx, a, clusterState, opCtx, outputs)
 		}(i, action)
 	}
 
@@ -314,6 +315,7 @@ func (e *PlanExecutor) executeAction(
 	action InfraAction,
 	clusterState *model.ClusterResourceState,
 	opCtx *operationContext,
+	outputs map[string]model.PublicOutput,
 ) ActionResult {
 	ar := ActionResult{
 		ResourceName: action.ResourceName,
@@ -325,7 +327,7 @@ func (e *PlanExecutor) executeAction(
 	defer mu.Unlock()
 
 	rs := clusterState.ResourceByName(action.ResourceName)
-	node, err := e.nodeForAction(action, rs)
+	node, err := e.nodeForAction(action, rs, clusterState, outputs)
 	if err != nil {
 		ar.Error = err.Error()
 		return ar
@@ -339,7 +341,7 @@ func (e *PlanExecutor) executeAction(
 		if rs != nil && rs.ProviderID != "" &&
 			(rs.Status == model.ResStatusActive || rs.Status == model.ResStatusCreating) {
 			ar.ProviderID = rs.ProviderID
-			e.recordSuccess(rs, action, opCtx)
+			e.recordSuccess(rs, action, opCtx, node)
 			ar.Success = true
 			return ar
 		}
@@ -363,7 +365,7 @@ func (e *PlanExecutor) executeAction(
 		if !e.transition(rs, model.ResStatusActive, &ar) {
 			return ar
 		}
-		e.recordSuccess(rs, action, opCtx)
+		e.recordSuccess(rs, action, opCtx, node)
 		ar.Success = true
 
 	case InfraOpUpdate:
@@ -390,7 +392,7 @@ func (e *PlanExecutor) executeAction(
 		if !e.transition(rs, model.ResStatusActive, &ar) {
 			return ar
 		}
-		e.recordSuccess(rs, action, opCtx)
+		e.recordSuccess(rs, action, opCtx, node)
 		ar.Success = true
 
 	case InfraOpReplace:
@@ -426,7 +428,7 @@ func (e *PlanExecutor) executeAction(
 		if !e.transition(rs, model.ResStatusActive, &ar) {
 			return ar
 		}
-		e.recordSuccess(rs, action, opCtx)
+		e.recordSuccess(rs, action, opCtx, node)
 		ar.Success = true
 
 	case InfraOpDelete:
@@ -444,7 +446,7 @@ func (e *PlanExecutor) executeAction(
 				return ar
 			}
 		}
-		e.recordSuccess(rs, action, opCtx)
+		e.recordSuccess(rs, action, opCtx, node)
 		ar.Success = true
 
 	case InfraOpNoop, InfraOpUnknown:
@@ -495,12 +497,18 @@ func (e *PlanExecutor) removeForUpdate(ctx context.Context, node *compute.Node, 
 	return nil
 }
 
-func (e *PlanExecutor) recordSuccess(rs *model.ResourceState, action InfraAction, opCtx *operationContext) {
+func (e *PlanExecutor) recordSuccess(rs *model.ResourceState, action InfraAction, opCtx *operationContext, node *compute.Node) {
 	if rs == nil {
 		return
 	}
 	if action.DesiredRev != "" {
 		rs.DesiredRev = action.DesiredRev
+	}
+	if node != nil && len(node.Outputs) > 0 {
+		rs.Outputs = make(map[string]string, len(node.Outputs))
+		for key, value := range node.Outputs {
+			rs.Outputs[key] = value
+		}
 	}
 	if opCtx != nil && opCtx.id != "" {
 		rs.RecordOperation(opCtx.id, opCtx.opType, opCtx.revision)
@@ -525,12 +533,88 @@ func ensureResourceForAction(state *model.ClusterResourceState, action InfraActi
 	state.UpsertResource(*rs)
 }
 
+// mergeDesiredService fills provider-translated nodes with the complete
+// service definition captured in desired state. Provider translators may
+// intentionally omit service fields; this keeps the executor's provider input
+// consistent with the plan and revision.
+func mergeDesiredService(node *compute.Node, resource model.DesiredResource) {
+	if node == nil {
+		return
+	}
+	svc := resource.Service
+	node.Name = resource.ID.Name
+	node.Scope = resource.ID.Scope
+	node.ResourceType = resource.EffectiveType()
+	node.DependsOn = append([]string(nil), resource.DependsOn...)
+	if svc.Image != "" {
+		node.Image = svc.Image
+	}
+	if svc.Build != nil {
+		node.Context = &compute.Context{
+			Path:   svc.Build.Context,
+			File:   svc.Build.Dockerfile,
+			Args:   svc.Build.Args,
+			Target: svc.Build.Target,
+		}
+	}
+	node.Cmd = svc.Command
+	node.Entrypoint = svc.Entrypoint
+	node.WorkingDir = svc.WorkingDir
+	node.User = svc.User
+	node.Hostname = svc.Hostname
+	node.Restart = compute.RestartPolicy(svc.Restart)
+	node.Replicas = svc.Replicas
+	node.EnvFile = svc.EnvFile
+	node.Ports = svc.Ports
+	node.Volumes = svc.Volumes
+	node.Env = svc.Environment
+	node.Labels = svc.Labels
+	node.Expose = svc.Expose
+	node.Networks = svc.Networks
+	if len(svc.Healthchecks) > 0 {
+		hc := svc.Healthchecks[0]
+		node.Healthcheck = &compute.Healthcheck{
+			Name:                   hc.Name,
+			Test:                   hc.Test,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			Args:                   hc.Args,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			Retries:                hc.Retries,
+			StartPeriod:            hc.StartPeriod,
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
+		}
+	}
+	if svc.Resources != nil {
+		node.Resources = &compute.Resources{
+			CPULimit:          svc.Resources.CPULimit,
+			MemoryLimit:       svc.Resources.MemoryLimit,
+			CPUReservation:    svc.Resources.CPUReservation,
+			MemoryReservation: svc.Resources.MemoryReservation,
+		}
+	}
+	if node.Properties == nil {
+		node.Properties = make(map[string]any)
+	}
+	for key, value := range resource.Properties {
+		node.Properties[key] = value
+	}
+}
+
 // nodeForAction builds the provider-facing node from the desired resource
 // captured at planning time. For delete actions, desired state is often absent,
 // so the recorded resource state is used. Provider translation is used when
 // the provider implements Translator, preserving provider-specific properties
 // and service fields instead of constructing a blank node.
-func (e *PlanExecutor) nodeForAction(action InfraAction, rs *model.ResourceState) (*compute.Node, error) {
+func (e *PlanExecutor) nodeForAction(action InfraAction, rs *model.ResourceState, clusterState *model.ClusterResourceState, outputs map[string]model.PublicOutput) (*compute.Node, error) {
 	var resource model.DesiredResource
 	switch {
 	case action.Desired != nil:
@@ -571,6 +655,14 @@ func (e *PlanExecutor) nodeForAction(action InfraAction, rs *model.ResourceState
 		resource.ResourceType = action.ResourceType
 	}
 
+	if clusterState != nil && resource.Properties != nil {
+		resolvedProperties, err := ResolvePropertiesFromStateWithOutputs(resource.Properties, resource.ID, clusterState, outputs)
+		if err != nil {
+			return nil, fmt.Errorf("resolving references for %s: %w", action.ResourceName, err)
+		}
+		resource.Properties = resolvedProperties
+	}
+
 	var node *compute.Node
 	if action.Desired != nil && e.controller != nil && e.controller.Registry() != nil {
 		provider, err := e.controller.Registry().ForType(resource.EffectiveType())
@@ -598,6 +690,7 @@ func (e *PlanExecutor) nodeForAction(action InfraAction, rs *model.ResourceState
 			Properties:   resource.Properties,
 		}
 	}
+	mergeDesiredService(node, resource)
 
 	if node.Name == "" {
 		node.Name = action.ResourceName

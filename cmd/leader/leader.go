@@ -50,7 +50,8 @@ func main() {
 		l, err := leader.NewLeader(ctx, leader.LeaderArgs{
 			Conf: conf,
 			CoreArgs: core.CoreArgs{
-				Registry: registry,
+				Registry:  registry,
+				Expanders: provider.NewDefaultExpanderRegistry(),
 			},
 		})
 		if err != nil {
@@ -89,8 +90,9 @@ func main() {
 	l, err := leader.NewLeader(ctx, leader.LeaderArgs{
 		Conf: conf,
 		CoreArgs: core.CoreArgs{
-			Conf:     nil,
-			Registry: registry,
+			Conf:      nil,
+			Registry:  registry,
+			Expanders: provider.NewDefaultExpanderRegistry(),
 		},
 		RaftCfg: &heliosRaft.RaftConfig{
 			NodeID:  nodeID,

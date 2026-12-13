@@ -46,9 +46,10 @@ type InfraAction struct {
 // recorded infrastructure state. It is read-only — executing the plan is a
 // separate step.
 type InfraPlan struct {
-	ClusterName string        `json:"cluster_name"`
-	DesiredRev  string        `json:"desired_rev"`
-	Actions     []InfraAction `json:"actions"`
+	ClusterName string                        `json:"cluster_name"`
+	DesiredRev  string                        `json:"desired_rev"`
+	Actions     []InfraAction                 `json:"actions"`
+	Outputs     map[string]model.PublicOutput `json:"outputs,omitempty"`
 }
 
 func (p *InfraPlan) HasChanges() bool {
@@ -151,6 +152,7 @@ func (ip *InfraPlanner) Plan(
 	plan := &InfraPlan{
 		ClusterName: desired.ClusterName,
 		DesiredRev:  desired.Revision,
+		Outputs:     desired.Outputs,
 	}
 
 	mu := stateMutex(current)
@@ -196,7 +198,7 @@ func (ip *InfraPlanner) Plan(
 				Op:           InfraOpDelete,
 				Reason:       "resource removed from desired state",
 				CurrentRev:   rs.DesiredRev,
-				DependsOn:    model.ResolveDependencyKeys(rs.ID, rs.DependsOn),
+				DependsOn:    canonicalDependencyKeys(rs.ID, rs.DependsOn),
 			})
 		}
 	}
@@ -227,7 +229,7 @@ func (ip *InfraPlanner) DestroyPlan(current *model.ClusterResourceState) *InfraP
 			Op:           InfraOpDelete,
 			Reason:       "cluster teardown",
 			CurrentRev:   rs.DesiredRev,
-			DependsOn:    model.ResolveDependencyKeys(rs.ID, rs.DependsOn),
+			DependsOn:    canonicalDependencyKeys(rs.ID, rs.DependsOn),
 		})
 	}
 
@@ -285,7 +287,7 @@ func (ip *InfraPlanner) planResource(
 		ResourceType: dr.EffectiveType(),
 		Provider:     dr.Provider,
 		DesiredRev:   desiredRevisionForResource(dr, desiredRev),
-		DependsOn:    model.ResolveDependencyKeys(dr.ID, dr.DependsOn),
+		DependsOn:    canonicalDependencyKeys(dr.ID, dr.DependsOn),
 	}
 
 	if rs == nil {
@@ -345,4 +347,18 @@ func desiredRevisionForResource(dr model.DesiredResource, clusterRevision string
 		return clusterRevision
 	}
 	return model.ResourceRevisionForDesired(dr)
+}
+
+func canonicalDependencyKeys(id model.ResourceID, deps []string) []string {
+	resolved := model.ResolveDependencyKeys(id, deps)
+	result := make([]string, 0, len(resolved))
+	seen := make(map[string]bool, len(resolved))
+	for _, dep := range resolved {
+		if dep == "" || seen[dep] {
+			continue
+		}
+		seen[dep] = true
+		result = append(result, dep)
+	}
+	return result
 }

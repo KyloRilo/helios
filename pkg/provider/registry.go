@@ -31,3 +31,12 @@ func NewDefaultRegistry(ctx context.Context) (*infra.Registry, error) {
 	}
 	return NewRegistry(docker)
 }
+
+// NewDefaultExpanderRegistry returns the built-in service expanders for the
+// providers registered by NewDefaultRegistry. AWS is opt-in until its provider
+// is explicitly configured.
+func NewDefaultExpanderRegistry() *infra.ExpanderRegistry {
+	reg := infra.NewExpanderRegistry()
+	_ = reg.Register(infra.NewDockerExpander())
+	return reg
+}

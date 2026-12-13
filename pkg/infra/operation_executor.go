@@ -113,6 +113,7 @@ func (oe *OperationExecutor) ResumeOperation(
 		ClusterName: plan.ClusterName,
 		DesiredRev:  plan.DesiredRev,
 		Actions:     resumeActions,
+		Outputs:     plan.Outputs,
 	}
 
 	for _, action := range resumeActions {

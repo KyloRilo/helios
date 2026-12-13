@@ -85,6 +85,7 @@ type ResourceState struct {
 
 	LastObservation *ObservationSnapshot `json:"last_observation,omitempty"`
 	LastOperation   *OperationRef        `json:"last_operation,omitempty"`
+	Outputs         map[string]string    `json:"outputs,omitempty"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
