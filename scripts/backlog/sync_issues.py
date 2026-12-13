@@ -366,6 +366,9 @@ def reconcile_generated_issue(repo, issue, story, dry_run):
     if not is_generated:
         print(f"skip generated-field reconciliation for non-generated #{issue['number']}")
         return
+    if story.is_done:
+        print(f"skip generated-field reconciliation for closed/tracking #{issue['number']}")
+        return
 
     desired_body = issue_body(story)
     desired_title = story.issue_title
