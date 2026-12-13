@@ -24,6 +24,15 @@ LABEL_DEFINITIONS = {
     "P0": ("B60205", "Blocking"),
     "P1": ("D93F0B", "Required for the iteration"),
     "P2": ("FBCA04", "Hardening"),
+    "type:bug": ("D73A4A", "Bug triage and corrective review"),
+    "type:feature": ("0075CA", "Feature architecture and acceptance review"),
+    "type:task": ("FBCA04", "Implementation task"),
+}
+
+ISSUE_TYPES = {
+    "bug": ("Bug", "type:bug", "triage"),
+    "feature": ("Feature", "type:feature", "architecture-and-feature-acceptance"),
+    "task": ("Task", "type:task", "implementation"),
 }
 
 
@@ -33,6 +42,7 @@ class Story:
     title: str
     body: str
     priority: str
+    issue_type: str
     phase: str
     depends_on: str
     status: str
@@ -44,12 +54,16 @@ class Story:
 
     @property
     def labels(self):
-        labels = ["story", self.priority]
+        labels = ["story", self.priority, ISSUE_TYPES[self.issue_type][1]]
         if self.phase:
             labels.append(f"phase-{self.phase}")
         if self.is_done:
             labels.append("completed")
         return labels
+
+    @property
+    def review_route(self):
+        return ISSUE_TYPES[self.issue_type][2]
 
     @property
     def issue_title(self):
@@ -64,6 +78,8 @@ class Story:
             "id": self.story_id,
             "title": self.title,
             "priority": self.priority,
+            "issue_type": self.issue_type,
+            "review_route": self.review_route,
             "phase": self.phase,
             "depends_on": self.depends_on,
             "status": self.status,
@@ -159,6 +175,11 @@ def parse_backlog(path):
         if priority_match and entry.get("priority") and priority_match.group(1) != entry["priority"]:
             raise ValueError(f"{path}: {story_id} priority disagrees with completion tracker")
 
+        issue_type_match = re.search(r"^\*\*Issue type:\*\*\s*(Bug|Feature|Task)\s*$", body, re.MULTILINE)
+        if not issue_type_match:
+            raise ValueError(f"{path}: {story_id} is missing **Issue type:** Bug, Feature, or Task")
+        issue_type = issue_type_match.group(1).lower()
+
         title = heading.group(2).strip()
         if not title or len(title) > 240:
             raise ValueError(f"{path}: {story_id} title is empty or too long")
@@ -171,6 +192,7 @@ def parse_backlog(path):
                 title=title,
                 body=body,
                 priority=priority,
+                issue_type=issue_type,
                 phase=phase_for(text, heading.start()),
                 depends_on=entry.get("depends_on", "Not listed"),
                 status=entry.get("status", "Not started"),
@@ -186,6 +208,8 @@ def issue_body(story):
     return f"""<!-- helios-story-id: {story.story_id} -->
 <!-- helios-backlog-source: {source} -->
 <!-- helios-milestone: {story.milestone_title} -->
+<!-- helios-issue-type: {ISSUE_TYPES[story.issue_type][0]} -->
+<!-- helios-review-route: {story.review_route} -->
 
 {story.body}
 
@@ -195,6 +219,8 @@ def issue_body(story):
 
 - **Backlog batch:** `{story.source.stem}`
 - **Milestone:** `{story.milestone_title}`
+- **Issue type:** {ISSUE_TYPES[story.issue_type][0]}
+- **Review route:** {story.review_route}
 - **Source:** `{source}`
 - **Phase:** {phase}
 - **Depends on:** {story.depends_on}
@@ -231,6 +257,7 @@ def existing_stories(repo):
         for issue in issues:
             if "pull_request" in issue:
                 continue
+            issue["node_id"] = issue.get("node_id") or issue.get("id")
             ids = set(MARKER.findall(issue.get("body") or ""))
             title_match = TITLE_ID.match(issue.get("title") or "")
             if title_match:
@@ -313,6 +340,71 @@ def set_issue_milestone(repo, issue, milestone_number, dry_run):
     return True
 
 
+def sync_issue_labels(repo, issue, stories, dry_run):
+    desired = {label for story in stories for label in story.labels}
+    current = {label["name"] for label in issue.get("labels") or []}
+    type_labels = {config[1] for config in ISSUE_TYPES.values()}
+    stale = sorted(current & type_labels - desired)
+    missing = sorted(desired - current)
+    for label in stale:
+        if dry_run:
+            print(f"[dry-run] remove {label} from #{issue['number']}")
+            continue
+        run(["gh", "issue", "edit", str(issue["number"]), "--repo", repo, "--remove-label", label])
+    for label in missing:
+        if dry_run:
+            print(f"[dry-run] add {label} to #{issue['number']}")
+            continue
+        run(["gh", "issue", "edit", str(issue["number"]), "--repo", repo, "--add-label", label])
+    if stale or missing:
+        print(f"labels synchronized for #{issue['number']}")
+
+
+def issue_types(repo):
+    """Return native GitHub issue types by lowercase name."""
+    output = run(
+        [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            "query=query($owner:String!, $repo:String!) { repository(owner:$owner, name:$repo) { issueTypes(first: 50) { nodes { id name } } } }",
+            "-f",
+            f"owner={repo.split('/')[0]}",
+            "-f",
+            f"repo={repo.split('/')[1]}",
+        ]
+    )
+    nodes = json.loads(output)["data"]["repository"]["issueTypes"]["nodes"]
+    return {node["name"].lower(): node["id"] for node in nodes}
+
+
+def set_issue_type(repo, issue, issue_type, type_ids, dry_run):
+    current = issue.get("issueType") or {}
+    expected = ISSUE_TYPES[issue_type][0]
+    if current.get("name") == expected:
+        return False
+    if dry_run:
+        print(f"[dry-run] set #{issue['number']} issue type to {expected}")
+        return True
+
+    run(
+        [
+            "gh",
+            "api",
+            "graphql",
+            "-f",
+            "query=mutation($issue:ID!, $type:ID!) { updateIssue(input:{id:$issue, issueTypeId:$type}) { issue { number issueType { name } } } }",
+            "-f",
+            f"issue={issue['node_id']}",
+            "-f",
+            f"type={type_ids[issue_type]}",
+        ]
+    )
+    print(f"set #{issue['number']} issue type to {expected}")
+    return True
+
+
 def ensure_label(repo, name, dry_run):
     color, description = LABEL_DEFINITIONS.get(name, ("5319E7", "Backlog phase"))
     if dry_run:
@@ -363,6 +455,10 @@ def create_issue(repo, assignee, story, milestone_number, dry_run):
         command.extend(["--milestone", story.milestone_title])
     url = run(command)
     print(f"created {story.story_id}: {url}")
+
+    issue_number = int(url.rstrip("/").split("/")[-1])
+    issue = json.loads(run(["gh", "api", f"repos/{repo}/issues/{issue_number}"]))
+    set_issue_type(repo, issue, story.issue_type, issue_types(repo), dry_run)
 
     if story.is_done:
         run(["gh", "issue", "close", url, "--repo", repo, "--reason", "completed"])
@@ -436,6 +532,10 @@ def main():
         title = milestone_title(source)
         milestones[source] = ensure_milestone(args.repo, title, args.dry_run)
 
+    type_ids = issue_types(args.repo)
+    type_targets = {}
+    label_targets = {}
+
     milestone_targets = {}
     for story in sorted(stories, key=lambda item: int(item.story_id.split("-")[1])):
         matches = existing.get(story.story_id, [])
@@ -446,11 +546,18 @@ def main():
             if milestone_number is not None:
                 for issue in matches:
                     milestone_targets[issue["number"]] = (issue, milestone_number)
+            for issue in matches:
+                type_targets.setdefault(issue["number"], (issue, set()))[1].add(story.issue_type)
+                label_targets.setdefault(issue["number"], (issue, []))[1].append(story)
             continue
         create_issue(args.repo, args.assignee, story, milestones[story.source], args.dry_run)
 
-    for issue, milestone_number in sorted(milestone_targets.items()):
+    for _, (issue, milestone_number) in sorted(milestone_targets.items()):
         set_issue_milestone(args.repo, issue, milestone_number, args.dry_run)
+    for issue_number, (issue, types) in sorted(type_targets.items()):
+        issue_type = types.pop() if len(types) == 1 else "task"
+        set_issue_type(args.repo, issue, issue_type, type_ids, args.dry_run)
+        sync_issue_labels(args.repo, issue, label_targets[issue_number][1], args.dry_run)
     return 0
 
 
