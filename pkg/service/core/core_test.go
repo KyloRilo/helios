@@ -621,6 +621,24 @@ func TestCreateCluster_PreservesServiceConfig(t *testing.T) {
 	}
 }
 
+func TestStartCluster_MissingProviderIsNotSkipped(t *testing.T) {
+	svc := NewCoreService(t.Context(), CoreArgs{
+		Conf:     genClusterConfig(),
+		Registry: infra.NewRegistry(),
+	})
+	rs := model.NewResourceState(model.ResourceID{Cluster: "test-cluster", Name: "api"}, "missing", compute.ResInstance, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "i-123"
+	svc.SetResourceState(&model.ClusterResourceState{
+		ClusterName: "test-cluster",
+		Resources:   []model.ResourceState{*rs},
+	})
+
+	if err := svc.StartCluster(t.Context()); err == nil {
+		t.Fatal("expected missing provider to fail StartCluster")
+	}
+}
+
 func TestNewCoreService_ConfiguresReconcilerExpanders(t *testing.T) {
 	tp := newTestProvider()
 	reg := buildRegistry(tp)

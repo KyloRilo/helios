@@ -258,6 +258,29 @@ func TestObserver_PendingWithoutProviderIDIsNotInspected(t *testing.T) {
 	}
 }
 
+func TestObserver_PendingWithMissingProviderIsUnknown(t *testing.T) {
+	prov := &observeProvider{
+		name:  "aws",
+		types: []compute.ResourceType{compute.ResInstance},
+	}
+	observer := NewClusterObserver(newObserverRC(prov))
+	state := &model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "missing", compute.ResVPC, "rev1"),
+		},
+	}
+
+	result := observer.Observe(context.Background(), state)
+	if len(result.Errors) != 1 {
+		t.Fatalf("expected missing provider to be an observation error, got %v", result.Errors)
+	}
+	obs := result.Observed.ResourceByName("web")
+	if obs == nil || obs.Status != model.ObsUnknown {
+		t.Fatalf("missing provider must not be treated as not found, got %#v", obs)
+	}
+}
+
 func TestObserver_ObserveAndUpdate(t *testing.T) {
 	prov := &observeProvider{
 		name:  "docker",

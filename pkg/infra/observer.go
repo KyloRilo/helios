@@ -68,11 +68,15 @@ func (co *ClusterObserver) Observe(ctx context.Context, clusterState *model.Clus
 		if rs.ProviderID == "" && (rs.Status == model.ResStatusPending || rs.Status == model.ResStatusCreating) {
 			// There is no provider resource to inspect yet. Treat it as
 			// missing so the planner can create it instead of turning an
-			// empty-ID provider error into an unknown observation.
-			obs := model.NewNotFoundResource(clusterState.ClusterName, rs.ID.Name, rs.Provider, "observer")
-			obs.ID = rs.ID
-			observed.AddResource(obs)
-			continue
+			// empty-ID provider error into an unknown observation. If the
+			// provider itself is not registered, fall through so the
+			// configuration error remains visible.
+			if _, err := co.controller.Registry().ForType(rs.ResourceType); err == nil {
+				obs := model.NewNotFoundResource(clusterState.ClusterName, rs.ID.Name, rs.Provider, "observer")
+				obs.ID = rs.ID
+				observed.AddResource(obs)
+				continue
+			}
 		}
 
 		obs, err := co.observeResource(ctx, &rs)
