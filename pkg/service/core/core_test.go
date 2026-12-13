@@ -469,7 +469,7 @@ func TestHealthMonitorCircuitBreaker(t *testing.T) {
 }
 
 func TestHealthMonitorResetRestarts(t *testing.T) {
-	svc, _ := initRunningCluster(t)
+	svc, tp := initRunningCluster(t)
 	svc.SetHealthQuerier(&healthQuerierStub{
 		unhealthy: map[string]bool{"api": true},
 	})
@@ -480,15 +480,12 @@ func TestHealthMonitorResetRestarts(t *testing.T) {
 		hm.check(t.Context())
 	}
 
+	generationBeforeReset := tp.Generation("api")
+
 	hm.ResetRestarts("api")
-
-	apiRS := svc.ResourceState().ResourceByName("api")
-	currentID := apiRS.ProviderID
-
 	hm.check(t.Context())
 
-	apiRS = svc.ResourceState().ResourceByName("api")
-	if apiRS.ProviderID == currentID {
+	if tp.Generation("api") <= generationBeforeReset {
 		t.Error("expected restart to succeed after ResetRestarts")
 	}
 }
@@ -509,17 +506,121 @@ func TestHealthMonitorPersistsStateAfterRestart(t *testing.T) {
 }
 
 func TestHealthMonitorWarningStatusTriggersRestart(t *testing.T) {
-	svc, _ := initRunningCluster(t)
+	svc, tp := initRunningCluster(t)
 	svc.SetHealthQuerier(&warningQuerierStub{})
 
-	apiRS := svc.ResourceState().ResourceByName("api")
-	origID := apiRS.ProviderID
+	generationBefore := tp.Generation("api")
 
 	hm := NewHealthMonitor(svc, 50*time.Millisecond)
 	hm.check(t.Context())
 
-	apiRS = svc.ResourceState().ResourceByName("api")
-	if apiRS.ProviderID == origID {
+	if tp.Generation("api") <= generationBefore {
 		t.Error("expected warning status to trigger restart")
+	}
+}
+
+func TestApplyPlanReplanIsNoop(t *testing.T) {
+	tp := newTestProvider()
+	svc := initCreatedCluster(t, tp)
+
+	desired := desiredFromCluster(&model.HCluster{
+		Name: "test-cluster",
+		Services: []model.HService{
+			{Name: "db", Image: "postgres"},
+			{Name: "api", Image: "myapp:latest", DependsOn: []string{"db"}},
+			{Name: "web", Image: "nginx", DependsOn: []string{"api"}},
+		},
+	})
+
+	plan, err := svc.PlanUpdate(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyPlan(t.Context(), plan, desired); err != nil {
+		t.Fatalf("apply: %v", err)
+	}
+
+	webRS := svc.ResourceState().ResourceByName("web")
+	if webRS == nil {
+		t.Fatal("expected web resource state")
+	}
+	if webRS.Status != model.ResStatusActive {
+		t.Fatalf("web status = %s", webRS.Status)
+	}
+	if webRS.ProviderID == "" {
+		t.Fatal("expected web provider ID")
+	}
+	expanded, err := svc.expandDesired(desired)
+	if err != nil {
+		t.Fatalf("expand desired: %v", err)
+	}
+	webDesired := expanded.Lookup("web")
+	if webDesired == nil {
+		t.Fatal("web desired resource missing")
+	}
+	wantRev := model.ResourceRevisionForDesired(*webDesired)
+	if webRS.DesiredRev != wantRev {
+		t.Fatalf("desired revision = %q, want %q", webRS.DesiredRev, wantRev)
+	}
+	if webRS.LastOperation == nil || webRS.LastOperation.OperationID == "" {
+		t.Fatalf("last operation not recorded: %#v", webRS.LastOperation)
+	}
+
+	replan, err := svc.PlanUpdate(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replan.HasChanges() {
+		t.Fatalf("expected no-op replan, got %#v", replan.Actions)
+	}
+}
+
+func TestCreateCluster_PreservesServiceConfig(t *testing.T) {
+	tp := newTestProvider()
+	svc := initCluster(t.Context(), tp)
+	if err := svc.CreateCluster(t.Context()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+
+	conf := svc.GetConfig()
+	if conf == nil {
+		t.Fatal("config should be preserved")
+	}
+	if len(conf.Services) != 2 {
+		t.Fatalf("expected 2 services, got %d", len(conf.Services))
+	}
+	if conf.Services[0].Name != "db" || conf.Services[0].Build == nil {
+		t.Fatalf("service-level build config was not preserved: %#v", conf.Services[0])
+	}
+	if svc.DesiredState() == nil || !svc.DesiredState().Expanded {
+		t.Fatal("runtime desired state should be expanded")
+	}
+	if err := svc.StartCluster(t.Context()); err != nil {
+		t.Fatalf("start after expansion: %v", err)
+	}
+}
+
+func TestNewCoreService_ConfiguresReconcilerExpanders(t *testing.T) {
+	tp := newTestProvider()
+	reg := buildRegistry(tp)
+	expanders := infra.NewDefaultExpanderRegistry()
+	svc := NewCoreService(t.Context(), CoreArgs{
+		Conf:      genClusterConfig(),
+		Registry:  reg,
+		Expanders: expanders,
+	})
+
+	// The reconciler observes then plans. Expansion must be configured there so
+	// direct reconciliation paths behave like PlanUpdate.
+	if svc.reconciler == nil {
+		t.Fatal("expected reconciler")
+	}
+	desired := model.NewDesiredState(*genClusterConfig())
+	result := svc.reconciler.Reconcile(t.Context(), desired, initResourceState(desired))
+	if result.Status == infra.ReconcileFailed {
+		t.Fatalf("reconciler expansion failed: %s", result.Error)
+	}
+	if len(result.Plan.Actions) == 0 {
+		t.Fatal("expected expanded plan actions")
 	}
 }

@@ -95,6 +95,7 @@ type CoreService struct {
 	executor   *infra.PlanExecutor
 	opExecutor *infra.OperationExecutor
 	observer   *infra.ClusterObserver
+	expanders  *infra.ExpanderRegistry
 
 	// Runtime state
 	desired *model.DesiredState
@@ -138,7 +139,7 @@ func (cs *CoreService) GetNodes() []*compute.Node {
 	nodes := make([]*compute.Node, 0, len(cs.state.Resources))
 	for _, rs := range cs.state.Resources {
 		var node *compute.Node
-		if svc := cs.findService(rs.ID.Name); svc != nil {
+		if svc := cs.findService(rs.ID.Key()); svc != nil {
 			node = NodeFromService(*svc)
 		} else {
 			node = compute.NewNode(
@@ -315,10 +316,49 @@ func initResourceState(desired *model.DesiredState) *model.ClusterResourceState 
 		UpdatedAt:   time.Now().UTC(),
 	}
 	for _, dr := range desired.Resources {
-		rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
+		rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), model.ResourceRevisionForDesired(dr))
+		rs.DependsOn = append([]string(nil), dr.DependsOn...)
 		crs.Resources = append(crs.Resources, *rs)
 	}
 	return crs
+}
+
+func (cs *CoreService) expandDesired(desired *model.DesiredState) (*model.DesiredState, error) {
+	prepared := cloneDesiredState(desired)
+	networkName := "helios-" + prepared.ClusterName
+	for i := range prepared.Resources {
+		prepared.Resources[i].Service.Networks = appendUnique(
+			prepared.Resources[i].Service.Networks, networkName,
+		)
+	}
+
+	if cs.expanders == nil {
+		return prepared, nil
+	}
+	return infra.ExpandServices(prepared, cs.expanders)
+}
+
+func cloneDesiredState(desired *model.DesiredState) *model.DesiredState {
+	if desired == nil {
+		return nil
+	}
+	clone := *desired
+	clone.Resources = make([]model.DesiredResource, len(desired.Resources))
+	for i := range desired.Resources {
+		clone.Resources[i] = desired.Resources[i].Clone()
+	}
+	return &clone
+}
+
+// expandAndPrepare updates runtime desired/config from the provided desired
+// state and returns the expanded form used by the planner/executor.
+func (cs *CoreService) expandAndPrepare(desired *model.DesiredState) (*model.DesiredState, error) {
+	expanded, err := cs.expandDesired(desired)
+	if err != nil {
+		return nil, err
+	}
+	cs.desired = expanded
+	return expanded, nil
 }
 
 // CreateCluster builds desired state from the config, then runs the reconciler
@@ -328,19 +368,16 @@ func (cs *CoreService) CreateCluster(ctx context.Context) error {
 		return err
 	}
 
-	// Build desired state and initialize resource tracking
-	cs.desired = model.NewDesiredState(*cs.conf)
-	cs.state = initResourceState(cs.desired)
-
-	// Add network to each resource's service spec
-	networkName := "helios-" + cs.conf.Name
-	for i := range cs.desired.Resources {
-		cs.desired.Resources[i].Service.Networks = appendUnique(
-			cs.desired.Resources[i].Service.Networks, networkName,
-		)
+	// Build desired state, expand it into provider resources, and initialize
+	// tracking against the same expanded view used by planning/execution.
+	desired, err := cs.expandAndPrepare(model.NewDesiredState(*cs.conf))
+	if err != nil {
+		return fmt.Errorf("expanding desired state: %w", err)
 	}
+	cs.state = initResourceState(desired)
 
 	// Create the cluster network via the provider
+	networkName := "helios-" + cs.conf.Name
 	if nm, ok := cs.networkManager(); ok {
 		if err := nm.CreateNetwork(ctx, networkName); err != nil {
 			return fmt.Errorf("failed to create network: %w", err)
@@ -348,7 +385,7 @@ func (cs *CoreService) CreateCluster(ctx context.Context) error {
 	}
 
 	// Run reconciliation — creates all resources
-	result := cs.reconciler.Reconcile(ctx, cs.desired, cs.state)
+	result := cs.reconciler.Reconcile(ctx, desired, cs.state)
 	if result.Status == infra.ReconcileFailed {
 		return fmt.Errorf("cluster creation failed: %s", result.Error)
 	}
@@ -468,8 +505,11 @@ func (cs *CoreService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPlan
 		return nil, fmt.Errorf("no current state to diff against")
 	}
 
-	plan := cs.planner.Plan(desired, cs.state, nil)
-	return plan, nil
+	expanded, err := cs.expandDesired(desired)
+	if err != nil {
+		return nil, fmt.Errorf("expanding desired state: %w", err)
+	}
+	return cs.planner.Plan(expanded, cs.state, nil), nil
 }
 
 // ApplyPlan executes a previously generated plan and updates internal state.
@@ -478,22 +518,19 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 		return nil
 	}
 
-	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
-
-	// Update desired state and config to reflect the new target
-	cs.desired = desired
+	if _, err := cs.expandAndPrepare(desired); err != nil {
+		return fmt.Errorf("expanding desired state: %w", err)
+	}
+	// Preserve the caller's service-level configuration; expanded infrastructure
+	// belongs only in desired/runtime state.
 	cs.conf = &model.HCluster{
 		Name:     desired.ClusterName,
 		Services: desired.ToHServices(),
 	}
 
-	// Add new resources to state tracking
-	for _, dr := range desired.Resources {
-		if cs.state.ResourceByName(dr.ID.Name) == nil {
-			rs := model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), desired.Revision)
-			cs.state.UpsertResource(*rs)
-		}
-	}
+	// Ensure every desired resource is tracked before execution so the
+	// executor can persist provider IDs and operation metadata.
+	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
 
 	// Register successfully created resources
 	cs.registerAllActiveNodes()
@@ -571,7 +608,7 @@ func (cs *CoreService) registerAllActiveNodes() {
 		if rs.Status != model.ResStatusActive || rs.ProviderID == "" {
 			continue
 		}
-		svc := cs.findService(rs.ID.Name)
+		svc := cs.findService(rs.ID.Key())
 		if svc == nil {
 			continue
 		}
@@ -590,7 +627,19 @@ func (cs *CoreService) findService(name string) *model.HService {
 			return &cs.conf.Services[i]
 		}
 	}
-	return nil
+	var match *model.HService
+	for i := range cs.conf.Services {
+		svc := &cs.conf.Services[i]
+		key := model.ResourceID{Cluster: cs.conf.Name, Name: svc.Name}.Key()
+		if key != name {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = svc
+	}
+	return match
 }
 
 func (cs *CoreService) deregisterNode(node *compute.Node) {
@@ -649,6 +698,7 @@ type CoreArgs struct {
 	Conf      *model.HCluster
 	Registry  *infra.Registry
 	Registrar ServiceRegistrar
+	Expanders *infra.ExpanderRegistry
 }
 
 func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
@@ -659,11 +709,17 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 
 	controller := infra.NewResourceController(reg)
 	observer := infra.NewClusterObserver(controller)
-	planner := infra.NewInfraPlanner()
+	planner := infra.NewInfraPlanner(infra.WithTranslator(controller))
 	executor := infra.NewPlanExecutor(controller)
 	opExecutor := infra.NewOperationExecutor(executor)
+
+	expanders := args.Expanders
+	if expanders == nil {
+		expanders = infra.NewDefaultExpanderRegistry()
+	}
 	reconciler := infra.NewReconciler(observer, planner, opExecutor,
 		infra.WithReconcilePolicy(infra.PolicyAutoCorrect),
+		infra.WithExpanders(expanders),
 	)
 
 	return CoreService{
@@ -677,6 +733,7 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 		executor:     executor,
 		opExecutor:   opExecutor,
 		reconciler:   reconciler,
+		expanders:    expanders,
 	}
 }
 

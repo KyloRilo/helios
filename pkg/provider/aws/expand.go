@@ -2,6 +2,7 @@ package aws
 
 import (
 	"fmt"
+	"sort"
 
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
@@ -54,9 +55,10 @@ func (e *AWSExpander) Expand(clusterName string, resource model.DesiredResource)
 		ResourceType: compute.ResVPC,
 		Status:       compute.Ready,
 		Properties: map[string]any{
-			"cidr_block":          e.defaultVPCCIDR,
-			"enable_dns_support":  true,
-			"enable_dns_hostnames": true,
+			"cidr_block":              e.defaultVPCCIDR,
+			"enable_dns_support":      true,
+			"enable_dns_hostnames":    true,
+			infra.ProviderMetadataKey: "aws",
 		},
 	}
 	if err := c.AddResource(vpc); err != nil {
@@ -69,8 +71,9 @@ func (e *AWSExpander) Expand(clusterName string, resource model.DesiredResource)
 		ResourceType: compute.ResSubnet,
 		Status:       compute.Ready,
 		Properties: map[string]any{
-			"cidr_block": e.defaultSubnetCIDR,
-			"vpc_id":     infra.ResourceRef{ResourceName: vpc.Name, OutputKey: "id", Ref: true},
+			"cidr_block":              e.defaultSubnetCIDR,
+			"vpc_id":                  infra.ResourceRef{ResourceName: vpc.Name, OutputKey: "vpc_id", Ref: true},
+			infra.ProviderMetadataKey: "aws",
 		},
 		DependsOn: []string{vpc.Name},
 	}
@@ -84,21 +87,23 @@ func (e *AWSExpander) Expand(clusterName string, resource model.DesiredResource)
 		ResourceType: compute.ResSecurityGroup,
 		Status:       compute.Ready,
 		Properties: map[string]any{
-			"vpc_id":      infra.ResourceRef{ResourceName: vpc.Name, OutputKey: "id", Ref: true},
-			"description": fmt.Sprintf("Security group for %s", resource.ID.Name),
+			"vpc_id":                  infra.ResourceRef{ResourceName: vpc.Name, OutputKey: "vpc_id", Ref: true},
+			"description":             fmt.Sprintf("Security group for %s", resource.ID.Name),
+			infra.ProviderMetadataKey: "aws",
 		},
 		DependsOn: []string{vpc.Name},
 	}
 
-	if svc.Ports != nil {
-		ingress := make([]map[string]any, 0)
-		for hostPort, containerPort := range svc.Ports {
-			ingress = append(ingress, map[string]any{
-				"from_port": hostPort,
-				"to_port":   containerPort,
-				"protocol":  "tcp",
-				"cidr":      "0.0.0.0/0",
-			})
+	if len(svc.Ports) > 0 {
+		hostPorts := make([]string, 0, len(svc.Ports))
+		for hostPort := range svc.Ports {
+			hostPorts = append(hostPorts, hostPort)
+		}
+		sort.Strings(hostPorts)
+		ingress := make([]string, 0, len(svc.Ports))
+		for _, hostPort := range hostPorts {
+			containerPort := svc.Ports[hostPort]
+			ingress = append(ingress, fmt.Sprintf("tcp %s %s 0.0.0.0/0", hostPort, containerPort))
 		}
 		sg.Properties["ingress_rules"] = ingress
 	}
@@ -114,29 +119,34 @@ func (e *AWSExpander) Expand(clusterName string, resource model.DesiredResource)
 		ami = svc.Image
 	}
 
+	labels := make(map[string]string, len(svc.Labels)+len(svc.Environment))
+	for key, value := range svc.Labels {
+		labels[key] = value
+	}
+	for key, value := range svc.Environment {
+		labels[key] = value
+	}
+
 	instance := &compute.Node{
 		Name:         resource.ID.Name,
 		ResourceType: compute.ResInstance,
 		Status:       compute.Ready,
 		Hostname:     svc.Hostname,
-		Labels:       svc.Labels,
+		Labels:       labels,
 		Properties: map[string]any{
 			"ami":           ami,
 			"instance_type": instanceType,
-			"subnet_id":     infra.ResourceRef{ResourceName: subnet.Name, OutputKey: "id", Ref: true},
+			"subnet_id":     infra.ResourceRef{ResourceName: subnet.Name, OutputKey: "subnet_id", Ref: true},
 			"security_group_ids": []any{
-				infra.ResourceRef{ResourceName: sg.Name, OutputKey: "id", Ref: true},
+				infra.ResourceRef{ResourceName: sg.Name, OutputKey: "group_id", Ref: true},
 			},
+			infra.ProviderMetadataKey: "aws",
 		},
 		DependsOn: []string{subnet.Name, sg.Name},
 	}
 
 	if svc.Command != "" {
 		instance.Properties["user_data"] = svc.Command
-	}
-
-	if svc.Environment != nil {
-		instance.Properties["tags"] = svc.Environment
 	}
 
 	if resource.DependsOn != nil {
@@ -147,11 +157,24 @@ func (e *AWSExpander) Expand(clusterName string, resource model.DesiredResource)
 		return nil, err
 	}
 
-	// Expose outputs for cross-service references
-	c.ExposeOutput("instance_id", resource.ID.Name, "id")
-	c.ExposeOutput("vpc_id", vpc.Name, "id")
-	c.ExposeOutput("subnet_id", subnet.Name, "id")
-	c.ExposeOutput("security_group_id", sg.Name, "id")
+	// Expose outputs for cross-service references. Output keys match the
+	// keys the AWS provider writes into Node.Outputs.
+	infra.DeclareOutputs(vpc, infra.OutputDeclaration{Name: "vpc_id", Type: "id"})
+	infra.DeclareOutputs(subnet, infra.OutputDeclaration{Name: "subnet_id", Type: "id"})
+	infra.DeclareOutputs(sg, infra.OutputDeclaration{Name: "group_id", Type: "id"})
+	infra.DeclareOutputs(instance, infra.OutputDeclaration{Name: "instance_id", Type: "id"})
+	for _, output := range []struct {
+		name, resource, key string
+	}{
+		{"instance_id", resource.ID.Name, "instance_id"},
+		{"vpc_id", vpc.Name, "vpc_id"},
+		{"subnet_id", subnet.Name, "subnet_id"},
+		{"security_group_id", sg.Name, "group_id"},
+	} {
+		if err := c.ExposeOutput(output.name, output.resource, output.key); err != nil {
+			return nil, err
+		}
+	}
 
 	return c, nil
 }

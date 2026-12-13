@@ -400,7 +400,13 @@ Helios uses Go's standard testing framework.
 ### Unit Tests
 
 ```bash
-go test -v ./pkg/...
+make unit
+```
+
+Run the race detector with:
+
+```bash
+make race
 ```
 
 ### Integration Tests

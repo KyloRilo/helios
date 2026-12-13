@@ -35,8 +35,8 @@ const (
 type LifecycleCategory string
 
 const (
-	LifecycleFull        LifecycleCategory = "full"
-	LifecycleCreateOnly  LifecycleCategory = "create_destroy"
+	LifecycleFull       LifecycleCategory = "full"
+	LifecycleCreateOnly LifecycleCategory = "create_destroy"
 )
 
 func (rt ResourceType) LifecycleCategory() LifecycleCategory {
@@ -110,11 +110,25 @@ func (p Ports) ToStringArray() []string {
 }
 
 type Healthcheck struct {
-	Test        string `json:"test,omitempty"`
+	Name   string   `json:"name,omitempty"`
+	Test   string   `json:"test,omitempty"`
+	HTTP   string   `json:"http,omitempty"`
+	Method string   `json:"method,omitempty"`
+	TCP    string   `json:"tcp,omitempty"`
+	UDP    string   `json:"udp,omitempty"`
+	GRPC   string   `json:"grpc,omitempty"`
+	Args   []string `json:"args,omitempty"`
+
 	Interval    string `json:"interval,omitempty"`
 	Timeout     string `json:"timeout,omitempty"`
 	Retries     int    `json:"retries,omitempty"`
 	StartPeriod string `json:"start_period,omitempty"`
+
+	TLSSkipVerify          bool   `json:"tls_skip_verify,omitempty"`
+	GRPCUseTLS             bool   `json:"grpc_use_tls,omitempty"`
+	SuccessBeforePassing   int    `json:"success_before_passing,omitempty"`
+	FailuresBeforeCritical int    `json:"failures_before_critical,omitempty"`
+	DeregisterAfter        string `json:"deregister_after,omitempty"`
 }
 
 type Resources struct {

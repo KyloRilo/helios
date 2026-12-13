@@ -25,6 +25,7 @@ func (p *Provider) Translate(resource model.DesiredResource) (*infra.ResourceTra
 		return nil, err
 	}
 
+	resource = resource.Clone()
 	rt := resource.EffectiveType()
 	node := &compute.Node{
 		Name:         resource.ID.Name,

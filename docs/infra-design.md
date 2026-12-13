@@ -190,7 +190,7 @@ func (a *AWSProvider) TranslateInstanceDef(def InstanceDef) *compute.Node {
 }
 ```
 
-The construct system's `Construct.Resources()` produces `[]compute.Node` directly — constructs are the new authoring path; `NodeFromService` is the HCL→Docker bridge.
+The construct system's `Construct.Resources()` produces `[]compute.Node` directly — constructs are the new authoring path; `NodeFromService` is the HCL→Docker bridge. Service expansion materializes provider constructs into `DesiredState` with canonical scoped identities; `DesiredState.Outputs` carries public construct outputs into plans so cross-service references resolve from provider outputs recorded in `ResourceState.Outputs`. Expansion is idempotent once `DesiredState.Expanded` is set.
 
 ### 3.6 CoreService → heterogeneous resource orchestration
 
@@ -217,7 +217,7 @@ The construct system's `Construct.Resources()` produces `[]compute.Node` directl
 
 - **Inspection:** `ByType()`, `ByScope()`, `Dependencies()`, `Scopes()` for querying without provider execution.
 
-- **Node serialization:** `compute.Node` and all nested types have JSON tags. `ResourceRef` values in `Properties` serialize with a `_ref` marker and round-trip through `infra.IsResourceRef()`.
+- **Node serialization:** `compute.Node` and all nested types have JSON tags. `ResourceRef` values in `Properties` serialize with a `_ref` marker and round-trip through `infra.IsResourceRef()`. Reference extraction, validation, dependency inference, and execution-time resolution recurse through maps, slices, and arrays; resolution uses canonical scoped identities and public construct outputs.
 
 `DiffTarget` still exists for the legacy `Diff()` function. Future work: replace with `ResourceRevision`-based diffing that compares content hashes of full node definitions.
 

@@ -94,21 +94,33 @@ func (os *ObservedState) SetError(err string) {
 	os.Error = err
 }
 
-// ResourceByName returns the observed resource with the given name, or nil.
+// ResourceByName returns the observed resource with the given canonical key,
+// or nil. For compatibility, an unambiguous bare name is also accepted.
 func (os *ObservedState) ResourceByName(name string) *ObservedResource {
 	for i := range os.Resources {
-		if os.Resources[i].ID.Name == name {
+		if os.Resources[i].ID.Key() == name {
 			return &os.Resources[i]
 		}
 	}
-	return nil
+	var match *ObservedResource
+	for i := range os.Resources {
+		r := &os.Resources[i]
+		if r.ID.Name != name {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = r
+	}
+	return match
 }
 
-// ResourceMap returns a name-indexed map of observed resources.
+// ResourceMap returns observed resources indexed by canonical scoped key.
 func (os *ObservedState) ResourceMap() map[string]*ObservedResource {
 	m := make(map[string]*ObservedResource, len(os.Resources))
 	for i := range os.Resources {
-		m[os.Resources[i].ID.Name] = &os.Resources[i]
+		m[os.Resources[i].ID.Key()] = &os.Resources[i]
 	}
 	return m
 }
@@ -191,29 +203,24 @@ func NewUnknownResource(clusterName, name, provider, source, errMsg string) Obse
 // based on the desired state's resource names. Resources in desired but missing
 // from observed are added as not-found observations.
 func (os *ObservedState) CorrelateWithDesired(desired *DesiredState) {
-	desiredNames := make(map[string]bool, len(desired.Resources))
-	for _, r := range desired.Resources {
-		desiredNames[r.ID.Name] = true
+	desiredByKey := make(map[string]*DesiredResource, len(desired.Resources))
+	for i := range desired.Resources {
+		desiredByKey[desired.Resources[i].ID.Key()] = &desired.Resources[i]
 	}
 
 	for i := range os.Resources {
-		os.Resources[i].Declared = desiredNames[os.Resources[i].ID.Name]
+		_, os.Resources[i].Declared = desiredByKey[os.Resources[i].ID.Key()]
 	}
 
-	desiredProviders := make(map[string]string, len(desired.Resources))
-	for _, r := range desired.Resources {
-		desiredProviders[r.ID.Name] = r.Provider
-	}
-
-	observedNames := make(map[string]bool, len(os.Resources))
+	observedKeys := make(map[string]bool, len(os.Resources))
 	for _, r := range os.Resources {
-		observedNames[r.ID.Name] = true
+		observedKeys[r.ID.Key()] = true
 	}
-	for name := range desiredNames {
-		if !observedNames[name] {
+	for key, desiredResource := range desiredByKey {
+		if !observedKeys[key] {
 			os.Resources = append(os.Resources, ObservedResource{
-				ID:         ResourceID{Cluster: os.ClusterName, Name: name},
-				Provider:   desiredProviders[name],
+				ID:         desiredResource.ID,
+				Provider:   desiredResource.Provider,
 				Status:     ObsNotFound,
 				Health:     HealthUnknown,
 				Declared:   true,
@@ -224,7 +231,7 @@ func (os *ObservedState) CorrelateWithDesired(desired *DesiredState) {
 	}
 
 	sort.Slice(os.Resources, func(i, j int) bool {
-		return os.Resources[i].ID.Name < os.Resources[j].ID.Name
+		return os.Resources[i].ID.Key() < os.Resources[j].ID.Key()
 	})
 }
 

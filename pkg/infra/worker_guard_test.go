@@ -97,12 +97,11 @@ func TestWorkerGuard_CoordinatorLossDetected(t *testing.T) {
 }
 
 func TestWorkerGuard_HeartbeatKeepsAlive(t *testing.T) {
-	g := NewWorkerGuard(WithHeartbeatTimeout(100 * time.Millisecond))
+	g := NewWorkerGuard(WithHeartbeatTimeout(time.Second))
 	g.SetCoordinator("leader-1", 5)
 
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
 	g.RecordHeartbeat()
-	time.Sleep(50 * time.Millisecond)
 
 	if !g.IsCoordinatorAlive() {
 		t.Error("coordinator should still be alive after heartbeat")

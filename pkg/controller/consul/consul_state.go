@@ -158,7 +158,7 @@ func (c *ConsulStateStore) SaveSingleResourceState(clusterName string, rs *model
 	if err != nil {
 		return fmt.Errorf("marshaling single resource state: %w", err)
 	}
-	return c.store.SaveSingleResource(clusterName, rs.ID.Name, data)
+	return c.store.SaveSingleResource(clusterName, rs.ID.Key(), data)
 }
 
 func (c *ConsulStateStore) DeleteResourceState(clusterName string) error {

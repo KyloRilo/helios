@@ -98,21 +98,23 @@ func ValidateConstruct(c Construct, scope *Scope) error {
 // duplicate detection, and recursive flattening. Composition is pure data
 // manipulation — no provider operations are performed.
 type BaseConstruct struct {
-	name      string
-	resources []*compute.Node
-	children  []Construct
-	names     map[string]bool
-	outputs   []ConstructOutput
+	name         string
+	resources    []*compute.Node
+	children     []Construct
+	names        map[string]bool
+	outputs      []ConstructOutput
+	autoDeclared map[string]bool
 }
 
 func NewConstruct(name string) *BaseConstruct {
 	return &BaseConstruct{
-		name:  name,
-		names: make(map[string]bool),
+		name:         name,
+		names:        make(map[string]bool),
+		autoDeclared: make(map[string]bool),
 	}
 }
 
-func (c *BaseConstruct) Name() string              { return c.name }
+func (c *BaseConstruct) Name() string               { return c.name }
 func (c *BaseConstruct) Resources() []*compute.Node { return c.resources }
 func (c *BaseConstruct) Children() []Construct      { return c.children }
 
@@ -159,13 +161,42 @@ func (o ConstructOutput) Ref() ResourceRef {
 
 // ExposeOutput declares a public output that maps to an internal resource's output.
 func (c *BaseConstruct) ExposeOutput(outputName, resourceName, outputKey string) error {
-	if !c.names[resourceName] {
+	var resource *compute.Node
+	for _, candidate := range c.resources {
+		if candidate.Name == resourceName {
+			resource = candidate
+			break
+		}
+	}
+	if resource == nil {
 		return fmt.Errorf("cannot expose output from unknown resource %q in construct %q", resourceName, c.name)
 	}
 	for _, o := range c.outputs {
 		if o.OutputName == outputName {
 			return fmt.Errorf("duplicate output name %q in construct %q", outputName, c.name)
 		}
+	}
+	if resource.Properties == nil {
+		resource.Properties = make(map[string]any)
+	}
+	decls := GetOutputDeclarations(resource)
+	found := false
+	for _, decl := range decls {
+		if decl.Name == outputKey {
+			found = true
+			break
+		}
+	}
+	if !found {
+		_, explicit := resource.Properties["_output_declarations"]
+		auto := explicit && c.autoDeclared[resourceName]
+		if explicit && !auto {
+			return fmt.Errorf("resource %q does not declare output %q", resourceName, outputKey)
+		}
+		// ExposeOutput is both the authoring convenience and the declaration
+		// boundary. Appending here preserves multiple outputs on one resource.
+		resource.Properties["_output_declarations"] = append(decls, OutputDeclaration{Name: outputKey})
+		c.autoDeclared[resourceName] = true
 	}
 	c.outputs = append(c.outputs, ConstructOutput{
 		OutputName:   outputName,
@@ -260,5 +291,5 @@ func IsResourceRef(v any) (ResourceRef, bool) {
 	if name == "" || key == "" {
 		return ResourceRef{}, false
 	}
-	return ResourceRef{ResourceName: name, OutputKey: key}, true
+	return ResourceRef{ResourceName: name, OutputKey: key, Ref: true}, true
 }

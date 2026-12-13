@@ -14,7 +14,7 @@ High-level orchestration services that compose controllers into cluster lifecycl
 
 `pkg/service/core/core.go`
 
-The main orchestrator. Holds a `ComputeController` and a cluster config (`HCluster`), and manages the full container lifecycle through a dependency-aware graph.
+The main orchestrator. Holds the provider registry, planner, executor, observer, reconciler, and expander registry. It expands service-level desired state into provider resources for runtime planning/execution while preserving the caller's original `HCluster` service configuration for subsequent lifecycle operations. The reconciler is configured with the same expander registry, and already-expanded state is not expanded again.
 
 **Lifecycle phases** — each operates on the cluster graph level-by-level, collecting all failures rather than short-circuiting:
 
@@ -58,7 +58,7 @@ During bootstrap, infra services (consul, vault, otel) are created before Consul
 
 **Health querying:** CoreService also defines a `HealthQuerier` interface (`ServiceHealth(name) → []ServiceHealthEntry`) and a `ServiceHealthEntry` type (ServiceID, ServiceName, Status). Set via `SetHealthQuerier`. Used by the health monitor to read Consul's aggregated health state instead of polling Docker directly.
 
-**Construction:** `NewCoreService(ctx, CoreArgs)` — `CoreArgs.Stub` accepts a `*ComputeController` for test injection; otherwise creates a real controller via `NewComputeController`.
+**Construction:** `NewCoreService(ctx, CoreArgs)` accepts an `infra.Registry`. Production CLI and leader composition roots build it with `provider.NewDefaultRegistry(ctx)`, which registers the Docker `infra.Provider` adapter; tests may inject a registry containing fakes. Docker initialization failures are returned/fatal at the composition root rather than silently leaving an empty registry.
 
 ---
 

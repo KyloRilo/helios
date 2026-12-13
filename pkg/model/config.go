@@ -106,27 +106,28 @@ func (cfg HCluster) IsValid() (bool, error) {
 
 type HService struct {
 	HConfig
-	ID          string
-	Name        string            `hcl:"name,label"`
-	Image       string            `hcl:"image,optional"`
-	Build       *Build            `hcl:"build,block"`
-	Command     string            `hcl:"command,optional"`
-	Volumes     map[string]string `hcl:"volumes,optional"`
-	Environment map[string]string `hcl:"environment,optional"`
-	Hostname    string            `hcl:"hostname,optional"`
-	Ports       map[string]string `hcl:"ports,optional"`
-	Expose      []string          `hcl:"expose,optional"`
-	DependsOn   []string          `hcl:"depends_on,optional"`
-	Entrypoint  string            `hcl:"entrypoint,optional"`
-	WorkingDir  string            `hcl:"working_dir,optional"`
-	User        string            `hcl:"user,optional"`
-	Labels      map[string]string `hcl:"labels,optional"`
-	EnvFile     string            `hcl:"env_file,optional"`
-	Restart     string            `hcl:"restart,optional"`
-	Replicas    int               `hcl:"replicas,optional"`
-	Networks    []string          `hcl:"networks,optional"`
+	ID           string
+	Provider     string            `hcl:"provider,optional"`
+	Name         string            `hcl:"name,label"`
+	Image        string            `hcl:"image,optional"`
+	Build        *Build            `hcl:"build,block"`
+	Command      string            `hcl:"command,optional"`
+	Volumes      map[string]string `hcl:"volumes,optional"`
+	Environment  map[string]string `hcl:"environment,optional"`
+	Hostname     string            `hcl:"hostname,optional"`
+	Ports        map[string]string `hcl:"ports,optional"`
+	Expose       []string          `hcl:"expose,optional"`
+	DependsOn    []string          `hcl:"depends_on,optional"`
+	Entrypoint   string            `hcl:"entrypoint,optional"`
+	WorkingDir   string            `hcl:"working_dir,optional"`
+	User         string            `hcl:"user,optional"`
+	Labels       map[string]string `hcl:"labels,optional"`
+	EnvFile      string            `hcl:"env_file,optional"`
+	Restart      string            `hcl:"restart,optional"`
+	Replicas     int               `hcl:"replicas,optional"`
+	Networks     []string          `hcl:"networks,optional"`
 	Healthchecks []Healthcheck     `hcl:"healthcheck,block"`
-	Resources   *Resources        `hcl:"resources,block"`
+	Resources    *Resources        `hcl:"resources,block"`
 }
 
 var validRestartPolicies = map[compute.RestartPolicy]bool{
@@ -232,11 +233,11 @@ func (cfg LeaderConfig) IsValid() (bool, error) {
 
 type WorkerConfig struct {
 	HConfig
-	Name         string `hcl:"name"`
-	ClusterName  string `hcl:"cluster_name,optional"`
-	Host         string `hcl:"host,optional"`
-	Port         int    `hcl:"port,optional"`
-	ProjectDir   string `hcl:"project_dir,optional"`
+	Name        string `hcl:"name"`
+	ClusterName string `hcl:"cluster_name,optional"`
+	Host        string `hcl:"host,optional"`
+	Port        int    `hcl:"port,optional"`
+	ProjectDir  string `hcl:"project_dir,optional"`
 }
 
 func ParseManifest(confStr string, overrides ...map[string]cty.Value) (*HManifest, error) {

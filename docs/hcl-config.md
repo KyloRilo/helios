@@ -37,6 +37,7 @@ A service must have either `image` or a `build` block — not both.
 | Attribute | Type | Notes |
 |---|---|---|
 | `image` | string | Container image (required if no `build`) |
+| `provider` | string | Optional provider name; defaults to `docker` |
 | `build` | block | Has `context`, `dockerfile`, optional `args` and `target` |
 | `command`, `entrypoint` | string | Override container defaults |
 | `ports` | map | `"host" = "container"` |

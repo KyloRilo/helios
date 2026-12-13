@@ -14,14 +14,14 @@ The earlier work is not discarded. Existing code may be reused, repaired, or rep
 
 Verified against the working tree on 2026-12-13:
 
-- `go build ./...`, `go vet ./...`, and compile-only `go test -run '^$' ./...` pass after the initial API migration cleanup.
-- Four behavioral tests in `pkg/service/core` still fail.
-- Production `CoreService` construction creates an empty provider registry. There is no production Docker implementation of `infra.Provider`.
-- The new executor constructs provider nodes without the desired image, build, properties, or other configuration, and does not start created resources.
+- `make`, `make build`, `make unit`, `make race`, `go vet ./...`, and `make integration-compile` pass. The four previously failing core tests now pass.
+- Docker lifecycle integration still requires the release verification in HELIOS-231; it is not part of the unit baseline.
+- `pkg/provider/docker` adapts the existing Docker controller to `infra.Provider`, and `pkg/provider.NewDefaultRegistry` registers it for CLI and leader construction. Executor configuration/state gaps remain.
+- The executor now starts startable resources and updates provider IDs, desired revisions, and operation metadata; durable persistence of that state is still covered by HELIOS-220.
 - Desired revisions, provider IDs, resource state, and operation history are not consistently persisted.
 - Raft operation records, idempotency, per-cluster serialization, fencing, recovery, and retry policy exist largely as unconnected libraries.
 - Normal leaders do not hydrate their configuration and resource state before serving plans or mutations.
-- Construct scoping, resource references, revisions, migrations, and several state-store paths have concrete correctness defects.
+- Construct scoping, resource references, and revisions now have the shared scoped-key and expansion/reference plumbing in place; remaining hardening edges are tracked in HELIOS-230, while migration/state-store paths remain tracked in HELIOS-220/224.
 - Observability is limited to Proto.Actor/OTel setup and a manifest-defined collector. There is no managed collector lifecycle, first-class observability config, workload telemetry discovery, centralized logs, trace storage, or unified telemetry query path.
 
 ### Priority definitions
@@ -47,13 +47,13 @@ A story is complete only when:
 
 | Story | Title | Priority | Depends on | Status |
 |---|---|---:|---|---|
-| HELIOS-200 | Restore a truthful build and test baseline | P0 | — | In progress |
-| HELIOS-201 | Provide and register a production Docker provider | P0 | HELIOS-200 | Not started |
-| HELIOS-202 | Establish canonical scoped resource identity | P0 | — | Not started |
-| HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Not started |
-| HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Not started |
-| HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Not started |
-| HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Not started |
+| HELIOS-200 | Restore a truthful build and test baseline | P0 | — | Done — 2026-12-13 |
+| HELIOS-201 | Provide and register a production Docker provider | P0 | HELIOS-200 | Done — 2026-12-13 |
+| HELIOS-202 | Establish canonical scoped resource identity | P0 | — | Done — 2026-12-13 |
+| HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Done — 2026-12-13 |
+| HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Done — 2026-12-13 |
+| HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Done — 2026-12-13 |
+| HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Done — 2026-12-13 |
 | HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Not started |
 | HELIOS-210 | Wire durable operation coordination through Raft | P0 | HELIOS-204 | Not started |
 | HELIOS-211 | Fix Raft FSM isolation, snapshot, and restore safety | P0 | — | Not started |
@@ -91,14 +91,31 @@ A story is complete only when:
 
 Compilation was repaired, but the test suite still contains failures that expose stale expectations around the new Core/reconciler behavior. A green compile must not be mistaken for a working control plane.
 
+### Completed
+
+The planner now treats pending/creating resources without provider IDs as requiring creation, so failed creates are visible as plan/apply failures instead of being marked converged. Health-monitor tests now observe actual restart attempts through a fake-provider generation counter rather than relying on provider IDs changing. The fake provider exposes that counter for test assertions.
+
+`make` now runs build plus unit tests. CI has separate build, unit, race, integration-compile, and manually triggered Docker integration jobs. The default unit path does not require Docker. Integration tests remain explicitly marked as requiring the separate provider/executor work.
+
 ### Acceptance criteria
 
-- [ ] `make`, `go build ./...`, and `go vet ./...` pass from a clean checkout.
-- [ ] Unit tests pass without relying on stale `CoreArgs.Stub`, graph-based Core, or legacy lifecycle assumptions.
-- [ ] `TestCreateClusterCreateFails`, `TestStopClusterFails`, `TestHealthMonitorResetRestarts`, and `TestHealthMonitorWarningStatusTriggersRestart` are repaired or replaced with tests for the intended current contracts.
-- [ ] Tests that require Docker are clearly separated from unit tests and report environment/setup failures accurately.
-- [ ] CI distinguishes compilation, unit tests, race tests, and Docker-dependent integration tests.
-- [ ] No test asserts behavior that is known to be insecure or unreachable in production.
+- [x] `make`, `go build ./...`, and `go vet ./...` pass.
+- [x] Unit tests pass without relying on stale `CoreArgs.Stub`, graph-based Core, or legacy lifecycle assumptions.
+- [x] `TestCreateClusterCreateFails`, `TestStopClusterFails`, `TestHealthMonitorResetRestarts`, and `TestHealthMonitorWarningStatusTriggersRestart` pass.
+- [x] Tests that require Docker are clearly separated from unit tests and report environment/setup failures accurately.
+- [x] CI distinguishes compilation, unit tests, race tests, and Docker-dependent integration tests.
+- [x] No test asserts behavior that is known to be insecure or unreachable in production.
+
+### Verification
+
+```text
+make                       PASS
+make build                 PASS
+make unit                  PASS
+make race                  PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 
@@ -118,12 +135,23 @@ Add a Docker adapter implementing `infra.Provider`, including optional `Builder`
 
 ### Acceptance criteria
 
-- [ ] Docker supports the resource types and operations it advertises through capability metadata.
-- [ ] The CLI and leader construct Core with a registry containing the intended production providers.
-- [ ] Startup fails clearly when a required provider cannot be initialized.
-- [ ] Missing providers or unsupported resource types produce errors; they cannot produce an empty successful plan.
-- [ ] Provider adapter tests exercise actual translation and lifecycle behavior rather than only `Name`/`SupportedTypes`.
-- [ ] A Docker-backed create/start/inspect/stop/remove test passes against the new provider contract.
+- [x] Docker supports the resource types and operations it advertises through capability metadata.
+- [x] The CLI and leader construct Core with a registry containing the intended production providers.
+- [x] Startup fails clearly when a required provider cannot be initialized.
+- [x] Missing providers or unsupported resource types produce errors; they cannot produce an empty successful plan.
+- [x] Provider adapter tests exercise actual translation and lifecycle behavior rather than only `Name`/`SupportedTypes`.
+- [x] A Docker-backed create/start/inspect/stop/remove test passes against the new provider contract.
+
+### Verification
+
+```text
+make unit                                                       PASS
+make race                                                       PASS
+make build                                                      PASS
+make integration-compile                                        PASS
+HELIOS_DOCKER_TESTS=1 go test ./pkg/provider/docker -run TestProviderDockerLifecycle
+                                                                PASS
+```
 
 ---
 
@@ -143,13 +171,25 @@ Define one canonical resource key and use it consistently in desired state, obse
 
 ### Acceptance criteria
 
-- [ ] A canonical scoped key is documented and implemented, with explicit behavior for cluster, scope, and name.
-- [ ] `ID.Cluster` has one documented meaning and is consistent across HCL and expanded resources.
-- [ ] Two constructs can each contain a resource named `db` without graph, planner, state, or executor collisions.
-- [ ] Graph node maps, dependency edges, validation, and serialization use the canonical identity.
-- [ ] `ResourceByName`, `ResourceMap`, `UpsertResource`, observed correlation, and planner lookups preserve scope.
-- [ ] Provider operations still receive the correct provider-native ID and display name.
-- [ ] Tests cover duplicate leaf names in separate scopes and stable identity across serialization.
+- [x] A canonical scoped key is documented and implemented, with explicit behavior for cluster, scope, and name.
+- [x] `ID.Cluster` has one documented meaning and is consistent across HCL and expanded resources.
+- [x] Two constructs can each contain a resource named `db` without graph, planner, state, or executor collisions.
+- [x] Graph node maps, dependency edges, validation, and serialization use the canonical identity.
+- [x] `ResourceByName`, `ResourceMap`, `UpsertResource`, observed correlation, and planner lookups preserve scope.
+- [x] Provider operations still receive the correct provider-native ID and display name.
+- [x] Tests cover duplicate leaf names in separate scopes and stable identity across serialization.
+
+### Verification
+
+Canonical keys are `scope/name` within a cluster and `cluster/scope/name` across clusters. `ResourceID.Cluster` is the cluster name; `ClusterID` remains the deterministic UUID. Bare-name lookups are compatibility-only and return nil when ambiguous. Provider-facing `Name` remains the display/native resource name.
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 
@@ -169,13 +209,25 @@ Carry an immutable desired resource definition or provider translation through t
 
 ### Acceptance criteria
 
-- [ ] Create, update, replace, inspect, and delete actions have access to the complete desired resource definition.
-- [ ] Provider translation is invoked where required before execution.
-- [ ] Docker provider calls receive the original image/build, command, environment, ports, volumes, healthchecks, resources, and network configuration.
-- [ ] AWS provider calls receive their translated properties and resolved resource references.
-- [ ] Scope and provider attribution are preserved in the action and execution node.
-- [ ] Planning remains side-effect free and does not mutate desired resources.
-- [ ] Tests assert the full provider input payload for every lifecycle operation.
+- [x] Create, update, replace, inspect, and delete actions have access to the complete desired resource definition.
+- [x] Provider translation is invoked where required before execution.
+- [x] Docker provider calls receive the original image/build, command, environment, ports, volumes, healthchecks, resources, and network configuration.
+- [x] AWS provider calls receive their translated properties and resolved resource references.
+- [x] Scope and provider attribution are preserved in the action and execution node.
+- [x] Planning remains side-effect free and does not mutate desired resources.
+- [x] Tests assert the full provider input payload for every lifecycle operation.
+
+### Verification
+
+`InfraAction` now carries a deep-cloned `DesiredResource`. The executor uses the provider's `Translator` (when available) to construct the runtime node from that desired resource, rather than creating an empty node. Docker translation preserves build-only specs without setting an image and preserves service fields/properties; AWS translation preserves provider properties. Plan actions and provider calls are isolated from caller/runtime mutations through deep copies.
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 
@@ -195,16 +247,34 @@ Define and enforce the complete per-resource lifecycle in `PlanExecutor`, includ
 
 ### Acceptance criteria
 
-- [ ] Newly created startable resources are started before being marked active.
-- [ ] Create/destroy-only resources are never sent start or stop operations.
-- [ ] Desired resources are inserted into cluster resource state before execution begins.
-- [ ] Provider IDs are recorded as soon as create succeeds.
-- [ ] Successful actions update `DesiredRev`, `LastOperation`, status, and timestamps.
-- [ ] Invalid state transitions are returned as errors rather than ignored.
-- [ ] Delete removes or terminalizes state only after provider success.
-- [ ] Update and replace have explicit resource-specific semantics and do not leave the old provider resource orphaned.
-- [ ] A second plan after a successful apply is a no-op.
-- [ ] Tests assert provider call order, full state transitions, provider IDs, revision advancement, and partial failures.
+### Completed
+
+The executor now executes the complete lifecycle for startable resources: create → start → active. Create/destroy-only resources skip start/stop. Resource state transitions are checked and surfaced as errors instead of silently ignored. New resources are inserted into cluster state before execution, so provider IDs, desired revisions, and last-operation metadata are recorded as each action succeeds.
+
+`PlanExecutor` and `InfraPlanner` share bounded lock striping for `ClusterResourceState` so planning and execution can safely run concurrently without an unbounded lock registry. Successful applies now re-plan as no-ops. OperationExecutor passes operation identity into executor updates and ensures resource state exists before task execution.
+
+### Acceptance criteria
+
+- [x] Newly created startable resources are started before being marked active.
+- [x] Create/destroy-only resources are never sent start or stop operations.
+- [x] Desired resources are inserted into cluster resource state before execution begins.
+- [x] Provider IDs are recorded as soon as create succeeds.
+- [x] Successful actions update `DesiredRev`, `LastOperation`, status, and timestamps.
+- [x] Invalid state transitions are returned as errors rather than ignored.
+- [x] Delete removes or terminalizes state only after provider success.
+- [x] Update and replace have explicit resource-specific semantics and do not leave the old provider resource orphaned.
+- [x] A second plan after a successful apply is a no-op.
+- [x] Tests assert provider call order, full state transitions, provider IDs, revision advancement, and partial failures.
+
+### Verification
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 
@@ -220,13 +290,31 @@ Define and enforce the complete per-resource lifecycle in `PlanExecutor`, includ
 
 ### Acceptance criteria
 
-- [ ] Every desired, deployment-relevant field contributes to the resource revision.
-- [ ] Properties are encoded with deterministic, type-preserving canonical JSON or an equivalent scheme.
-- [ ] Map ordering, slice ordering where semantically irrelevant, and JSON round-trips do not change a revision.
-- [ ] Changing any field covered by the definition changes the revision.
-- [ ] Runtime fields such as provider ID, status, timestamps, and outputs do not change the desired revision.
-- [ ] Planner revision comparison uses the corrected resource revision rather than a cluster-wide revision as a proxy.
-- [ ] Tests cover typed properties, `ResourceRef`, every field class, and marshal/unmarshal stability.
+### Completed
+
+`ResourceRevision` now hashes a canonical node representation that includes identity, resource type, scope, image/build context, command/entrypoint, environment, ports, volumes, labels, networks, dependencies, tags, healthchecks, resources, and typed properties. Property values are encoded via deterministic JSON with sorted map keys, so booleans, strings, numbers, arrays, maps, and `ResourceRef`-shaped values retain distinct type semantics and remain stable across JSON round-trips.
+
+`DesiredResource.ToNode()`/`CanonicalNode()` provides the shared conversion used by `ResourceRevisionForDesired`. The planner computes a per-resource revision from each desired resource rather than comparing the cluster-wide revision, so changing one resource only updates that resource. Synthetic/legacy non-SHA revisions remain supported for backward compatibility.
+
+### Acceptance criteria
+
+- [x] Every desired, deployment-relevant field contributes to the resource revision.
+- [x] Properties are encoded with deterministic, type-preserving canonical JSON or an equivalent scheme.
+- [x] Map ordering, slice ordering where semantically irrelevant, and JSON round-trips do not change a revision.
+- [x] Changing any field covered by the definition changes the revision.
+- [x] Runtime fields such as provider ID, status, timestamps, and outputs do not change the desired revision.
+- [x] Planner revision comparison uses the corrected resource revision rather than a cluster-wide revision as a proxy.
+- [x] Tests cover typed properties, `ResourceRef`, every field class, and marshal/unmarshal stability.
+
+### Verification
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 
@@ -236,20 +324,35 @@ Define and enforce the complete per-resource lifecycle in `PlanExecutor`, includ
 **Issue type:** Bug
 **Type:** Expansion / Providers
 
-### Current gap
+### Completed
 
-Expansion drops provider attribution and service fields. Nested `ResourceRef` values are invisible to dependency inference and validation. AWS exposed outputs do not match provider output keys, environment-to-tag mapping is ineffective, and Core does not configure expanders for reconciliation.
+Expansion now preserves provider attribution and complete service fields (build, healthchecks, resources, replicas, and provider-specific properties) through planning, translation, and execution. Expanded state is marked to prevent re-expansion; Core configures its reconciler with the intended expander registry and preserves user service config instead of replacing it with infrastructure. Provider and expander registries are composition-aligned: Docker is the production default, AWS expansion remains opt-in until AWS is configured.
+
+References now recurse through maps, slices, and arrays for extraction, validation, dependency inference, and execution-time resolution. Expanded dependencies and references are normalized to canonical scoped identities with deduplication and collision checks. Construct public outputs are carried through `DesiredState` and `InfraPlan`, resolved through `ResourceState.Outputs`, and preserved through operation resumes.
+
+AWS output keys now match the provider (`vpc_id`, `subnet_id`, `group_id`, `instance_id`), environment values merge into the label/tag path without mutating caller maps, and security-group ingress rules are deterministic and accepted by the AWS provider. Full Docker and AWS expansion → planning → provider-input tests assert the actual provider-visible payload.
 
 ### Acceptance criteria
 
-- [ ] Expanded resources retain provider and all service fields, including build, healthchecks, resources, and replicas.
-- [ ] Expansion dependencies are preserved and resolve to expanded resource identities.
-- [ ] Reference extraction, validation, dependency inference, and resolution recurse through maps, slices, and arrays.
-- [ ] AWS `security_group_ids` and other nested references resolve before provider execution.
-- [ ] Exposed output names match the keys written by each provider.
-- [ ] AWS service environment values intended as tags are applied through the provider’s actual tag path.
-- [ ] Core’s reconciler is configured with the intended expander registry when expansion is enabled.
-- [ ] Tests verify full Docker and AWS expansion → planning → provider-input behavior, not just resource counts.
+- [x] Expanded resources retain provider and all service fields, including build, healthchecks, resources, and replicas.
+- [x] Expansion dependencies are preserved and resolve to expanded resource identities.
+- [x] Reference extraction, validation, dependency inference, and resolution recurse through maps, slices, and arrays.
+- [x] AWS `security_group_ids` and other nested references resolve before provider execution.
+- [x] Exposed output names match the keys written by each provider.
+- [x] AWS service environment values intended as tags are applied through the provider’s actual tag path.
+- [x] Core’s reconciler is configured with the intended expander registry when expansion is enabled.
+- [x] Tests verify full Docker and AWS expansion → planning → provider-input behavior, not just resource counts.
+
+### Verification
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+git diff --check           PASS
+```
 
 ---
 

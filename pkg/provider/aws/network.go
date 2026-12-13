@@ -171,13 +171,41 @@ func (p *Provider) createSecurityGroup(ctx context.Context, node *compute.Node) 
 	sgID := aws.ToString(out.GroupId)
 	node.SetOutput("group_id", sgID)
 
-	if rules := optionalStringSlice(node.Properties, "ingress_rules"); len(rules) > 0 {
-		if err := p.applyIngressRules(ctx, sgID, rules, node.Name); err != nil {
-			return sgID, err
-		}
+	if err := p.applyIngressRules(ctx, sgID, ingressRules(node.Properties), node.Name); err != nil {
+		return sgID, err
 	}
 
 	return sgID, nil
+}
+
+func ingressRules(properties map[string]any) []string {
+	value, ok := properties["ingress_rules"]
+	if !ok {
+		return nil
+	}
+	switch rules := value.(type) {
+	case []string:
+		return rules
+	case []any:
+		result := make([]string, 0, len(rules))
+		for _, item := range rules {
+			switch rule := item.(type) {
+			case string:
+				result = append(result, rule)
+			case map[string]any:
+				protocol, _ := rule["protocol"].(string)
+				fromPort := fmt.Sprint(rule["from_port"])
+				toPort := fmt.Sprint(rule["to_port"])
+				cidr, _ := rule["cidr"].(string)
+				if protocol != "" && fromPort != "" && toPort != "" && cidr != "" {
+					result = append(result, fmt.Sprintf("%s %s %s %s", protocol, fromPort, toPort, cidr))
+				}
+			}
+		}
+		return result
+	default:
+		return nil
+	}
 }
 
 func (p *Provider) applyIngressRules(ctx context.Context, sgID string, rules []string, name string) error {

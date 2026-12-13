@@ -2,6 +2,7 @@ package infra
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model"
@@ -21,6 +22,7 @@ type InfraGraph struct {
 // InfraGraphNode represents a resource in the graph.
 type InfraGraphNode struct {
 	Name         string               `json:"name"`
+	Key          string               `json:"key"`
 	Scope        string               `json:"scope,omitempty"`
 	Provider     string               `json:"provider,omitempty"`
 	ResourceType compute.ResourceType `json:"resource_type"`
@@ -37,10 +39,11 @@ func BuildInfraGraph(state *model.DesiredState) *InfraGraph {
 	for i, r := range state.Resources {
 		ig.Resources[i] = InfraGraphNode{
 			Name:         r.ID.Name,
+			Key:          r.ID.Key(),
 			Scope:        r.ID.Scope,
 			Provider:     r.Provider,
 			ResourceType: r.EffectiveType(),
-			DependsOn:    r.DependsOn,
+			DependsOn:    model.ResolveDependencyKeys(r.ID, r.DependsOn),
 		}
 	}
 
@@ -77,12 +80,12 @@ func (ig *InfraGraph) RenderText() string {
 
 	for i, level := range ig.Levels {
 		fmt.Fprintf(&sb, "  level %d:\n", i)
-		for _, name := range level {
-			node := ig.findNode(name)
+		for _, key := range level {
+			node := ig.findNode(key)
 			if node == nil {
 				continue
 			}
-			label := fmt.Sprintf("    %s [%s]", name, node.ResourceType)
+			label := fmt.Sprintf("    %s [%s]", key, node.ResourceType)
 			if node.Scope != "" {
 				label += fmt.Sprintf(" scope=%s", node.Scope)
 			}
@@ -142,9 +145,9 @@ func (ig *InfraGraph) RenderDOT() string {
 	return sb.String()
 }
 
-func (ig *InfraGraph) findNode(name string) *InfraGraphNode {
+func (ig *InfraGraph) findNode(key string) *InfraGraphNode {
 	for i := range ig.Resources {
-		if ig.Resources[i].Name == name {
+		if ig.Resources[i].Key == key {
 			return &ig.Resources[i]
 		}
 	}
@@ -152,37 +155,49 @@ func (ig *InfraGraph) findNode(name string) *InfraGraphNode {
 }
 
 func computeLevels(resources []InfraGraphNode) [][]string {
-	nameSet := make(map[string]bool, len(resources))
+	keysByName := make(map[string][]string, len(resources))
+	keys := make(map[string]bool, len(resources))
 	for _, r := range resources {
-		nameSet[r.Name] = true
+		keys[r.Key] = true
+		keysByName[r.Name] = append(keysByName[r.Name], r.Key)
 	}
 
 	deps := make(map[string][]string, len(resources))
 	for _, r := range resources {
-		var filtered []string
+		var resolved []string
 		for _, dep := range r.DependsOn {
-			if nameSet[dep] {
-				filtered = append(filtered, dep)
+			if keys[dep] {
+				resolved = append(resolved, dep)
+				continue
 			}
+			if candidates := keysByName[dep]; len(candidates) == 1 {
+				resolved = append(resolved, candidates[0])
+				continue
+			}
+			resolved = append(resolved, model.ResolveDependencyKey(
+				model.ResourceID{Name: r.Name, Scope: r.Scope}, dep,
+			))
 		}
-		deps[r.Name] = filtered
+		deps[r.Key] = resolved
 	}
 
 	g, err := graph.New(deps)
 	if err != nil {
-		var all []string
+		all := make([]string, 0, len(resources))
 		for _, r := range resources {
-			all = append(all, r.Name)
+			all = append(all, r.Key)
 		}
+		sort.Strings(all)
 		return [][]string{all}
 	}
 
 	levels, err := g.Levels()
 	if err != nil {
-		var all []string
+		all := make([]string, 0, len(resources))
 		for _, r := range resources {
-			all = append(all, r.Name)
+			all = append(all, r.Key)
 		}
+		sort.Strings(all)
 		return [][]string{all}
 	}
 

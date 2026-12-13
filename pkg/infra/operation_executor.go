@@ -42,6 +42,7 @@ func (oe *OperationExecutor) ExecuteWithOperation(
 		if action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
 			continue
 		}
+		ensureResourceForAction(clusterState, action, plan.DesiredRev)
 		task := model.NewTask(op.ID, action.ResourceName, string(action.Op))
 		op.AddTasks(task)
 	}
@@ -49,7 +50,8 @@ func (oe *OperationExecutor) ExecuteWithOperation(
 	op.Transition(model.OpAccepted)
 	op.Transition(model.OpRunning)
 
-	result := oe.executor.Execute(ctx, plan, clusterState)
+	opCtx := &operationContext{id: op.ID, opType: op.Type, revision: op.Revision}
+	result := oe.executor.execute(ctx, plan, clusterState, opCtx)
 
 	for _, ar := range result.Results {
 		task := op.TaskByResource(ar.ResourceName)
@@ -111,6 +113,11 @@ func (oe *OperationExecutor) ResumeOperation(
 		ClusterName: plan.ClusterName,
 		DesiredRev:  plan.DesiredRev,
 		Actions:     resumeActions,
+		Outputs:     plan.Outputs,
+	}
+
+	for _, action := range resumeActions {
+		ensureResourceForAction(clusterState, action, plan.DesiredRev)
 	}
 
 	// Reset failed/unknown tasks to pending for re-execution
@@ -126,7 +133,8 @@ func (oe *OperationExecutor) ResumeOperation(
 		op.Transition(model.OpRunning)
 	}
 
-	result := oe.executor.Execute(ctx, resumePlan, clusterState)
+	opCtx := &operationContext{id: op.ID, opType: op.Type, revision: op.Revision}
+	result := oe.executor.execute(ctx, resumePlan, clusterState, opCtx)
 
 	for _, ar := range result.Results {
 		task := op.TaskByResource(ar.ResourceName)

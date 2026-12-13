@@ -81,6 +81,28 @@ func TestPlanner_AllUnchanged(t *testing.T) {
 	}
 }
 
+func TestPlanner_PendingResourceWithoutProviderIDIsCreated(t *testing.T) {
+	planner := NewInfraPlanner()
+	desired := desiredState(
+		desiredResource("web", "docker", compute.ResContainer),
+	)
+	current := clusterState(
+		resourceState("web", "docker", compute.ResContainer, "rev2", model.ResStatusPending),
+	)
+
+	plan := planner.Plan(desired, current, nil)
+	a := plan.ActionByName("web")
+	if a == nil {
+		t.Fatal("expected web action")
+	}
+	if a.Op != InfraOpCreate {
+		t.Fatalf("expected create for pending resource, got %s", a.Op)
+	}
+	if !plan.HasChanges() {
+		t.Fatal("pending resource creation must be treated as a change")
+	}
+}
+
 func TestPlanner_RevisionChanged(t *testing.T) {
 	planner := NewInfraPlanner()
 	desired := desiredState(
@@ -475,5 +497,119 @@ func TestPlanner_DeletePreservesDepsFromResourceState(t *testing.T) {
 	}
 	if len(subnetAction.DependsOn) != 1 || subnetAction.DependsOn[0] != "vpc" {
 		t.Errorf("delete action should preserve deps from ResourceState: got %v", subnetAction.DependsOn)
+	}
+}
+
+func TestPlanner_ActionCarriesIsolatedDesiredResource(t *testing.T) {
+	planner := NewInfraPlanner()
+	desired := desiredState(
+		desiredResource("web", "docker", compute.ResContainer),
+	)
+	desired.Resources[0].Service.Environment = map[string]string{"ENV": "prod"}
+	desired.Resources[0].Properties = map[string]any{"custom": "value"}
+
+	plan := planner.Plan(desired, nil, nil)
+	a := plan.ActionByName("web")
+	if a == nil || a.Desired == nil {
+		t.Fatal("expected planned action with desired resource")
+	}
+
+	a.Desired.Service.Environment["ENV"] = "mutated"
+	a.Desired.Properties["custom"] = "mutated"
+
+	if desired.Resources[0].Service.Environment["ENV"] != "prod" {
+		t.Fatal("plan action must not alias desired environment")
+	}
+	if desired.Resources[0].Properties["custom"] != "value" {
+		t.Fatal("plan action must not alias desired properties")
+	}
+}
+
+func TestPlanner_PerResourceRevisionOnlyUpdatesChangedResource(t *testing.T) {
+	planner := NewInfraPlanner()
+
+	cluster := model.HCluster{
+		Name: "prod",
+		Services: []model.HService{
+			{Name: "api", Image: "myapp:v1"},
+			{Name: "db", Image: "postgres:16"},
+		},
+	}
+	desired := model.NewDesiredState(cluster)
+
+	apiRev := model.ResourceRevisionForDesired(desired.Resources[0])
+	dbRev := model.ResourceRevisionForDesired(desired.Resources[1])
+	current := clusterState(
+		resourceState("api", "docker", compute.ResContainer, apiRev, model.ResStatusActive),
+		resourceState("db", "docker", compute.ResContainer, dbRev, model.ResStatusActive),
+	)
+
+	changed := cluster
+	changed.Services = append([]model.HService(nil), cluster.Services...)
+	for i := range changed.Services {
+		if changed.Services[i].Name == "api" {
+			changed.Services[i].Image = "myapp:v2"
+		}
+	}
+	desired = model.NewDesiredState(changed)
+
+	plan := planner.Plan(desired, current, nil)
+	if len(plan.Actions) != 2 {
+		t.Fatalf("expected 2 actions, got %d", len(plan.Actions))
+	}
+
+	api := plan.ActionByName("api")
+	db := plan.ActionByName("db")
+	if api == nil || db == nil {
+		t.Fatalf("expected api and db actions, got %#v", plan.Actions)
+	}
+	if api.Op != InfraOpUpdate {
+		t.Errorf("api should be updated, got %s", api.Op)
+	}
+	if db.Op != InfraOpNoop {
+		t.Errorf("db should be untouched, got %s", db.Op)
+	}
+	if api.DesiredRev != model.ResourceRevisionForDesired(desired.Resources[0]) {
+		t.Errorf("api revision should use per-resource hash, got %s", api.DesiredRev)
+	}
+	if db.DesiredRev != dbRev {
+		t.Errorf("db revision should remain unchanged at %s, got %s", dbRev, db.DesiredRev)
+	}
+}
+
+func TestPlanner_PerResourceRevisionIgnoresOtherResourceChanges(t *testing.T) {
+	planner := NewInfraPlanner()
+
+	cluster := model.HCluster{
+		Name: "prod",
+		Services: []model.HService{
+			{Name: "api", Image: "myapp:v1", Environment: map[string]string{"A": "1"}},
+			{Name: "db", Image: "postgres:16"},
+		},
+	}
+	desired := model.NewDesiredState(cluster)
+
+	current := clusterState(
+		resourceState("api", "docker", compute.ResContainer, model.ResourceRevisionForDesired(desired.Resources[0]), model.ResStatusActive),
+		resourceState("db", "docker", compute.ResContainer, model.ResourceRevisionForDesired(desired.Resources[1]), model.ResStatusActive),
+	)
+
+	changed := cluster
+	changed.Services = append([]model.HService(nil), cluster.Services...)
+	for i := range changed.Services {
+		if changed.Services[i].Name == "db" {
+			changed.Services[i].Image = "postgres:17"
+		}
+	}
+	desired = model.NewDesiredState(changed)
+
+	plan := planner.Plan(desired, current, nil)
+	api := plan.ActionByName("api")
+	db := plan.ActionByName("db")
+	if api == nil || api.Op != InfraOpNoop {
+		t.Fatalf("api should be noop, got %#v", api)
+	}
+	if db == nil || db.Op != InfraOpUpdate {
+		t.Fatalf("db should be updated, got %#v", db)
 	}
 }

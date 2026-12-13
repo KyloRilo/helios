@@ -104,18 +104,18 @@ func (hm *HealthMonitor) check(ctx context.Context) {
 		if rs.Status != model.ResStatusActive || rs.ProviderID == "" {
 			continue
 		}
-		svc := hm.findService(rs.ID.Name)
+		svc := hm.findService(rs.ID.Key())
 		if svc == nil {
 			continue
 		}
 		if !compute.RestartPolicy(svc.Restart).IsRestartable() {
 			continue
 		}
-		if hm.isBackedOff(rs.ID.Name) {
+		if hm.isBackedOff(rs.ID.Key()) {
 			continue
 		}
 		if !hm.isNodeHealthy(ctx, rs) {
-			log.Printf("health-monitor: node %s unhealthy, restarting (policy: %s)", rs.ID.Name, svc.Restart)
+			log.Printf("health-monitor: node %s unhealthy, restarting (policy: %s)", rs.ID.Key(), svc.Restart)
 			hm.restartNode(ctx, rs)
 		}
 	}
@@ -123,9 +123,9 @@ func (hm *HealthMonitor) check(ctx context.Context) {
 
 func (hm *HealthMonitor) isNodeHealthy(ctx context.Context, rs *model.ResourceState) bool {
 	if hm.core.healthQuerier != nil {
-		entries, err := hm.core.healthQuerier.ServiceHealth(rs.ID.Name)
+		entries, err := hm.core.healthQuerier.ServiceHealth(rs.ID.Key())
 		if err != nil {
-			log.Printf("health-monitor: consul query for %s failed: %v", rs.ID.Name, err)
+			log.Printf("health-monitor: consul query for %s failed: %v", rs.ID.Key(), err)
 			return true
 		}
 		for _, e := range entries {
@@ -196,7 +196,7 @@ func (hm *HealthMonitor) ResetRestarts(name string) {
 }
 
 func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceState) {
-	if !hm.recordRestart(rs.ID.Name) {
+	if !hm.recordRestart(rs.ID.Key()) {
 		return
 	}
 
@@ -225,9 +225,9 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 		log.Printf("health-monitor: remove %s failed: %v", rs.ID.Name, err)
 	}
 
-	svc := hm.findService(rs.ID.Name)
+	svc := hm.findService(rs.ID.Key())
 	if svc == nil {
-		log.Printf("health-monitor: no service config found for %s", rs.ID.Name)
+		log.Printf("health-monitor: no service config found for %s", rs.ID.Key())
 		return
 	}
 
@@ -242,14 +242,14 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 		id, err := hm.core.controller.Create(ctx, replacement)
 		if err != nil {
 			lastErr = fmt.Errorf("create (attempt %d): %w", attempt, err)
-			log.Printf("health-monitor: %s %v", rs.ID.Name, lastErr)
+			log.Printf("health-monitor: %s %v", rs.ID.Key(), lastErr)
 			continue
 		}
 		replacement.Id = id
 
 		if err := hm.core.controller.Start(ctx, replacement); err != nil {
 			lastErr = fmt.Errorf("start (attempt %d): %w", attempt, err)
-			log.Printf("health-monitor: %s %v", rs.ID.Name, lastErr)
+			log.Printf("health-monitor: %s %v", rs.ID.Key(), lastErr)
 			_ = hm.core.controller.Remove(ctx, replacement)
 			continue
 		}
@@ -261,27 +261,19 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 		rs.Transition(model.ResStatusActive)
 
 		if hm.persister != nil {
-			if err := hm.persister.PersistNodeState(rs.ID.Name, rs.ProviderID, compute.Up); err != nil {
-				log.Printf("health-monitor: persist state for %s: %v", rs.ID.Name, err)
+			if err := hm.persister.PersistNodeState(rs.ID.Key(), rs.ProviderID, compute.Up); err != nil {
+				log.Printf("health-monitor: persist state for %s: %v", rs.ID.Key(), err)
 			}
 		}
 
-		log.Printf("health-monitor: node %s restarted successfully (container %s)", rs.ID.Name, replacement.Id)
+		log.Printf("health-monitor: node %s restarted successfully (container %s)", rs.ID.Key(), replacement.Id)
 		return
 	}
 
-	log.Printf("health-monitor: node %s failed all %d restart attempts: %v", rs.ID.Name, maxRetries, lastErr)
+	log.Printf("health-monitor: node %s failed all %d restart attempts: %v", rs.ID.Key(), maxRetries, lastErr)
 	rs.Transition(model.ResStatusFailed)
 }
 
 func (hm *HealthMonitor) findService(name string) *model.HService {
-	if hm.core.conf == nil {
-		return nil
-	}
-	for i := range hm.core.conf.Services {
-		if hm.core.conf.Services[i].Name == name {
-			return &hm.core.conf.Services[i]
-		}
-	}
-	return nil
+	return hm.core.findService(name)
 }

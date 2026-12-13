@@ -1,11 +1,16 @@
 package aws
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 )
 
 func awsServiceResource(name, image string) model.DesiredResource {
@@ -168,8 +173,8 @@ func TestAWSExpander_ResourceRefsInProperties(t *testing.T) {
 			if vpcRef.ResourceName != "web-vpc" {
 				t.Errorf("subnet vpc_id ref: expected web-vpc, got %s", vpcRef.ResourceName)
 			}
-			if vpcRef.OutputKey != "id" {
-				t.Errorf("subnet vpc_id ref: expected output key 'id', got %s", vpcRef.OutputKey)
+			if vpcRef.OutputKey != "vpc_id" {
+				t.Errorf("subnet vpc_id ref: expected output key 'vpc_id', got %s", vpcRef.OutputKey)
 			}
 			return
 		}
@@ -195,12 +200,17 @@ func TestAWSExpander_PortsMappedToSecurityGroupIngress(t *testing.T) {
 
 	for _, r := range c.Resources() {
 		if r.ResourceType == compute.ResSecurityGroup {
-			rules, ok := r.Properties["ingress_rules"].([]map[string]any)
+			rules, ok := r.Properties["ingress_rules"].([]string)
 			if !ok {
-				t.Fatal("expected ingress_rules as []map[string]any")
+				t.Fatal("expected ingress_rules as []string")
 			}
 			if len(rules) != 2 {
 				t.Errorf("expected 2 ingress rules, got %d", len(rules))
+			}
+			for _, rule := range rules {
+				if !strings.Contains(rule, "0.0.0.0/0") {
+					t.Errorf("unexpected ingress rule: %q", rule)
+				}
 			}
 			return
 		}
@@ -290,8 +300,14 @@ func TestAWSExpander_ExposesOutputs(t *testing.T) {
 	}
 
 	names := make(map[string]bool)
+	keys := make(map[string]string)
 	for _, o := range outputs {
 		names[o.OutputName] = true
+		keys[o.OutputName] = o.OutputKey
+	}
+	if keys["instance_id"] != "instance_id" || keys["vpc_id"] != "vpc_id" ||
+		keys["subnet_id"] != "subnet_id" || keys["security_group_id"] != "group_id" {
+		t.Errorf("exposed output keys do not match provider outputs: %#v", keys)
 	}
 
 	for _, expected := range []string{"instance_id", "vpc_id", "subnet_id", "security_group_id"} {
@@ -313,4 +329,176 @@ func TestAWSExpander_ConstructName(t *testing.T) {
 	if c.Name() != "my-service" {
 		t.Errorf("expected construct name my-service, got %s", c.Name())
 	}
+}
+
+func TestAWSExpander_EnvironmentBecomesInstanceLabels(t *testing.T) {
+	e := NewAWSExpander()
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "web"},
+		Provider: "aws",
+		Service: model.ServiceSpec{
+			Image:       "ami-123",
+			Environment: map[string]string{"env": "prod", "tier": "backend"},
+		},
+	}
+
+	c, err := e.Expand("prod", resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, r := range c.Resources() {
+		if r.ResourceType != compute.ResInstance {
+			continue
+		}
+		if r.Labels["env"] != "prod" || r.Labels["tier"] != "backend" {
+			t.Fatalf("instance labels = %#v", r.Labels)
+		}
+		if _, ok := r.Properties["tags"]; ok {
+			t.Fatal("unused Properties[tags] should not be set")
+		}
+		return
+	}
+	t.Fatal("instance not found")
+}
+
+func TestAWSExpander_OutputKeysMatchProviderOutputs(t *testing.T) {
+	e := NewAWSExpander()
+	resource := awsServiceResource("web", "ami-123")
+
+	c, err := e.Expand("prod", resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	exposer := c.(infra.OutputExposer)
+	outputs := exposer.DeclaredOutputs()
+	want := map[string]string{
+		"instance_id":       "instance_id",
+		"vpc_id":            "vpc_id",
+		"subnet_id":         "subnet_id",
+		"security_group_id": "group_id",
+	}
+	for _, out := range outputs {
+		if want[out.OutputName] != out.OutputKey {
+			t.Errorf("output %s key = %s, want %s", out.OutputName, out.OutputKey, want[out.OutputName])
+		}
+	}
+}
+
+func TestAWSExpander_NestedSecurityGroupRefsResolve(t *testing.T) {
+	e := NewAWSExpander()
+	resource := awsServiceResource("web", "ami-123")
+
+	c, err := e.Expand("prod", resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nodes := c.Resources()
+	index := infra.BuildOutputIndex(nodes)
+	if errs := infra.ValidateReferences(nodes, index); len(errs) != 0 {
+		t.Fatalf("nested AWS refs should validate against expander declarations: %v", errs)
+	}
+}
+
+func TestAWSExpandPlanExecute_ProviderInputAndOutputs(t *testing.T) {
+	reg := infra.NewExpanderRegistry()
+	if err := reg.Register(NewAWSExpander()); err != nil {
+		t.Fatal(err)
+	}
+	desired := &model.DesiredState{
+		SchemaVersion: 1,
+		ClusterID:     "cluster-prod",
+		ClusterName:   "prod",
+		Revision:      "sha256:test",
+		Resources: []model.DesiredResource{{
+			ID:       model.ResourceID{Cluster: "prod", Name: "web"},
+			Provider: "aws",
+			Service: model.ServiceSpec{
+				Image:       "ami-123",
+				Command:     "#!/bin/sh\necho hi",
+				Ports:       map[string]string{"8080": "80", "443": "443"},
+				Environment: map[string]string{"env": "prod", "tier": "backend"},
+				Labels:      map[string]string{"team": "platform"},
+			},
+		}},
+	}
+
+	expanded, err := infra.ExpandServices(desired, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !expanded.Expanded || len(expanded.Resources) != 4 {
+		t.Fatalf("unexpected expansion: %#v", expanded)
+	}
+	if expanded.Outputs["web/vpc_id"].OutputKey != "vpc_id" {
+		t.Fatalf("public vpc output missing: %#v", expanded.Outputs)
+	}
+
+	capture := &capturingEC2{mockEC2: &mockEC2{
+		vpcID: "vpc-123", subnetID: "subnet-456", sgID: "sg-789", instID: "i-def",
+	}}
+	provider := NewWithClients(capture, &mockIAM{})
+	registry := infra.NewRegistry()
+	if err := registry.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+	planner := infra.NewInfraPlanner(infra.WithTranslator(infra.NewResourceController(registry)))
+	plan := planner.Plan(expanded, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+	if len(plan.Outputs) == 0 || plan.Outputs["web/vpc_id"].OutputKey != "vpc_id" {
+		t.Fatalf("plan outputs missing: %#v", plan.Outputs)
+	}
+
+	state := &model.ClusterResourceState{ClusterName: "prod"}
+	for _, dr := range expanded.Resources {
+		state.Resources = append(state.Resources, *model.NewResourceState(dr.ID, dr.Provider, dr.EffectiveType(), model.ResourceRevisionForDesired(dr)))
+	}
+	executor := infra.NewPlanExecutor(infra.NewResourceController(registry))
+	result := executor.Execute(t.Context(), plan, state)
+	if result.HasFailures() {
+		t.Fatalf("execution failed: %#v", result.FailedResources())
+	}
+
+	instance := capture.runInstanceInput
+	if instance == nil {
+		t.Fatal("expected RunInstances call")
+	}
+	if got := aws.ToString(instance.SubnetId); got != "subnet-456" {
+		t.Fatalf("subnet_id = %q", got)
+	}
+	if len(instance.SecurityGroupIds) != 1 || instance.SecurityGroupIds[0] != "sg-789" {
+		t.Fatalf("security_group_ids = %#v", instance.SecurityGroupIds)
+	}
+	if aws.ToString(instance.UserData) != "#!/bin/sh\necho hi" {
+		t.Fatalf("user_data = %q", aws.ToString(instance.UserData))
+	}
+	tags := make(map[string]string)
+	for _, tag := range instance.TagSpecifications[0].Tags {
+		tags[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
+	}
+	if tags["env"] != "prod" || tags["tier"] != "backend" || tags["team"] != "platform" {
+		t.Fatalf("tags = %#v", tags)
+	}
+
+	instanceState := state.ResourceByName("web")
+	if instanceState == nil || instanceState.Outputs["instance_id"] != "i-def" {
+		t.Fatalf("instance outputs = %#v", instanceState)
+	}
+	if _, err := infra.ResolvePropertiesFromStateWithOutputs(map[string]any{
+		"vpc":    infra.ResourceRef{ResourceName: "web", OutputKey: "vpc_id", Ref: true},
+		"subnet": infra.ResourceRef{ResourceName: "web", OutputKey: "subnet_id", Ref: true},
+	}, model.ResourceID{Cluster: "prod", Name: "consumer"}, state, plan.Outputs); err != nil {
+		t.Fatalf("public output resolution: %v", err)
+	}
+}
+
+type capturingEC2 struct {
+	*mockEC2
+	runInstanceInput *ec2.RunInstancesInput
+}
+
+func (c *capturingEC2) RunInstances(ctx context.Context, input *ec2.RunInstancesInput, optFns ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+	c.runInstanceInput = input
+	return c.mockEC2.RunInstances(ctx, input, optFns...)
 }

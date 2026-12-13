@@ -15,10 +15,11 @@ type DriftField struct {
 
 // ResourceDrift captures all detected drift for a single resource.
 type ResourceDrift struct {
-	ResourceName string       `json:"resource_name"`
-	Provider     string       `json:"provider"`
-	Health       string       `json:"health,omitempty"`
-	Fields       []DriftField `json:"fields"`
+	ResourceName string           `json:"resource_name"`
+	ResourceID   model.ResourceID `json:"resource_id,omitempty"`
+	Provider     string           `json:"provider"`
+	Health       string           `json:"health,omitempty"`
+	Fields       []DriftField     `json:"fields"`
 }
 
 // DriftReport is the result of a drift detection pass. It categorizes every
@@ -129,7 +130,7 @@ func (d *DriftDetector) Detect(desired *model.DesiredState, observed *model.Obse
 
 	for i := range desired.Resources {
 		dr := &desired.Resources[i]
-		name := dr.ID.Name
+		name := dr.ID.Key()
 
 		obs := obsMap[name]
 		if obs == nil {

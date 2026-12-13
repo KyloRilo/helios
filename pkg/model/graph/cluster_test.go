@@ -633,3 +633,46 @@ func TestClusterGraph_Scopes(t *testing.T) {
 		t.Errorf("unexpected scopes: %v", scopes)
 	}
 }
+
+func TestClusterGraph_ScopedIdentityCollision(t *testing.T) {
+	nodes := []*compute.Node{
+		compute.NewNode(compute.WithName("db"), compute.WithScope("prod/a"), compute.WithImage("postgres:15")),
+		compute.NewNode(compute.WithName("db"), compute.WithScope("prod/b"), compute.WithImage("postgres:16")),
+	}
+
+	cg, err := FromNodes(nodes)
+	if err != nil {
+		t.Fatalf("FromNodes: %v", err)
+	}
+	if cg.NodeCount() != 2 {
+		t.Fatalf("expected 2 scoped nodes, got %d", cg.NodeCount())
+	}
+	if a := cg.Get("prod/a/db"); a == nil || a.Image != "postgres:15" {
+		t.Fatalf("missing prod/a/db: %#v", a)
+	}
+	if b := cg.Get("prod/b/db"); b == nil || b.Image != "postgres:16" {
+		t.Fatalf("missing prod/b/db: %#v", b)
+	}
+	if cg.Get("db") != nil {
+		t.Fatal("ambiguous bare-name lookup should fail")
+	}
+	if err := ValidateGraph(cg); err != nil {
+		t.Fatalf("ValidateGraph: %v", err)
+	}
+}
+
+func TestClusterGraph_ScopedCrossConstructDependencies(t *testing.T) {
+	nodes := []*compute.Node{
+		compute.NewNode(compute.WithName("db"), compute.WithScope("prod/a"), compute.WithImage("postgres:15")),
+		compute.NewNode(compute.WithName("api"), compute.WithScope("prod/a"), compute.WithDependsOn([]string{"db"})),
+	}
+
+	cg, err := FromNodes(nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deps := cg.Dependencies("prod/a/api")
+	if len(deps) != 1 || deps[0].Name != "db" || deps[0].Scope != "prod/a" {
+		t.Fatalf("expected scoped db dependency, got %#v", deps)
+	}
+}

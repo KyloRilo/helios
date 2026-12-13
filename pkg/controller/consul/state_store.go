@@ -3,6 +3,7 @@ package consul
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -40,7 +41,7 @@ func resourceStateKey(cluster string) string {
 }
 
 func singleResourceKey(cluster, resourceName string) string {
-	return fmt.Sprintf("%s/%s/resources/items/%s", kvPrefix, cluster, resourceName)
+	return fmt.Sprintf("%s/%s/resources/items/%s", kvPrefix, cluster, url.PathEscape(resourceName))
 }
 
 func singleResourcePrefix(cluster string) string {
@@ -373,9 +374,9 @@ type ClusterMeta struct {
 }
 
 type NodeState struct {
-	Name      string `json:"name"`
-	Id        string `json:"id"`
-	Status    string `json:"status"`
+	Name      string   `json:"name"`
+	Id        string   `json:"id"`
+	Status    string   `json:"status"`
 	DependsOn []string `json:"depends_on,omitempty"`
 }
 

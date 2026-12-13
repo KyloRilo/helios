@@ -11,12 +11,20 @@ import (
 
 const desiredStateSchemaVersion = 1
 
+type PublicOutput struct {
+	ResourceID ResourceID `json:"resource_id"`
+	OutputKey  string     `json:"output_key"`
+	OutputName string     `json:"output_name,omitempty"`
+}
+
 type DesiredState struct {
-	SchemaVersion int               `json:"schema_version"`
-	ClusterID     string            `json:"cluster_id"`
-	ClusterName   string            `json:"cluster_name"`
-	Revision      string            `json:"revision"`
-	Resources     []DesiredResource `json:"resources"`
+	SchemaVersion int                     `json:"schema_version"`
+	ClusterID     string                  `json:"cluster_id"`
+	ClusterName   string                  `json:"cluster_name"`
+	Revision      string                  `json:"revision"`
+	Resources     []DesiredResource       `json:"resources"`
+	Outputs       map[string]PublicOutput `json:"outputs,omitempty"`
+	Expanded      bool                    `json:"expanded,omitempty"`
 }
 
 type ResourceID struct {
@@ -37,6 +45,30 @@ func (id ResourceID) QualifiedName() string {
 		return id.Scope + "/" + id.Name
 	}
 	return id.Name
+}
+
+// Key returns the canonical key for this resource within a cluster.
+// It is the value used by graph, state, plan, and observation lookups.
+func (id ResourceID) Key() string {
+	return id.QualifiedName()
+}
+
+// ResourceKeyFromNode builds the canonical key for a compute node.
+func ResourceKeyFromNode(n *compute.Node) string {
+	return compute.ResourceKey(n)
+}
+
+// ResolveDependencyKey resolves a dependency reference from the perspective of
+// a resource. Scoped resources may reference a sibling by bare name, while
+// unscoped resources continue to use bare names. Already-qualified references
+// ("scope/name" or "cluster/scope/name") are preserved.
+func ResolveDependencyKey(id ResourceID, dep string) string {
+	return compute.ResolveDependencyKey(id.Cluster, id.Scope, dep)
+}
+
+// ResolveDependencyKeys resolves a list of dependency references.
+func ResolveDependencyKeys(id ResourceID, deps []string) []string {
+	return compute.ResolveDependencyKeys(id.Cluster, id.Scope, deps)
 }
 
 type DesiredResource struct {
@@ -123,16 +155,20 @@ func NewDesiredState(cluster HCluster) *DesiredState {
 	}
 
 	sort.Slice(ds.Resources, func(i, j int) bool {
-		return ds.Resources[i].ID.Name < ds.Resources[j].ID.Name
+		return ds.Resources[i].ID.Key() < ds.Resources[j].ID.Key()
 	})
 
 	return ds
 }
 
 func desiredResourceFromService(clusterName string, svc HService) DesiredResource {
+	provider := svc.Provider
+	if provider == "" {
+		provider = "docker"
+	}
 	r := DesiredResource{
 		ID:        ResourceID{Cluster: clusterName, Name: svc.Name},
-		Provider:  "docker",
+		Provider:  provider,
 		DependsOn: svc.DependsOn,
 		Service: ServiceSpec{
 			Image:       svc.Image,
@@ -199,6 +235,173 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 	return r
 }
 
+// Clone returns a deep copy of the desired resource. Maps, slices, build
+// configuration, healthchecks, and resources are copied so callers can mutate
+// the clone without changing the plan or desired state.
+func (r DesiredResource) Clone() DesiredResource {
+	out := r
+	out.DependsOn = append([]string(nil), r.DependsOn...)
+	out.Properties = cloneStringAnyMap(r.Properties)
+	out.Service = r.Service.Clone()
+	return out
+}
+
+// Clone returns a deep copy of the service spec.
+func (s ServiceSpec) Clone() ServiceSpec {
+	out := s
+	out.Ports = cloneStringMap(s.Ports)
+	out.Volumes = cloneStringMap(s.Volumes)
+	out.Environment = cloneStringMap(s.Environment)
+	out.Labels = cloneStringMap(s.Labels)
+	out.Expose = append([]string(nil), s.Expose...)
+	out.Networks = append([]string(nil), s.Networks...)
+	if s.Build != nil {
+		build := *s.Build
+		build.Args = cloneStringMap(s.Build.Args)
+		out.Build = &build
+	}
+	if s.Healthchecks != nil {
+		out.Healthchecks = make([]HealthcheckSpec, len(s.Healthchecks))
+		copy(out.Healthchecks, s.Healthchecks)
+		for i := range s.Healthchecks {
+			out.Healthchecks[i].Args = append([]string(nil), s.Healthchecks[i].Args...)
+		}
+	}
+	if s.Resources != nil {
+		resources := *s.Resources
+		out.Resources = &resources
+	}
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneStringAnyMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		return cloneStringAnyMap(value)
+	case map[string]string:
+		return cloneStringMap(value)
+	case []any:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = cloneAny(item)
+		}
+		return out
+	case []string:
+		return append([]string(nil), value...)
+	case []map[string]any:
+		out := make([]map[string]any, len(value))
+		for i, item := range value {
+			out[i] = cloneStringAnyMap(item)
+		}
+		return out
+	case map[string][]string:
+		out := make(map[string][]string, len(value))
+		for key, item := range value {
+			out[key] = append([]string(nil), item...)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// ToNode converts a desired resource into its canonical compute-node
+// representation. This is the single source used by translation and revision
+// hashing so planning, provider execution, and persistence agree on identity
+// and definition fields.
+func (r DesiredResource) ToNode() *compute.Node {
+	opts := []compute.NodeOption{
+		compute.WithName(r.ID.Name),
+		compute.WithScope(r.ID.Scope),
+		compute.WithResourceType(r.EffectiveType()),
+		compute.WithCmd(r.Service.Command),
+		compute.WithEntrypoint(r.Service.Entrypoint),
+		compute.WithPorts(r.Service.Ports),
+		compute.WithExpose(r.Service.Expose),
+		compute.WithVolumes(r.Service.Volumes),
+		compute.WithEnv(r.Service.Environment),
+		compute.WithEnvFile(r.Service.EnvFile),
+		compute.WithHostname(r.Service.Hostname),
+		compute.WithWorkingDir(r.Service.WorkingDir),
+		compute.WithUser(r.Service.User),
+		compute.WithLabels(r.Service.Labels),
+		compute.WithDependsOn(r.DependsOn),
+		compute.WithRestart(compute.RestartPolicy(r.Service.Restart)),
+		compute.WithReplicas(r.Service.Replicas),
+		compute.WithNetworks(r.Service.Networks),
+		compute.WithProperties(r.Properties),
+	}
+	if r.Service.Build != nil {
+		opts = append(opts, compute.WithContext(&compute.Context{
+			Path:   r.Service.Build.Context,
+			File:   r.Service.Build.Dockerfile,
+			Args:   r.Service.Build.Args,
+			Target: r.Service.Build.Target,
+		}))
+	} else if r.Service.Image != "" {
+		opts = append(opts, compute.WithImage(r.Service.Image))
+	}
+	for _, hc := range r.Service.Healthchecks {
+		opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
+			Name:                   hc.Name,
+			Test:                   hc.Test,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			Args:                   hc.Args,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			Retries:                hc.Retries,
+			StartPeriod:            hc.StartPeriod,
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
+		}))
+		break
+	}
+	if r.Service.Resources != nil {
+		opts = append(opts, compute.WithResources(&compute.Resources{
+			CPULimit:          r.Service.Resources.CPULimit,
+			MemoryLimit:       r.Service.Resources.MemoryLimit,
+			CPUReservation:    r.Service.Resources.CPUReservation,
+			MemoryReservation: r.Service.Resources.MemoryReservation,
+		}))
+	}
+	return compute.NewNode(opts...)
+}
+
+// CanonicalNode returns a deep-copied compute node for revision hashing or
+// provider execution. Mutation of the result cannot alter the desired resource.
+func (r DesiredResource) CanonicalNode() *compute.Node {
+	return r.Clone().ToNode()
+}
+
 // EffectiveType returns the resource type, defaulting to "container" when unset.
 func (r *DesiredResource) EffectiveType() compute.ResourceType {
 	if r.ResourceType == "" {
@@ -207,22 +410,44 @@ func (r *DesiredResource) EffectiveType() compute.ResourceType {
 	return r.ResourceType
 }
 
-// ResourceMap returns resources indexed by name for fast lookup.
+// ResourceMap returns resources indexed by their canonical scoped key.
 func (ds *DesiredState) ResourceMap() map[string]*DesiredResource {
 	m := make(map[string]*DesiredResource, len(ds.Resources))
 	for i := range ds.Resources {
-		m[ds.Resources[i].ID.Name] = &ds.Resources[i]
+		m[ds.Resources[i].ID.Key()] = &ds.Resources[i]
 	}
 	return m
 }
 
-// DependencyMap returns the dependency graph as name → []dependency-name.
+// DependencyMap returns the dependency graph as canonical key → []dependency-key.
 func (ds *DesiredState) DependencyMap() map[string][]string {
 	deps := make(map[string][]string, len(ds.Resources))
 	for _, r := range ds.Resources {
-		deps[r.ID.Name] = r.DependsOn
+		deps[r.ID.Key()] = ResolveDependencyKeys(r.ID, r.DependsOn)
 	}
 	return deps
+}
+
+// Lookup returns a resource by canonical key. For backward compatibility it
+// also accepts a bare name when that name is unambiguous.
+func (ds *DesiredState) Lookup(key string) *DesiredResource {
+	for i := range ds.Resources {
+		if ds.Resources[i].ID.Key() == key {
+			return &ds.Resources[i]
+		}
+	}
+	var match *DesiredResource
+	for i := range ds.Resources {
+		r := &ds.Resources[i]
+		if r.ID.Name != key {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = r
+	}
+	return match
 }
 
 // DiffTargets produces the DiffTarget slice consumed by graph.Diff,
@@ -231,13 +456,13 @@ func (ds *DesiredState) DiffTargets() []graph.DiffTarget {
 	targets := make([]graph.DiffTarget, len(ds.Resources))
 	for i, r := range ds.Resources {
 		targets[i] = graph.DiffTarget{
-			Name:       r.ID.Name,
+			Name:       r.ID.Key(),
 			Image:      r.Service.Image,
 			Command:    r.Service.Command,
 			Entrypoint: r.Service.Entrypoint,
 			Restart:    compute.RestartPolicy(r.Service.Restart),
 			Replicas:   r.Service.Replicas,
-			DependsOn:  r.DependsOn,
+			DependsOn:  ResolveDependencyKeys(r.ID, r.DependsOn),
 		}
 	}
 	return targets
@@ -250,6 +475,7 @@ func (ds *DesiredState) ToHServices() []HService {
 	for i, r := range ds.Resources {
 		svc := HService{
 			Name:        r.ID.Name,
+			Provider:    r.Provider,
 			Image:       r.Service.Image,
 			Command:     r.Service.Command,
 			Entrypoint:  r.Service.Entrypoint,

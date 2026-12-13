@@ -69,13 +69,15 @@ func (co *ClusterObserver) Observe(ctx context.Context, clusterState *model.Clus
 		obs, err := co.observeResource(ctx, &rs)
 		if err != nil {
 			result.Errors = append(result.Errors, ResourceObserveError{
-				ResourceName: rs.ID.Name,
+				ResourceName: rs.ID.Key(),
 				Provider:     rs.Provider,
 				Err:          err,
 			})
-			observed.AddResource(model.NewUnknownResource(
+			unknown := model.NewUnknownResource(
 				clusterState.ClusterName, rs.ID.Name, rs.Provider, "observer", err.Error(),
-			))
+			)
+			unknown.ID = rs.ID
+			observed.AddResource(unknown)
 			continue
 		}
 
@@ -92,7 +94,7 @@ func (co *ClusterObserver) ObserveAndUpdate(ctx context.Context, clusterState *m
 	result := co.Observe(ctx, clusterState)
 
 	for _, obs := range result.Observed.Resources {
-		rs := clusterState.ResourceByName(obs.ID.Name)
+		rs := clusterState.ResourceByName(obs.ID.Key())
 		if rs == nil {
 			continue
 		}
@@ -123,6 +125,7 @@ func (co *ClusterObserver) observeResource(ctx context.Context, rs *model.Resour
 		Name:         rs.ID.Name,
 		Id:           rs.ProviderID,
 		ResourceType: rs.ResourceType,
+		Scope:        rs.ID.Scope,
 	}
 
 	obsCtx, cancel := context.WithTimeout(ctx, co.timeout)

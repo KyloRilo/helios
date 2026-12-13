@@ -9,6 +9,7 @@ import (
 
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/provider"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	"github.com/KyloRilo/helios/pkg/service/leader"
 )
@@ -42,9 +43,16 @@ func main() {
 	// Ephemeral bootstrap mode: create all infrastructure from the manifest,
 	// then exit. The real leaders will self-organize once the lock is released.
 	if conf.ManifestPath != "" {
+		registry, err := provider.NewDefaultRegistry(ctx)
+		if err != nil {
+			log.Fatalf("failed to initialize providers: %v", err)
+		}
 		l, err := leader.NewLeader(ctx, leader.LeaderArgs{
-			Conf:     conf,
-			CoreArgs: core.CoreArgs{},
+			Conf: conf,
+			CoreArgs: core.CoreArgs{
+				Registry:  registry,
+				Expanders: provider.NewDefaultExpanderRegistry(),
+			},
 		})
 		if err != nil {
 			log.Fatalf("failed to create bootstrap leader: %v", err)
@@ -74,10 +82,17 @@ func main() {
 		raftDir = "/tmp/helios-raft/" + nodeID
 	}
 
+	registry, err := provider.NewDefaultRegistry(ctx)
+	if err != nil {
+		log.Fatalf("failed to initialize providers: %v", err)
+	}
+
 	l, err := leader.NewLeader(ctx, leader.LeaderArgs{
 		Conf: conf,
 		CoreArgs: core.CoreArgs{
-			Conf: nil,
+			Conf:      nil,
+			Registry:  registry,
+			Expanders: provider.NewDefaultExpanderRegistry(),
 		},
 		RaftCfg: &heliosRaft.RaftConfig{
 			NodeID:  nodeID,

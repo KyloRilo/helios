@@ -2,6 +2,7 @@ package infra
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -29,23 +30,26 @@ func (op InfraOp) IsMutating() bool {
 
 // InfraAction describes a single planned resource change.
 type InfraAction struct {
-	ResourceName string               `json:"resource_name"`
-	ResourceType compute.ResourceType `json:"resource_type,omitempty"`
-	Provider     string               `json:"provider"`
-	Op           InfraOp              `json:"op"`
-	Reason       string               `json:"reason"`
-	DesiredRev   string               `json:"desired_rev,omitempty"`
-	CurrentRev   string               `json:"current_rev,omitempty"`
-	DependsOn    []string             `json:"depends_on,omitempty"`
+	ResourceName string                 `json:"resource_name"`
+	ResourceID   model.ResourceID       `json:"resource_id,omitempty"`
+	Desired      *model.DesiredResource `json:"desired,omitempty"`
+	ResourceType compute.ResourceType   `json:"resource_type,omitempty"`
+	Provider     string                 `json:"provider"`
+	Op           InfraOp                `json:"op"`
+	Reason       string                 `json:"reason"`
+	DesiredRev   string                 `json:"desired_rev,omitempty"`
+	CurrentRev   string                 `json:"current_rev,omitempty"`
+	DependsOn    []string               `json:"depends_on,omitempty"`
 }
 
 // InfraPlan is an execution plan produced by comparing desired state against
 // recorded infrastructure state. It is read-only — executing the plan is a
 // separate step.
 type InfraPlan struct {
-	ClusterName string        `json:"cluster_name"`
-	DesiredRev  string        `json:"desired_rev"`
-	Actions     []InfraAction `json:"actions"`
+	ClusterName string                        `json:"cluster_name"`
+	DesiredRev  string                        `json:"desired_rev"`
+	Actions     []InfraAction                 `json:"actions"`
+	Outputs     map[string]model.PublicOutput `json:"outputs,omitempty"`
 }
 
 func (p *InfraPlan) HasChanges() bool {
@@ -83,7 +87,22 @@ func (p *InfraPlan) ActionByName(name string) *InfraAction {
 			return &p.Actions[i]
 		}
 	}
-	return nil
+	var match *InfraAction
+	for i := range p.Actions {
+		a := &p.Actions[i]
+		bare := a.ResourceID.Name
+		if bare == "" {
+			bare = a.ResourceName
+		}
+		if bare != name {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = a
+	}
+	return match
 }
 
 // Levels groups plan actions into dependency-respecting execution levels.
@@ -133,7 +152,12 @@ func (ip *InfraPlanner) Plan(
 	plan := &InfraPlan{
 		ClusterName: desired.ClusterName,
 		DesiredRev:  desired.Revision,
+		Outputs:     desired.Outputs,
 	}
+
+	mu := stateMutex(current)
+	mu.Lock()
+	defer mu.Unlock()
 
 	currentMap := make(map[string]*model.ResourceState)
 	if current != nil {
@@ -147,16 +171,17 @@ func (ip *InfraPlanner) Plan(
 
 	desiredNames := make(map[string]bool, len(desired.Resources))
 	for _, dr := range desired.Resources {
-		desiredNames[dr.ID.Name] = true
-		rs := currentMap[dr.ID.Name]
-		obs := obsMap[dr.ID.Name]
+		key := dr.ID.Key()
+		desiredNames[key] = true
+		rs := currentMap[key]
+		obs := obsMap[key]
 		action := ip.planResource(dr, rs, obs, desired.Revision)
 		plan.Actions = append(plan.Actions, action)
 	}
 
 	if current != nil {
 		for _, rs := range current.Resources {
-			if desiredNames[rs.ID.Name] {
+			if desiredNames[rs.ID.Key()] {
 				continue
 			}
 			if rs.Status.IsTerminal() {
@@ -166,13 +191,14 @@ func (ip *InfraPlanner) Plan(
 				continue
 			}
 			plan.Actions = append(plan.Actions, InfraAction{
-				ResourceName: rs.ID.Name,
+				ResourceName: rs.ID.Key(),
+				ResourceID:   rs.ID,
 				ResourceType: rs.ResourceType,
 				Provider:     rs.Provider,
 				Op:           InfraOpDelete,
 				Reason:       "resource removed from desired state",
 				CurrentRev:   rs.DesiredRev,
-				DependsOn:    rs.DependsOn,
+				DependsOn:    canonicalDependencyKeys(rs.ID, rs.DependsOn),
 			})
 		}
 	}
@@ -196,13 +222,14 @@ func (ip *InfraPlanner) DestroyPlan(current *model.ClusterResourceState) *InfraP
 			continue
 		}
 		plan.Actions = append(plan.Actions, InfraAction{
-			ResourceName: rs.ID.Name,
+			ResourceName: rs.ID.Key(),
+			ResourceID:   rs.ID,
 			ResourceType: rs.ResourceType,
 			Provider:     rs.Provider,
 			Op:           InfraOpDelete,
 			Reason:       "cluster teardown",
 			CurrentRev:   rs.DesiredRev,
-			DependsOn:    rs.DependsOn,
+			DependsOn:    canonicalDependencyKeys(rs.ID, rs.DependsOn),
 		})
 	}
 
@@ -220,14 +247,14 @@ func OrphanedResources(
 	desiredNames := make(map[string]bool)
 	if desired != nil {
 		for _, r := range desired.Resources {
-			desiredNames[r.ID.Name] = true
+			desiredNames[r.ID.Key()] = true
 		}
 	}
 
 	currentNames := make(map[string]bool)
 	if current != nil {
 		for _, r := range current.Resources {
-			currentNames[r.ID.Name] = true
+			currentNames[r.ID.Key()] = true
 		}
 	}
 
@@ -237,7 +264,7 @@ func OrphanedResources(
 			if r.Status != model.ObsFound {
 				continue
 			}
-			if desiredNames[r.ID.Name] || currentNames[r.ID.Name] {
+			if desiredNames[r.ID.Key()] || currentNames[r.ID.Key()] {
 				continue
 			}
 			orphans = append(orphans, r)
@@ -252,12 +279,15 @@ func (ip *InfraPlanner) planResource(
 	obs *model.ObservedResource,
 	desiredRev string,
 ) InfraAction {
+	desiredCopy := dr.Clone()
 	action := InfraAction{
-		ResourceName: dr.ID.Name,
+		ResourceName: dr.ID.Key(),
+		ResourceID:   dr.ID,
+		Desired:      &desiredCopy,
 		ResourceType: dr.EffectiveType(),
 		Provider:     dr.Provider,
-		DesiredRev:   desiredRev,
-		DependsOn:    dr.DependsOn,
+		DesiredRev:   desiredRevisionForResource(dr, desiredRev),
+		DependsOn:    canonicalDependencyKeys(dr.ID, dr.DependsOn),
 	}
 
 	if rs == nil {
@@ -286,9 +316,15 @@ func (ip *InfraPlanner) planResource(
 		return action
 	}
 
-	if ip.hasRevisionChanged(dr, rs, desiredRev) {
+	if (rs.Status == model.ResStatusPending || rs.Status == model.ResStatusCreating) && rs.ProviderID == "" {
+		action.Op = InfraOpCreate
+		action.Reason = "resource has not been created"
+		return action
+	}
+
+	if rs.DesiredRev != "" && action.DesiredRev != "" && rs.DesiredRev != action.DesiredRev {
 		action.Op = InfraOpUpdate
-		action.Reason = fmt.Sprintf("revision changed: %s → %s", rs.DesiredRev, desiredRev)
+		action.Reason = fmt.Sprintf("revision changed: %s → %s", rs.DesiredRev, action.DesiredRev)
 		return action
 	}
 
@@ -302,9 +338,27 @@ func (ip *InfraPlanner) planResource(
 	return action
 }
 
-func (ip *InfraPlanner) hasRevisionChanged(dr model.DesiredResource, rs *model.ResourceState, desiredRev string) bool {
-	if rs.DesiredRev == "" || desiredRev == "" {
-		return false
+// desiredRevisionForResource returns a canonical per-resource revision for
+// normal SHA-based desired state. Synthetic/legacy cluster revisions (used by
+// older tests and callers) keep their original value so existing state records
+// remain comparable during migration.
+func desiredRevisionForResource(dr model.DesiredResource, clusterRevision string) string {
+	if !strings.HasPrefix(clusterRevision, "sha256:") {
+		return clusterRevision
 	}
-	return rs.DesiredRev != desiredRev
+	return model.ResourceRevisionForDesired(dr)
+}
+
+func canonicalDependencyKeys(id model.ResourceID, deps []string) []string {
+	resolved := model.ResolveDependencyKeys(id, deps)
+	result := make([]string, 0, len(resolved))
+	seen := make(map[string]bool, len(resolved))
+	for _, dep := range resolved {
+		if dep == "" || seen[dep] {
+			continue
+		}
+		seen[dep] = true
+		result = append(result, dep)
+	}
+	return result
 }

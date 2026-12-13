@@ -369,3 +369,136 @@ func TestEndToEnd_ReferenceWorkflow(t *testing.T) {
 		t.Errorf("instance sg_id: expected sg-xyz789, got %v", v)
 	}
 }
+
+func TestExtractReferences_NestedCollections(t *testing.T) {
+	n := compute.NewNode(
+		compute.WithName("instance"),
+		compute.WithProperties(map[string]any{
+			"security_group_ids": []any{
+				ResourceRef{ResourceName: "sg", OutputKey: "id", Ref: true},
+			},
+			"nested": map[string]any{
+				"subnet": map[string]any{
+					"_ref":          true,
+					"resource_name": "subnet",
+					"output_key":    "id",
+				},
+			},
+		}),
+	)
+
+	refs := ExtractReferences(n)
+	if len(refs) != 2 {
+		t.Fatalf("expected 2 nested refs, got %d: %#v", len(refs), refs)
+	}
+}
+
+func TestValidateReferences_NestedRefs(t *testing.T) {
+	sg := compute.NewNode(compute.WithName("sg"), compute.WithResourceType(compute.ResSecurityGroup))
+	DeclareOutputs(sg, OutputDeclaration{Name: "group_id", Type: "id"})
+
+	instance := compute.NewNode(
+		compute.WithName("instance"),
+		compute.WithProperties(map[string]any{
+			"security_group_ids": []any{
+				ResourceRef{ResourceName: "sg", OutputKey: "group_id", Ref: true},
+			},
+		}),
+	)
+
+	nodes := []*compute.Node{sg, instance}
+	index := BuildOutputIndex(nodes)
+	if errs := ValidateReferences(nodes, index); len(errs) != 0 {
+		t.Fatalf("expected nested refs to validate, got %v", errs)
+	}
+
+	instance.Properties["security_group_ids"] = []any{
+		ResourceRef{ResourceName: "missing", OutputKey: "id", Ref: true},
+	}
+	if errs := ValidateReferences(nodes, index); len(errs) == 0 {
+		t.Fatal("expected missing nested ref to fail validation")
+	}
+}
+
+func TestResolveReferences_NestedRefs(t *testing.T) {
+	instance := compute.NewNode(
+		compute.WithName("instance"),
+		compute.WithProperties(map[string]any{
+			"security_group_ids": []any{
+				ResourceRef{ResourceName: "sg", OutputKey: "group_id", Ref: true},
+			},
+			"nested": map[string]any{
+				"subnet": ResourceRef{ResourceName: "subnet", OutputKey: "id", Ref: true},
+			},
+		}),
+	)
+
+	resolved := map[string]map[string]string{
+		"sg":     {"group_id": "sg-123"},
+		"subnet": {"id": "subnet-456"},
+	}
+	if err := ResolveReferences(instance, resolved); err != nil {
+		t.Fatalf("resolve nested refs: %v", err)
+	}
+
+	sgIDs := instance.Properties["security_group_ids"].([]any)
+	if sgIDs[0] != "sg-123" {
+		t.Fatalf("security_group_ids[0] = %v", sgIDs[0])
+	}
+	nested := instance.Properties["nested"].(map[string]any)
+	if nested["subnet"] != "subnet-456" {
+		t.Fatalf("nested subnet = %v", nested["subnet"])
+	}
+}
+
+func TestResourceRef_DeserializedMarker(t *testing.T) {
+	n := compute.NewNode(
+		compute.WithName("instance"),
+		compute.WithProperties(map[string]any{
+			"vpc_id": map[string]any{
+				"_ref":          true,
+				"resource_name": "vpc",
+				"output_key":    "id",
+			},
+		}),
+	)
+	ref, ok := IsResourceRef(n.Properties["vpc_id"])
+	if !ok {
+		t.Fatal("expected resource ref")
+	}
+	if !ref.Ref {
+		t.Error("expected Ref marker to be true")
+	}
+}
+
+func TestExposeOutput_RequiresDeclaredOutput(t *testing.T) {
+	c := NewConstruct("network")
+	vpc := compute.NewNode(compute.WithName("vpc"))
+	DeclareOutputs(vpc, OutputDeclaration{Name: "vpc_id", Type: "id"})
+	c.AddResource(vpc)
+
+	if err := c.ExposeOutput("bad", "vpc", "missing"); err == nil {
+		t.Fatal("expected undeclared output to be rejected")
+	}
+	if err := c.ExposeOutput("ok", "vpc", "vpc_id"); err != nil {
+		t.Fatalf("declared output should be accepted: %v", err)
+	}
+}
+
+func TestCluster_ReferencesUseScopedIdentity(t *testing.T) {
+	vpc := compute.NewNode(compute.WithName("vpc"), compute.WithScope("prod/network"))
+	DeclareOutputs(vpc, OutputDeclaration{Name: "id", Type: "id"})
+	subnet := compute.NewNode(
+		compute.WithName("subnet"),
+		compute.WithScope("prod/network"),
+		compute.WithProperties(map[string]any{
+			"vpc_id": ResourceRef{ResourceName: "vpc", OutputKey: "id"},
+		}),
+	)
+
+	nodes := []*compute.Node{vpc, subnet}
+	index := BuildOutputIndex(nodes)
+	if errs := ValidateReferences(nodes, index); len(errs) != 0 {
+		t.Fatalf("scoped references should validate: %v", errs)
+	}
+}
