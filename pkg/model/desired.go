@@ -223,6 +223,98 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 	return r
 }
 
+// Clone returns a deep copy of the desired resource. Maps, slices, build
+// configuration, healthchecks, and resources are copied so callers can mutate
+// the clone without changing the plan or desired state.
+func (r DesiredResource) Clone() DesiredResource {
+	out := r
+	out.DependsOn = append([]string(nil), r.DependsOn...)
+	out.Properties = cloneStringAnyMap(r.Properties)
+	out.Service = r.Service.Clone()
+	return out
+}
+
+// Clone returns a deep copy of the service spec.
+func (s ServiceSpec) Clone() ServiceSpec {
+	out := s
+	out.Ports = cloneStringMap(s.Ports)
+	out.Volumes = cloneStringMap(s.Volumes)
+	out.Environment = cloneStringMap(s.Environment)
+	out.Labels = cloneStringMap(s.Labels)
+	out.Expose = append([]string(nil), s.Expose...)
+	out.Networks = append([]string(nil), s.Networks...)
+	if s.Build != nil {
+		build := *s.Build
+		build.Args = cloneStringMap(s.Build.Args)
+		out.Build = &build
+	}
+	if s.Healthchecks != nil {
+		out.Healthchecks = make([]HealthcheckSpec, len(s.Healthchecks))
+		copy(out.Healthchecks, s.Healthchecks)
+		for i := range s.Healthchecks {
+			out.Healthchecks[i].Args = append([]string(nil), s.Healthchecks[i].Args...)
+		}
+	}
+	if s.Resources != nil {
+		resources := *s.Resources
+		out.Resources = &resources
+	}
+	return out
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneStringAnyMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		out[k] = cloneAny(v)
+	}
+	return out
+}
+
+func cloneAny(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		return cloneStringAnyMap(value)
+	case map[string]string:
+		return cloneStringMap(value)
+	case []any:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = cloneAny(item)
+		}
+		return out
+	case []string:
+		return append([]string(nil), value...)
+	case []map[string]any:
+		out := make([]map[string]any, len(value))
+		for i, item := range value {
+			out[i] = cloneStringAnyMap(item)
+		}
+		return out
+	case map[string][]string:
+		out := make(map[string][]string, len(value))
+		for key, item := range value {
+			out[key] = append([]string(nil), item...)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
 // EffectiveType returns the resource type, defaulting to "container" when unset.
 func (r *DesiredResource) EffectiveType() compute.ResourceType {
 	if r.ResourceType == "" {

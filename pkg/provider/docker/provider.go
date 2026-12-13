@@ -189,6 +189,7 @@ func (p *Provider) Translate(resource model.DesiredResource) (*infra.ResourceTra
 		return nil, err
 	}
 
+	resource = resource.Clone()
 	opts := []compute.NodeOption{
 		compute.WithName(resource.ID.Name),
 		compute.WithScope(resource.ID.Scope),
@@ -217,7 +218,7 @@ func (p *Provider) Translate(resource model.DesiredResource) (*infra.ResourceTra
 			Args:   resource.Service.Build.Args,
 			Target: resource.Service.Build.Target,
 		}))
-	} else {
+	} else if resource.Service.Image != "" {
 		opts = append(opts, compute.WithImage(resource.Service.Image))
 	}
 	for _, hc := range resource.Service.Healthchecks {

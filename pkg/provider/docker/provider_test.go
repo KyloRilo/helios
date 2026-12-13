@@ -293,3 +293,35 @@ func TestProviderDockerLifecycle(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 }
+
+func TestProviderTranslateBuildOnlyHasNoImage(t *testing.T) {
+	provider, _ := NewWithController(newFakeController())
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "demo", Scope: "app", Name: "api"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Build: &model.BuildSpec{
+				Context:    "./app",
+				Dockerfile: "Dockerfile.prod",
+				Args:       map[string]string{"VERSION": "1.0"},
+				Target:     "runtime",
+			},
+		},
+	}
+
+	translation, err := provider.Translate(resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := translation.Node
+	if node.Context == nil {
+		t.Fatal("expected build context")
+	}
+	if node.Context.Path != "./app" || node.Context.File != "Dockerfile.prod" ||
+		node.Context.Target != "runtime" || node.Context.Args["VERSION"] != "1.0" {
+		t.Fatalf("build context not preserved: %#v", node.Context)
+	}
+	if node.Image != "" {
+		t.Fatalf("build-only node must not have image set, got %q", node.Image)
+	}
+}

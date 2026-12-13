@@ -29,15 +29,16 @@ func (op InfraOp) IsMutating() bool {
 
 // InfraAction describes a single planned resource change.
 type InfraAction struct {
-	ResourceName string               `json:"resource_name"`
-	ResourceID   model.ResourceID     `json:"resource_id,omitempty"`
-	ResourceType compute.ResourceType `json:"resource_type,omitempty"`
-	Provider     string               `json:"provider"`
-	Op           InfraOp              `json:"op"`
-	Reason       string               `json:"reason"`
-	DesiredRev   string               `json:"desired_rev,omitempty"`
-	CurrentRev   string               `json:"current_rev,omitempty"`
-	DependsOn    []string             `json:"depends_on,omitempty"`
+	ResourceName string                 `json:"resource_name"`
+	ResourceID   model.ResourceID       `json:"resource_id,omitempty"`
+	Desired      *model.DesiredResource `json:"desired,omitempty"`
+	ResourceType compute.ResourceType   `json:"resource_type,omitempty"`
+	Provider     string                 `json:"provider"`
+	Op           InfraOp                `json:"op"`
+	Reason       string                 `json:"reason"`
+	DesiredRev   string                 `json:"desired_rev,omitempty"`
+	CurrentRev   string                 `json:"current_rev,omitempty"`
+	DependsOn    []string               `json:"depends_on,omitempty"`
 }
 
 // InfraPlan is an execution plan produced by comparing desired state against
@@ -271,9 +272,11 @@ func (ip *InfraPlanner) planResource(
 	obs *model.ObservedResource,
 	desiredRev string,
 ) InfraAction {
+	desiredCopy := dr.Clone()
 	action := InfraAction{
 		ResourceName: dr.ID.Key(),
 		ResourceID:   dr.ID,
+		Desired:      &desiredCopy,
 		ResourceType: dr.EffectiveType(),
 		Provider:     dr.Provider,
 		DesiredRev:   desiredRev,

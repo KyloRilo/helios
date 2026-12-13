@@ -499,3 +499,28 @@ func TestPlanner_DeletePreservesDepsFromResourceState(t *testing.T) {
 		t.Errorf("delete action should preserve deps from ResourceState: got %v", subnetAction.DependsOn)
 	}
 }
+
+func TestPlanner_ActionCarriesIsolatedDesiredResource(t *testing.T) {
+	planner := NewInfraPlanner()
+	desired := desiredState(
+		desiredResource("web", "docker", compute.ResContainer),
+	)
+	desired.Resources[0].Service.Environment = map[string]string{"ENV": "prod"}
+	desired.Resources[0].Properties = map[string]any{"custom": "value"}
+
+	plan := planner.Plan(desired, nil, nil)
+	a := plan.ActionByName("web")
+	if a == nil || a.Desired == nil {
+		t.Fatal("expected planned action with desired resource")
+	}
+
+	a.Desired.Service.Environment["ENV"] = "mutated"
+	a.Desired.Properties["custom"] = "mutated"
+
+	if desired.Resources[0].Service.Environment["ENV"] != "prod" {
+		t.Fatal("plan action must not alias desired environment")
+	}
+	if desired.Resources[0].Properties["custom"] != "value" {
+		t.Fatal("plan action must not alias desired properties")
+	}
+}

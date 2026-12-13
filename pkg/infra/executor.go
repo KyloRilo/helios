@@ -286,22 +286,11 @@ func (e *PlanExecutor) executeAction(
 		Op:           action.Op,
 	}
 
-	node := &compute.Node{
-		Name:         action.ResourceID.Name,
-		ResourceType: action.ResourceType,
-		Status:       compute.Ready,
-		Scope:        action.ResourceID.Scope,
-	}
-	if node.Name == "" {
-		node.Name = action.ResourceID.Name
-	}
-	if node.Name == "" {
-		node.Name = action.ResourceName
-	}
-
 	rs := clusterState.ResourceByName(action.ResourceName)
-	if rs != nil && rs.ProviderID != "" {
-		node.Id = rs.ProviderID
+	node, err := e.nodeForAction(action, rs)
+	if err != nil {
+		ar.Error = err.Error()
+		return ar
 	}
 
 	switch action.Op {
@@ -397,4 +386,97 @@ func (e *PlanExecutor) executeAction(
 	}
 
 	return ar
+}
+
+// nodeForAction builds the provider-facing node from the desired resource
+// captured at planning time. For delete actions, desired state is often absent,
+// so the recorded resource state is used. Provider translation is used when
+// the provider implements Translator, preserving provider-specific properties
+// and service fields instead of constructing a blank node.
+func (e *PlanExecutor) nodeForAction(action InfraAction, rs *model.ResourceState) (*compute.Node, error) {
+	var resource model.DesiredResource
+	switch {
+	case action.Desired != nil:
+		resource = action.Desired.Clone()
+	case rs != nil:
+		resource = model.DesiredResource{
+			ID:           rs.ID,
+			Provider:     rs.Provider,
+			ResourceType: rs.ResourceType,
+			DependsOn:    rs.DependsOn,
+		}
+	default:
+		resource = model.DesiredResource{
+			ID:           action.ResourceID,
+			Provider:     action.Provider,
+			ResourceType: action.ResourceType,
+			DependsOn:    action.DependsOn,
+		}
+	}
+
+	if action.ResourceID.Name != "" {
+		if resource.ID.Name == "" {
+			resource.ID.Name = action.ResourceID.Name
+		}
+		if resource.ID.Scope == "" {
+			resource.ID.Scope = action.ResourceID.Scope
+		}
+		if resource.ID.Cluster == "" {
+			resource.ID.Cluster = action.ResourceID.Cluster
+		}
+	} else if resource.ID.Name == "" {
+		resource.ID.Name = action.ResourceName
+	}
+	if resource.Provider == "" {
+		resource.Provider = action.Provider
+	}
+	if resource.ResourceType == "" {
+		resource.ResourceType = action.ResourceType
+	}
+
+	var node *compute.Node
+	if action.Desired != nil && e.controller != nil && e.controller.Registry() != nil {
+		provider, err := e.controller.Registry().ForType(resource.EffectiveType())
+		if err != nil {
+			return nil, fmt.Errorf("resolving provider for %s: %w", action.ResourceName, err)
+		}
+		if translator, ok := provider.(Translator); ok {
+			translation, err := translator.Translate(resource.Clone())
+			if err != nil {
+				return nil, fmt.Errorf("translating %s: %w", action.ResourceName, err)
+			}
+			if translation == nil || translation.Node == nil {
+				return nil, fmt.Errorf("translating %s: provider returned empty node", action.ResourceName)
+			}
+			node = translation.Node
+		}
+	}
+
+	if node == nil {
+		node = &compute.Node{
+			Name:         resource.ID.Name,
+			ResourceType: resource.EffectiveType(),
+			Scope:        resource.ID.Scope,
+			DependsOn:    append([]string(nil), resource.DependsOn...),
+			Properties:   resource.Properties,
+		}
+	}
+
+	if node.Name == "" {
+		node.Name = action.ResourceName
+	}
+	if node.ResourceType == "" {
+		node.ResourceType = action.ResourceType
+	}
+	if node.Scope == "" {
+		node.Scope = action.ResourceID.Scope
+	}
+	if node.DependsOn == nil {
+		node.DependsOn = append([]string(nil), action.DependsOn...)
+	}
+	node.Status = compute.Ready
+	if rs != nil && rs.ProviderID != "" {
+		node.Id = rs.ProviderID
+	}
+	return node, nil
 }

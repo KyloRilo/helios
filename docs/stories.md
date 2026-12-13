@@ -15,9 +15,9 @@ The earlier work is not discarded. Existing code may be reused, repaired, or rep
 Verified against the working tree on 2026-12-13:
 
 - `make`, `make build`, `make unit`, `make race`, `go vet ./...`, and `make integration-compile` pass. The four previously failing core tests now pass.
-- Docker lifecycle integration still requires the executor/config/state work in HELIOS-203 through HELIOS-204 and the release verification in HELIOS-231; it is not part of the unit baseline.
+- Docker lifecycle integration still requires executor lifecycle/state work in HELIOS-204 and the release verification in HELIOS-231; it is not part of the unit baseline.
 - `pkg/provider/docker` adapts the existing Docker controller to `infra.Provider`, and `pkg/provider.NewDefaultRegistry` registers it for CLI and leader construction. Executor configuration/state gaps remain.
-- The new executor constructs provider nodes without the desired image, build, properties, or other configuration, and does not start created resources.
+- The executor still does not start created resources and does not update desired revisions/operation metadata after execution.
 - Desired revisions, provider IDs, resource state, and operation history are not consistently persisted.
 - Raft operation records, idempotency, per-cluster serialization, fencing, recovery, and retry policy exist largely as unconnected libraries.
 - Normal leaders do not hydrate their configuration and resource state before serving plans or mutations.
@@ -50,7 +50,7 @@ A story is complete only when:
 | HELIOS-200 | Restore a truthful build and test baseline | P0 | — | Done — 2026-12-13 |
 | HELIOS-201 | Provide and register a production Docker provider | P0 | HELIOS-200 | Done — 2026-12-13 |
 | HELIOS-202 | Establish canonical scoped resource identity | P0 | — | Done — 2026-12-13 |
-| HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Not started |
+| HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Done — 2026-12-13 |
 | HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Not started |
 | HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Not started |
 | HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Not started |
@@ -205,13 +205,25 @@ Carry an immutable desired resource definition or provider translation through t
 
 ### Acceptance criteria
 
-- [ ] Create, update, replace, inspect, and delete actions have access to the complete desired resource definition.
-- [ ] Provider translation is invoked where required before execution.
-- [ ] Docker provider calls receive the original image/build, command, environment, ports, volumes, healthchecks, resources, and network configuration.
-- [ ] AWS provider calls receive their translated properties and resolved resource references.
-- [ ] Scope and provider attribution are preserved in the action and execution node.
-- [ ] Planning remains side-effect free and does not mutate desired resources.
-- [ ] Tests assert the full provider input payload for every lifecycle operation.
+- [x] Create, update, replace, inspect, and delete actions have access to the complete desired resource definition.
+- [x] Provider translation is invoked where required before execution.
+- [x] Docker provider calls receive the original image/build, command, environment, ports, volumes, healthchecks, resources, and network configuration.
+- [x] AWS provider calls receive their translated properties and resolved resource references.
+- [x] Scope and provider attribution are preserved in the action and execution node.
+- [x] Planning remains side-effect free and does not mutate desired resources.
+- [x] Tests assert the full provider input payload for every lifecycle operation.
+
+### Verification
+
+`InfraAction` now carries a deep-cloned `DesiredResource`. The executor uses the provider's `Translator` (when available) to construct the runtime node from that desired resource, rather than creating an empty node. Docker translation preserves build-only specs without setting an image and preserves service fields/properties; AWS translation preserves provider properties. Plan actions and provider calls are isolated from caller/runtime mutations through deep copies.
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
 
 ---
 

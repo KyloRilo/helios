@@ -11,10 +11,10 @@ import (
 )
 
 type execProvider struct {
-	name      string
-	types     []compute.ResourceType
-	createFn  func(ctx context.Context, n *compute.Node) (string, error)
-	removeFn  func(ctx context.Context, n *compute.Node) error
+	name     string
+	types    []compute.ResourceType
+	createFn func(ctx context.Context, n *compute.Node) (string, error)
+	removeFn func(ctx context.Context, n *compute.Node) error
 }
 
 func (p *execProvider) Name() string                           { return p.name }
@@ -559,5 +559,153 @@ func TestExecutor_FailedDeleteDoesNotMarkDepsRemoved(t *testing.T) {
 	}
 	if vpc.Status != model.ResStatusActive {
 		t.Errorf("vpc should remain active (skipped), got %s", vpc.Status)
+	}
+}
+
+type capturingExecProvider struct {
+	base       *execProvider
+	translated *model.DesiredResource
+	created    *compute.Node
+}
+
+func (p *capturingExecProvider) Name() string { return p.base.Name() }
+func (p *capturingExecProvider) SupportedTypes() []compute.ResourceType {
+	return p.base.SupportedTypes()
+}
+func (p *capturingExecProvider) Supports(rt compute.ResourceType) bool { return p.base.Supports(rt) }
+func (p *capturingExecProvider) Capabilities() []ResourceCapability    { return p.base.Capabilities() }
+func (p *capturingExecProvider) Start(ctx context.Context, n *compute.Node) error {
+	return p.base.Start(ctx, n)
+}
+func (p *capturingExecProvider) Stop(ctx context.Context, n *compute.Node) error {
+	return p.base.Stop(ctx, n)
+}
+func (p *capturingExecProvider) Remove(ctx context.Context, n *compute.Node) error {
+	return p.base.Remove(ctx, n)
+}
+func (p *capturingExecProvider) Inspect(ctx context.Context, n *compute.Node) (*model.ObservedResource, error) {
+	return p.base.Inspect(ctx, n)
+}
+func (p *capturingExecProvider) List(ctx context.Context, rt compute.ResourceType) ([]*compute.Node, error) {
+	return p.base.List(ctx, rt)
+}
+
+func (p *capturingExecProvider) ValidateResource(resource model.DesiredResource) error {
+	return nil
+}
+
+func (p *capturingExecProvider) Translate(resource model.DesiredResource) (*ResourceTranslation, error) {
+	p.translated = &resource
+	return &ResourceTranslation{
+		Source:       resource.ID,
+		Provider:     "docker",
+		ResourceType: resource.EffectiveType(),
+		Node: &compute.Node{
+			Name:         resource.ID.Name,
+			Scope:        resource.ID.Scope,
+			ResourceType: resource.EffectiveType(),
+			Image:        resource.Service.Image,
+			Cmd:          resource.Service.Command,
+			Entrypoint:   resource.Service.Entrypoint,
+			Env:          resource.Service.Environment,
+			Ports:        resource.Service.Ports,
+			Volumes:      resource.Service.Volumes,
+			Labels:       resource.Service.Labels,
+			Networks:     resource.Service.Networks,
+			Properties:   resource.Properties,
+		},
+	}, nil
+}
+
+func (p *capturingExecProvider) Create(ctx context.Context, n *compute.Node) (string, error) {
+	p.created = n
+	return p.base.Create(ctx, n)
+}
+
+func TestExecutor_PassesFullDesiredResourceToProvider(t *testing.T) {
+	capturing := &capturingExecProvider{
+		base: &execProvider{
+			name:  "docker",
+			types: []compute.ResourceType{compute.ResContainer},
+		},
+	}
+	executor := NewPlanExecutor(newExecRC(capturing))
+
+	desired := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Scope: "app", Name: "api"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Image:       "nginx:1.27",
+			Command:     "serve",
+			Entrypoint:  "/entrypoint.sh",
+			Environment: map[string]string{"ENV": "prod"},
+			Ports:       map[string]string{"8080": "80"},
+			Volumes:     map[string]string{"/data": "/var/lib/data"},
+			Labels:      map[string]string{"tier": "backend"},
+			Networks:    []string{"helios-prod"},
+			Healthchecks: []model.HealthcheckSpec{{
+				Test:     "curl -f localhost/health",
+				Interval: "10s",
+			}},
+			Resources: &model.ResourcesSpec{CPULimit: "1.5", MemoryLimit: "512m"},
+		},
+		Properties: map[string]any{"custom": "value"},
+	}
+	state := &model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			*model.NewResourceState(desired.ID, "docker", compute.ResContainer, "rev1"),
+		},
+	}
+	plan := &InfraPlan{
+		ClusterName: "prod",
+		DesiredRev:  "rev1",
+		Actions: []InfraAction{{
+			ResourceName: "app/api",
+			ResourceID:   desired.ID,
+			Desired:      &desired,
+			ResourceType: compute.ResContainer,
+			Provider:     "docker",
+			Op:           InfraOpCreate,
+			DependsOn:    []string{"app/db"},
+		}},
+	}
+
+	result := executor.Execute(context.Background(), plan, state)
+	if result.HasFailures() {
+		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	}
+	if capturing.translated == nil {
+		t.Fatal("expected provider translation to be called")
+	}
+	if capturing.translated.Service.Image != "nginx:1.27" ||
+		capturing.translated.Service.Command != "serve" ||
+		capturing.translated.Service.Entrypoint != "/entrypoint.sh" {
+		t.Fatalf("service identity fields not passed: %#v", capturing.translated.Service)
+	}
+	if capturing.translated.Service.Environment["ENV"] != "prod" ||
+		capturing.translated.Service.Ports["8080"] != "80" ||
+		capturing.translated.Service.Volumes["/data"] != "/var/lib/data" ||
+		capturing.translated.Service.Labels["tier"] != "backend" {
+		t.Fatalf("service maps not passed: %#v", capturing.translated.Service)
+	}
+	if capturing.translated.Properties["custom"] != "value" {
+		t.Fatalf("provider properties not passed: %#v", capturing.translated.Properties)
+	}
+
+	captured := capturing.created
+	if captured == nil {
+		t.Fatal("expected provider create to receive a node")
+	}
+	captured.Env["ENV"] = "mutated"
+	captured.Labels["tier"] = "mutated"
+	captured.Properties["custom"] = "mutated"
+
+	if desired.Service.Environment["ENV"] != "prod" || desired.Service.Labels["tier"] != "backend" || desired.Properties["custom"] != "value" {
+		t.Fatal("provider mutations must not alter the original desired resource")
+	}
+	if plan.Actions[0].Desired.Service.Environment["ENV"] != "prod" ||
+		plan.Actions[0].Desired.Properties["custom"] != "value" {
+		t.Fatal("provider mutations must not alter the planned desired resource")
 	}
 }
