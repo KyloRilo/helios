@@ -470,11 +470,15 @@ func newCoreService(cluster *model.HCluster, cc *consul.ConsulController) (core.
 	if err != nil {
 		return core.CoreService{}, err
 	}
-	cs := core.NewCoreService(ctx, core.CoreArgs{
+	args := core.CoreArgs{
 		Conf:      cluster,
 		Registry:  registry,
 		Expanders: provider.NewDefaultExpanderRegistry(),
-	})
+	}
+	if cc != nil {
+		args.StateStore = cc.StateStore()
+	}
+	cs := core.NewCoreService(ctx, args)
 	if cc != nil {
 		cs.SetRegistrar(&cliRegistrar{ctrl: cc})
 	}
@@ -489,30 +493,16 @@ func initStateStore(cc *consul.ConsulController) model.StateStore {
 	return cc.StateStore()
 }
 
-func saveState(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) {
+func saveState(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) error {
 	state.UpdateNodes(nodes)
 	if err := store.Save(state); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to save state: %s\n", err)
+		return fmt.Errorf("saving state: %w", err)
 	}
+	return nil
 }
 
 func resourceStatusFromNode(status compute.Status) model.ResourceStatus {
-	switch status {
-	case compute.Ready:
-		return model.ResStatusPending
-	case compute.Created:
-		return model.ResStatusCreating
-	case compute.Up, compute.Updating:
-		return model.ResStatusActive
-	case compute.Down:
-		return model.ResStatusActive
-	case compute.Error:
-		return model.ResStatusFailed
-	case compute.Destroyed:
-		return model.ResStatusDestroyed
-	default:
-		return model.ResStatusUnknown
-	}
+	return model.ResourceStatusFromNodeStatus(status)
 }
 
 func cleanObjectTmpDir() {
@@ -649,16 +639,18 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	if err := cs.StopCluster(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "warning during stop: %s\n", err)
 	}
-	saveState(store, state, cs.GetNodes())
+	if err := saveState(store, state, cs.GetNodes()); err != nil {
+		return err
+	}
 
 	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
 	if err := cs.TeardownCluster(ctx); err != nil {
-		saveState(store, state, cs.GetNodes())
+		_ = saveState(store, state, cs.GetNodes())
 		return fmt.Errorf("tearing down cluster: %w", err)
 	}
 
 	if err := store.Remove(cluster.Name); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to remove state: %s\n", err)
+		return fmt.Errorf("removing state for %q: %w", cluster.Name, err)
 	}
 
 	cleanObjectTmpDir()

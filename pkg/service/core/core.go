@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -98,8 +99,12 @@ type CoreService struct {
 	expanders  *infra.ExpanderRegistry
 
 	// Runtime state
-	desired *model.DesiredState
-	state   *model.ClusterResourceState
+	desired         *model.DesiredState
+	desiredSnapshot *model.DesiredState
+	state           *model.ClusterResourceState
+
+	desiredStore  model.DesiredStateStore
+	resourceStore model.ResourceStateStore
 }
 
 func (cs *CoreService) SetRegistrar(r ServiceRegistrar) {
@@ -128,6 +133,55 @@ func (cs *CoreService) ResourceState() *model.ClusterResourceState {
 
 func (cs *CoreService) SetResourceState(state *model.ClusterResourceState) {
 	cs.state = state
+}
+
+func (cs *CoreService) SetDesiredStateStore(store model.DesiredStateStore) {
+	cs.desiredStore = store
+}
+
+func (cs *CoreService) SetResourceStateStore(store model.ResourceStateStore) {
+	cs.resourceStore = store
+}
+
+// SetStateStore wires the production stores used for desired-state snapshots
+// and resource state.
+func (cs *CoreService) SetStateStore(store interface {
+	model.DesiredStateStore
+	model.ResourceStateStore
+}) {
+	cs.desiredStore = store
+	cs.resourceStore = store
+}
+
+func (cs *CoreService) persistDesiredState() error {
+	if cs.desiredStore == nil {
+		return nil
+	}
+	desired := cs.desiredSnapshot
+	if desired == nil {
+		desired = cs.desired
+	}
+	if desired == nil {
+		return nil
+	}
+	if err := cs.desiredStore.SaveDesiredState(desired); err != nil {
+		return fmt.Errorf("saving desired state: %w", err)
+	}
+	return nil
+}
+
+func (cs *CoreService) persistResourceState() error {
+	if cs.resourceStore == nil || cs.state == nil {
+		return nil
+	}
+	if err := cs.resourceStore.SaveResourceState(cs.state); err != nil {
+		return fmt.Errorf("saving resource state: %w", err)
+	}
+	return nil
+}
+
+func (cs *CoreService) persistState() error {
+	return errors.Join(cs.persistDesiredState(), cs.persistResourceState())
 }
 
 // GetNodes reconstructs node views from the current resource state.
@@ -212,7 +266,7 @@ func (cs *CoreService) WaitForNodeExit(ctx context.Context, name string) (int64,
 	}
 	rs.Transition(model.ResStatusDestroying)
 	rs.Transition(model.ResStatusDestroyed)
-	return exitCode, nil
+	return exitCode, cs.persistResourceState()
 }
 
 func (cs *CoreService) CreateAndStartNode(ctx context.Context, svc model.HService, networkName string) (*compute.Node, error) {
@@ -358,6 +412,7 @@ func (cs *CoreService) expandAndPrepare(desired *model.DesiredState) (*model.Des
 		return nil, err
 	}
 	cs.desired = expanded
+	cs.desiredSnapshot = cloneDesiredState(desired)
 	return expanded, nil
 }
 
@@ -384,16 +439,19 @@ func (cs *CoreService) CreateCluster(ctx context.Context) error {
 		}
 	}
 
-	// Run reconciliation — creates all resources
+	// Run reconciliation — creates all resources. Persist the resulting state
+	// even on failure so provider IDs and failed-resource state survive.
 	result := cs.reconciler.Reconcile(ctx, desired, cs.state)
+	persistErr := cs.persistState()
+
 	if result.Status == infra.ReconcileFailed {
-		return fmt.Errorf("cluster creation failed: %s", result.Error)
+		return errors.Join(fmt.Errorf("cluster creation failed: %s", result.Error), persistErr)
 	}
 
 	// Register successfully created resources with service discovery
 	cs.registerAllActiveNodes()
 
-	return nil
+	return persistErr
 }
 
 // StartCluster starts all created resources in dependency order.
@@ -433,10 +491,11 @@ func (cs *CoreService) StartCluster(ctx context.Context) error {
 		cs.registerNode(node)
 	}
 
+	persistErr := cs.persistResourceState()
 	if len(failed) != 0 {
-		return fmt.Errorf("the following nodes failed to start => %s", failed)
+		return errors.Join(fmt.Errorf("the following nodes failed to start => %s", failed), persistErr)
 	}
-	return nil
+	return persistErr
 }
 
 // StopCluster stops all resources in reverse dependency order.
@@ -465,10 +524,11 @@ func (cs *CoreService) StopCluster(ctx context.Context) error {
 		}
 	}
 
+	persistErr := cs.persistResourceState()
 	if len(failed) != 0 {
-		return fmt.Errorf("the following nodes failed to stop => %s", failed)
+		return errors.Join(fmt.Errorf("the following nodes failed to stop => %s", failed), persistErr)
 	}
-	return nil
+	return persistErr
 }
 
 // TeardownCluster tears down all resources using the destroy plan + executor.
@@ -489,6 +549,7 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	}
 
 	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeDestroy)
+	persistErr := cs.persistState()
 
 	if execResult.HasFailures() {
 		failed := make(map[string]string)
@@ -497,7 +558,10 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 				failed[ar.ResourceName] = ar.Error
 			}
 		}
-		return fmt.Errorf("Failed to destroy the following nodes => %s", failed)
+		return errors.Join(fmt.Errorf("Failed to destroy the following nodes => %s", failed), persistErr)
+	}
+	if persistErr != nil {
+		return persistErr
 	}
 
 	networkName := "helios-" + cs.conf.Name
@@ -505,7 +569,16 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 		_ = nm.RemoveNetwork(ctx, networkName)
 	}
 
-	return nil
+	// The cluster no longer exists: remove its durable state. Desired
+	// deletion also removes immutable revision snapshots.
+	var cleanupErr error
+	if cs.resourceStore != nil {
+		cleanupErr = errors.Join(cleanupErr, cs.resourceStore.DeleteResourceState(cs.state.ClusterName))
+	}
+	if cs.desiredStore != nil {
+		cleanupErr = errors.Join(cleanupErr, cs.desiredStore.DeleteDesiredState(cs.state.ClusterName))
+	}
+	return cleanupErr
 }
 
 // PlanUpdate generates an infra plan by comparing the new desired state against
@@ -541,6 +614,7 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 	// Ensure every desired resource is tracked before execution so the
 	// executor can persist provider IDs and operation metadata.
 	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
+	persistErr := cs.persistState()
 
 	// Register successfully created resources
 	cs.registerAllActiveNodes()
@@ -552,10 +626,10 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 				failed[ar.ResourceName] = ar.Error
 			}
 		}
-		return fmt.Errorf("the following actions failed => %v", failed)
+		return errors.Join(fmt.Errorf("the following actions failed => %v", failed), persistErr)
 	}
 
-	return nil
+	return persistErr
 }
 
 func RegistrationFromService(svc model.HService, node *compute.Node, clusterName string) ServiceRegistration {
@@ -705,10 +779,16 @@ func (cs CoreService) Receive(actx actor.Context) {
 }
 
 type CoreArgs struct {
-	Conf      *model.HCluster
-	Registry  *infra.Registry
-	Registrar ServiceRegistrar
-	Expanders *infra.ExpanderRegistry
+	Conf               *model.HCluster
+	Registry           *infra.Registry
+	Registrar          ServiceRegistrar
+	Expanders          *infra.ExpanderRegistry
+	DesiredStateStore  model.DesiredStateStore
+	ResourceStateStore model.ResourceStateStore
+	StateStore         interface {
+		model.DesiredStateStore
+		model.ResourceStateStore
+	}
 }
 
 func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
@@ -732,18 +812,27 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 		infra.WithExpanders(expanders),
 	)
 
+	desiredStore := args.DesiredStateStore
+	resourceStore := args.ResourceStateStore
+	if args.StateStore != nil {
+		desiredStore = args.StateStore
+		resourceStore = args.StateStore
+	}
+
 	return CoreService{
-		ActorService: model.NewBaseActorService("Core"),
-		conf:         args.Conf,
-		registrar:    args.Registrar,
-		registry:     reg,
-		controller:   controller,
-		observer:     observer,
-		planner:      planner,
-		executor:     executor,
-		opExecutor:   opExecutor,
-		reconciler:   reconciler,
-		expanders:    expanders,
+		ActorService:  model.NewBaseActorService("Core"),
+		conf:          args.Conf,
+		registrar:     args.Registrar,
+		registry:      reg,
+		controller:    controller,
+		observer:      observer,
+		planner:       planner,
+		executor:      executor,
+		opExecutor:    opExecutor,
+		reconciler:    reconciler,
+		expanders:     expanders,
+		desiredStore:  desiredStore,
+		resourceStore: resourceStore,
 	}
 }
 

@@ -66,6 +66,7 @@ func (l *LeaderService) SpinUp() {
 		core.WithGraphMutex(&l.mtx),
 	}
 	if l.consulCtrl != nil {
+		l.core.SetStateStore(l.consulCtrl.StateStore())
 		opts = append(opts, core.WithStatePersister(
 			&consulNodePersister{ctrl: l.consulCtrl, clusterName: l.clusterName()},
 		))
@@ -344,7 +345,7 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 
 	if store := l.desiredStateStore(); store != nil {
 		if _, err := store.PruneDesiredStateRevisions(desired.ClusterName, model.DefaultDesiredStateRetention); err != nil {
-			log.Printf("leader: pruning desired state revisions: %v", err)
+			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("pruning desired state revisions: %v", err)}
 		}
 	}
 
@@ -648,6 +649,10 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		l.raft = raftSvc
 	}
 
+	// Normal (non-bootstrap) leaders use Consul for durable desired/resource
+	// state and hydrate that state before serving requests.
+	l.core.SetStateStore(consulCtrl.StateStore())
+
 	clusterName := args.Conf.ClusterName
 	if clusterName == "" {
 		clusterName = "helios"
@@ -754,7 +759,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 			}
 			state.UpdateNodes(createdNodes)
 			if err := stateStore.Save(state); err != nil {
-				log.Printf("bootstrap: save state: %v", err)
+				return fmt.Errorf("bootstrap: save state: %w", err)
 			}
 		}
 	}
@@ -801,6 +806,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		}
 	}
 	l.consulCtrl = consulCtrl
+	l.core.SetStateStore(consulCtrl.StateStore())
 	registrar := &consulRegistrarAdapter{ctrl: consulCtrl}
 	l.core.SetRegistrar(registrar)
 
@@ -892,12 +898,39 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	state.UpdateNodes(createdNodes)
 	consulStateStore := consulCtrl.StateStore()
 	if err := model.MigrateState(clstr.Name, stateStore, consulStateStore); err != nil {
-		log.Printf("bootstrap: state migration: %v", err)
-	} else {
-		log.Printf("bootstrap: state migrated to consul KV")
+		return fmt.Errorf("bootstrap: state migration: %w", err)
 	}
 	if err := consulStateStore.Save(state); err != nil {
-		log.Printf("bootstrap: save final state: %v", err)
+		return fmt.Errorf("bootstrap: save final state: %w", err)
+	}
+
+	desired := model.NewDesiredState(clstr)
+	if err := consulStateStore.SaveDesiredState(desired); err != nil {
+		return fmt.Errorf("bootstrap: save desired state: %w", err)
+	}
+	resourceState := l.core.ResourceState()
+	if resourceState == nil {
+		resourceState = &model.ClusterResourceState{
+			ClusterID:   model.ClusterID(clstr.Name),
+			ClusterName: clstr.Name,
+			UpdatedAt:   time.Now().UTC(),
+		}
+		for _, node := range createdNodes {
+			rs := model.NewResourceState(
+				model.ResourceID{Cluster: clstr.Name, Name: node.Name},
+				"docker",
+				node.EffectiveType(),
+				desired.Revision,
+			)
+			rs.ProviderID = node.Id
+			rs.Status = model.ResourceStatusFromNodeStatus(node.Status)
+			rs.DependsOn = append([]string(nil), node.DependsOn...)
+			resourceState.Resources = append(resourceState.Resources, *rs)
+		}
+		l.core.SetResourceState(resourceState)
+	}
+	if err := consulStateStore.SaveResourceState(resourceState); err != nil {
+		return fmt.Errorf("bootstrap: save resource state: %w", err)
 	}
 
 	if err := consulCtrl.ReleaseBootstrapLock(clstr.Name); err != nil {

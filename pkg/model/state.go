@@ -75,7 +75,9 @@ func MigrateState(clusterName string, src, dst StateStore) error {
 	if err := dst.Save(state); err != nil {
 		return fmt.Errorf("saving to destination: %w", err)
 	}
-	_ = src.Remove(clusterName)
+	if err := src.Remove(clusterName); err != nil {
+		return fmt.Errorf("removing source state: %w", err)
+	}
 	return nil
 }
 
