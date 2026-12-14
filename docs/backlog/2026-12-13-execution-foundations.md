@@ -17,11 +17,11 @@ Verified against the working tree on 2026-12-13:
 - `make`, `make build`, `make unit`, `make race`, `go vet ./...`, and `make integration-compile` pass. The four previously failing core tests now pass.
 - Docker lifecycle integration still requires the release verification in HELIOS-231; it is not part of the unit baseline.
 - `pkg/provider/docker` adapts the existing Docker controller to `infra.Provider`, and `pkg/provider.NewDefaultRegistry` registers it for CLI and leader construction. Executor configuration/state gaps remain.
-- The executor now starts startable resources and updates provider IDs, desired revisions, and operation metadata; durable persistence of that state is still covered by HELIOS-220.
+- The executor now starts startable resources and updates provider IDs, desired revisions, and operation metadata; Core now persists that state through the production desired/resource stores (HELIOS-220).
 - Desired revisions, provider IDs, resource state, and operation history are not consistently persisted.
 - Raft operation records, idempotency, per-cluster serialization, fencing, recovery, and retry policy exist largely as unconnected libraries.
 - Normal leaders do not hydrate their configuration and resource state before serving plans or mutations.
-- Construct scoping, resource references, and revisions now have the shared scoped-key and expansion/reference plumbing in place; remaining hardening edges are tracked in HELIOS-230, while migration/state-store paths remain tracked in HELIOS-220/224.
+- Construct scoping, resource references, and revisions now have the shared scoped-key and expansion/reference plumbing in place; remaining hardening edges are tracked in HELIOS-230, while migration/state-store paths remain tracked in HELIOS-224.
 - Observability is limited to Proto.Actor/OTel setup and a manifest-defined collector. There is no managed collector lifecycle, first-class observability config, workload telemetry discovery, centralized logs, trace storage, or unified telemetry query path.
 
 ### Priority definitions
@@ -60,7 +60,7 @@ A story is complete only when:
 | HELIOS-212 | Implement usable leader recovery | P0 | HELIOS-210, 211 | Not started |
 | HELIOS-213 | Enforce worker fencing and coordinator loss semantics | P0 | HELIOS-210 | Not started |
 | HELIOS-214 | Wire timeout, retry, and intervention policies | P1 | HELIOS-210, 212 | Not started |
-| HELIOS-220 | Correct Consul state persistence semantics | P0 | HELIOS-204 | Not started |
+| HELIOS-220 | Correct Consul state persistence semantics | P0 | HELIOS-204 | Done — 2026-12-14 |
 | HELIOS-221 | Hydrate leader state before serving requests | P0 | HELIOS-201, 220 | Not started |
 | HELIOS-222 | Run reconciliation safely as a leader-owned workflow | P0 | HELIOS-201, 204, 220, 221 | Not started |
 | HELIOS-223 | Remove secrets from durable state and diagnostics | P0 | HELIOS-203, 220 | Not started |
@@ -506,20 +506,34 @@ Retry and timeout policies exist as helpers but are not used by the executor or 
 **Issue type:** Bug
 **Type:** Persistence / Consul
 
-### Current gap
+### Completed
 
-Single-resource creation has a read-then-put race. Desired revision/current writes are not atomic, ignored CAS failures can point at mismatched content, pruning can delete the current revision, and legacy node saves retain removed nodes and drop revision identity. Core does not save resource state.
+Core persists desired-state snapshots and resource state through the production store during create, apply, delete, health recovery, start/stop, wait-for-exit, and teardown. Persistence errors are returned to callers; failed operations still save the state needed for inspection and recovery. CLI and leader composition roots wire `ConsulStateStore` into Core, and bootstrap persists legacy node metadata, desired state, and resource state before releasing the bootstrap lock.
+
+Consul writes now use create-only CAS for new keys and bounded read/CAS retries for concurrent updates. Desired revision snapshots and the current pointer are written in one transaction; existing revision keys are checked with `KVCheckIndex`, and differing content is rejected. Pruning keeps the active revision and rejects retention below 1. Desired-state deletion removes the current pointer and revision tree. Legacy node saves delete removed node keys and preserve cluster ID and revision.
 
 ### Acceptance criteria
 
-- [ ] Resource state is saved during create, apply, delete, health recovery, and teardown through a production store.
-- [ ] New keys use create-only CAS; concurrent updates use bounded read/CAS retries.
-- [ ] Immutable revision snapshots are verified before advancing the current pointer.
-- [ ] Pruning retains the active revision and rejects negative/unsafe retention values.
-- [ ] Deleting a cluster’s desired state also removes or explicitly handles its revision snapshots.
-- [ ] Legacy node saves remove deleted nodes and preserve cluster/revision identity.
-- [ ] State-store errors propagate to callers and are not only logged.
-- [ ] Tests use a real or faithfully emulated Consul KV to cover concurrency, immutability, pruning, deletion, and partial failures.
+- [x] Resource state is saved during create, apply, delete, health recovery, and teardown through a production store.
+- [x] New keys use create-only CAS; concurrent updates use bounded read/CAS retries.
+- [x] Immutable revision snapshots are verified before advancing the current pointer.
+- [x] Pruning retains the active revision and rejects negative/unsafe retention values.
+- [x] Deleting a cluster’s desired state also removes or explicitly handles its revision snapshots.
+- [x] Legacy node saves remove deleted nodes and preserve cluster/revision identity.
+- [x] State-store errors propagate to callers and are not only logged.
+- [x] Tests use a real or faithfully emulated Consul KV to cover concurrency, immutability, pruning, deletion, and partial failures.
+
+### Verification
+
+```text
+make unit                  PASS
+make race                  PASS
+make build                 PASS
+make integration-compile   PASS
+go vet ./...               PASS
+```
+
+Consul KV coverage uses a concurrency-safe in-memory emulation of CAS, transactions, `ModifyIndex`, and `CreateIndex`. The Docker integration suite remains a separate environment-dependent workflow.
 
 ---
 

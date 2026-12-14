@@ -50,14 +50,20 @@ Domain types for service registration that don't leak Consul API types across pa
 
 **`pkg/controller/consul/state_store.go`**, **`consul_state.go`**
 
-Implements `model.StateStore` using Consul KV for durable cluster/node state persistence. Key schema:
+Implements `model.StateStore`, `model.DesiredStateStore`, and `model.ResourceStateStore` using Consul KV for durable state persistence. Key schema:
 
 ```
-helios/clusters/{cluster}/state          → ClusterMeta (cluster name, network, manifest path)
-helios/clusters/{cluster}/nodes/{name}   → NodeState (name, container ID, status, dependencies)
+helios/clusters/{cluster}/state                    → ClusterMeta (cluster ID, revision, network, manifest path)
+helios/clusters/{cluster}/nodes/{name}             → NodeState (name, container ID, status, dependencies)
+helios/clusters/{cluster}/desired/current          → current DesiredState pointer
+helios/clusters/{cluster}/desired/revisions/{rev}  → immutable DesiredState snapshots
+helios/clusters/{cluster}/resources/state          → ClusterResourceState
+helios/clusters/{cluster}/resources/items/{key}    → individual ResourceState entries
 ```
 
-Each node is stored as a separate key to stay well under Consul's 512KB value limit and to enable per-node reads/writes. `ConsulStateStore` bridges between the KV layer types (`ClusterMeta`, `NodeState`) and the domain types (`model.ClusterState`, `model.NodeState`).
+Each node is stored as a separate key to stay well under Consul's 512KB value limit and to enable per-node reads/writes. `ConsulStateStore` bridges between the KV layer types (`ClusterMeta`, `NodeState`) and the domain types (`model.ClusterState`, `model.NodeState`). New keys use create-only CAS (`ModifyIndex=0`); updates use bounded read/CAS retries. `Save` removes node keys that are absent from the supplied state and preserves cluster ID/revision metadata.
+
+Desired-state saves write the immutable revision and current pointer in a single transaction. An existing revision must contain identical content; its `ModifyIndex` is checked without rewriting it. Pruning by `CreateIndex` keeps the active revision and rejects retention below 1. Deleting desired state removes the current pointer and revision tree.
 
 The `StateStore` (lower-level KV wrapper) is package-private — external code accesses it only through `ConsulController.StateStore()`.
 

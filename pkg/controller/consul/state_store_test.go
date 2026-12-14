@@ -1,7 +1,15 @@
 package consul
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
 	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/hashicorp/consul/api"
 )
 
 func TestClusterKey(t *testing.T) {
@@ -81,4 +89,376 @@ func TestKeyNotFoundError(t *testing.T) {
 	if IsKeyNotFound(nil) {
 		t.Error("IsKeyNotFound returned true for nil")
 	}
+}
+
+type fakeKV struct {
+	mu        sync.Mutex
+	data      map[string]*api.KVPair
+	index     uint64
+	beforeCAS func(string)
+	failGet   bool
+}
+
+func newFakeKV() *fakeKV {
+	return &fakeKV{data: make(map[string]*api.KVPair)}
+}
+
+func cloneKVPair(p *api.KVPair) *api.KVPair {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Value = append([]byte(nil), p.Value...)
+	return &cp
+}
+
+func (f *fakeKV) nextIndexLocked() uint64 {
+	f.index++
+	return f.index
+}
+
+func (f *fakeKV) Get(key string, _ *api.QueryOptions) (*api.KVPair, *api.QueryMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failGet {
+		return nil, nil, errors.New("injected get failure")
+	}
+	return cloneKVPair(f.data[key]), &api.QueryMeta{}, nil
+}
+
+func (f *fakeKV) Put(pair *api.KVPair, _ *api.WriteOptions) (*api.WriteMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.putLocked(pair)
+	return &api.WriteMeta{}, nil
+}
+
+func (f *fakeKV) putLocked(pair *api.KVPair) {
+	idx := f.nextIndexLocked()
+	if existing := f.data[pair.Key]; existing != nil {
+		existing.Value = append([]byte(nil), pair.Value...)
+		existing.Flags = pair.Flags
+		existing.ModifyIndex = idx
+		return
+	}
+	cp := cloneKVPair(pair)
+	cp.CreateIndex = idx
+	cp.ModifyIndex = idx
+	f.data[pair.Key] = cp
+}
+
+func (f *fakeKV) CAS(pair *api.KVPair, _ *api.WriteOptions) (bool, *api.WriteMeta, error) {
+	if f.beforeCAS != nil {
+		f.beforeCAS(pair.Key)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	existing := f.data[pair.Key]
+	if pair.ModifyIndex == 0 {
+		if existing != nil {
+			return false, &api.WriteMeta{}, nil
+		}
+	} else if existing == nil || existing.ModifyIndex != pair.ModifyIndex {
+		return false, &api.WriteMeta{}, nil
+	}
+	f.putLocked(pair)
+	return true, &api.WriteMeta{}, nil
+}
+
+func (f *fakeKV) Delete(key string, _ *api.WriteOptions) (*api.WriteMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.data, key)
+	return &api.WriteMeta{}, nil
+}
+
+func (f *fakeKV) DeleteTree(prefix string, _ *api.WriteOptions) (*api.WriteMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for key := range f.data {
+		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			delete(f.data, key)
+		}
+	}
+	return &api.WriteMeta{}, nil
+}
+
+func (f *fakeKV) List(prefix string, _ *api.QueryOptions) (api.KVPairs, *api.QueryMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var pairs api.KVPairs
+	for key, pair := range f.data {
+		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {
+			pairs = append(pairs, cloneKVPair(pair))
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].Key < pairs[j].Key })
+	return pairs, &api.QueryMeta{}, nil
+}
+
+func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnResponse, *api.QueryMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	resp := &api.KVTxnResponse{}
+	for i, op := range ops {
+		existing := f.data[op.Key]
+		ok := false
+		switch op.Verb {
+		case api.KVCAS:
+			if op.Index == 0 {
+				ok = existing == nil
+			} else {
+				ok = existing != nil && existing.ModifyIndex == op.Index
+			}
+		case api.KVCheckIndex:
+			ok = existing != nil && existing.ModifyIndex == op.Index
+		case api.KVDelete:
+			ok = true
+		}
+		if !ok {
+			resp.Errors = append(resp.Errors, &api.TxnError{OpIndex: i, What: "operation failed"})
+			return false, resp, &api.QueryMeta{}, nil
+		}
+	}
+
+	for _, op := range ops {
+		switch op.Verb {
+		case api.KVCAS:
+			f.putLocked(&api.KVPair{Key: op.Key, Value: op.Value, Flags: op.Flags})
+			resp.Results = append(resp.Results, cloneKVPair(f.data[op.Key]))
+		case api.KVCheckIndex:
+			resp.Results = append(resp.Results, cloneKVPair(f.data[op.Key]))
+		case api.KVDelete:
+			delete(f.data, op.Key)
+		}
+	}
+	return true, resp, &api.QueryMeta{}, nil
+}
+
+func (f *fakeKV) setRaw(key string, value []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := f.nextIndexLocked()
+	if existing := f.data[key]; existing != nil {
+		existing.Value = append([]byte(nil), value...)
+		existing.ModifyIndex = idx
+		return
+	}
+	f.data[key] = &api.KVPair{Key: key, Value: append([]byte(nil), value...), CreateIndex: idx, ModifyIndex: idx}
+}
+
+func testStateStore(kv kvStore) *StateStore {
+	return &StateStore{kv: kv}
+}
+
+func TestStateStoreSaveSingleResourceCreateOnlyAndRetries(t *testing.T) {
+	fake := newFakeKV()
+	store := testStateStore(fake)
+
+	if err := store.SaveSingleResource("prod", "web", []byte(`{"id":"first"}`)); err != nil {
+		t.Fatalf("create single resource: %v", err)
+	}
+
+	injected := false
+	fake.beforeCAS = func(key string) {
+		if !injected {
+			injected = true
+			fake.setRaw(key, []byte(`{"id":"concurrent"}`))
+		}
+	}
+	if err := store.SaveSingleResource("prod", "web", []byte(`{"id":"updated"}`)); err != nil {
+		t.Fatalf("update single resource: %v", err)
+	}
+
+	got, err := store.LoadSingleResource("prod", "web")
+	if err != nil {
+		t.Fatalf("load single resource: %v", err)
+	}
+	if string(got) != `{"id":"updated"}` {
+		t.Fatalf("value = %s, want updated value", got)
+	}
+}
+
+func TestStateStoreBoundedCASRetries(t *testing.T) {
+	fake := newFakeKV()
+	store := testStateStore(fake)
+
+	fake.beforeCAS = func(key string) {
+		fake.setRaw(key, []byte(`{"writer":"other"}`))
+	}
+
+	err := store.SaveSingleResource("prod", "web", []byte(`{"writer":"me"}`))
+	if err == nil {
+		t.Fatal("expected bounded CAS failure")
+	}
+	if want := fmt.Sprintf("after %d attempts", maxCASRetries); !contains(err.Error(), want) {
+		t.Fatalf("error = %v, want mention of %q", err, want)
+	}
+}
+
+func TestStateStoreDesiredSnapshotAtomicAndImmutable(t *testing.T) {
+	store := testStateStore(newFakeKV())
+	rev1 := []byte(`{"cluster_name":"prod","revision":"rev1","resources":[]}`)
+	rev2 := []byte(`{"cluster_name":"prod","revision":"rev2","resources":[]}`)
+	rev1Changed := []byte(`{"cluster_name":"prod","revision":"rev1","resources":[1]}`)
+
+	if err := store.SaveDesiredSnapshot("prod", "rev1", rev1); err != nil {
+		t.Fatalf("save rev1: %v", err)
+	}
+	if err := store.SaveDesiredSnapshot("prod", "rev2", rev2); err != nil {
+		t.Fatalf("save rev2: %v", err)
+	}
+	if err := store.SaveDesiredSnapshot("prod", "rev1", rev1Changed); err == nil {
+		t.Fatal("expected immutable revision conflict")
+	}
+
+	current, err := store.LoadDesiredState("prod")
+	if err != nil {
+		t.Fatalf("load current: %v", err)
+	}
+	if string(current) != string(rev2) {
+		t.Fatalf("current = %s, want rev2 after rejected revision write", current)
+	}
+	stored, err := store.LoadDesiredRevision("prod", "rev1")
+	if err != nil {
+		t.Fatalf("load rev1: %v", err)
+	}
+	if string(stored) != string(rev1) {
+		t.Fatalf("rev1 = %s, want original content", stored)
+	}
+}
+
+func TestStateStorePruneRetainsActiveRevision(t *testing.T) {
+	store := testStateStore(newFakeKV())
+
+	for _, rev := range []string{"rev1", "rev2", "rev3"} {
+		data := []byte(fmt.Sprintf(`{"cluster_name":"prod","revision":%q}`, rev))
+		if err := store.SaveDesiredSnapshot("prod", rev, data); err != nil {
+			t.Fatalf("save %s: %v", rev, err)
+		}
+	}
+	if err := store.SaveDesiredSnapshot("prod", "rev1", []byte(`{"cluster_name":"prod","revision":"rev1"}`)); err != nil {
+		t.Fatalf("reset current to rev1: %v", err)
+	}
+
+	deleted, err := store.PruneDesiredRevisions("prod", 2)
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+	revisions, err := store.ListDesiredRevisions("prod")
+	if err != nil {
+		t.Fatalf("list revisions: %v", err)
+	}
+	want := map[string]bool{"rev1": true, "rev3": true}
+	if len(revisions) != 2 || !want[revisions[0]] || !want[revisions[1]] {
+		t.Fatalf("revisions = %v, want rev1 and rev3", revisions)
+	}
+
+	before, _ := store.ListDesiredRevisions("prod")
+	if _, err := store.PruneDesiredRevisions("prod", 0); err == nil {
+		t.Fatal("expected retention 0 to fail")
+	}
+	if _, err := store.PruneDesiredRevisions("prod", -1); err == nil {
+		t.Fatal("expected negative retention to fail")
+	}
+	after, _ := store.ListDesiredRevisions("prod")
+	if len(before) != len(after) {
+		t.Fatalf("invalid retention changed revisions: before=%v after=%v", before, after)
+	}
+}
+
+func TestStateStoreDeleteDesiredStateRemovesRevisions(t *testing.T) {
+	store := testStateStore(newFakeKV())
+	data := []byte(`{"cluster_name":"prod","revision":"rev1"}`)
+	if err := store.SaveDesiredSnapshot("prod", "rev1", data); err != nil {
+		t.Fatalf("save desired: %v", err)
+	}
+	if err := store.DeleteDesiredState("prod"); err != nil {
+		t.Fatalf("delete desired: %v", err)
+	}
+	if _, err := store.LoadDesiredState("prod"); !IsKeyNotFound(err) {
+		t.Fatalf("current still exists, err = %v", err)
+	}
+	revisions, err := store.ListDesiredRevisions("prod")
+	if err != nil {
+		t.Fatalf("list revisions: %v", err)
+	}
+	if len(revisions) != 0 {
+		t.Fatalf("revisions remain after deletion: %v", revisions)
+	}
+}
+
+func TestStateStoreErrorsPropagate(t *testing.T) {
+	fake := newFakeKV()
+	fake.failGet = true
+	store := testStateStore(fake)
+	if err := store.SaveResourceState("prod", []byte(`{}`)); err == nil {
+		t.Fatal("expected get/CAS failure to propagate")
+	}
+	if err := store.SaveDesiredState("prod", []byte(`{}`)); err == nil {
+		t.Fatal("expected desired-state failure to propagate")
+	}
+}
+
+func TestLegacyNodeSaveRemovesDeletedNodesAndPreservesIdentity(t *testing.T) {
+	store := &ConsulStateStore{store: testStateStore(newFakeKV())}
+	state := &model.ClusterState{
+		ClusterID: "cluster-id",
+		Revision:  "rev1",
+		Cluster:   "prod",
+		Network:   "helios-prod",
+		Manifest:  "cluster.hcl",
+		Nodes: []model.NodeState{
+			{Name: "api", Id: "container-1", Status: "UP"},
+			{Name: "db", Id: "container-2", Status: "UP"},
+		},
+	}
+	if err := store.Save(state); err != nil {
+		t.Fatalf("initial save: %v", err)
+	}
+
+	state.Revision = "rev2"
+	state.Nodes = []model.NodeState{{Name: "api", Id: "container-3", Status: "UP"}}
+	if err := store.Save(state); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+
+	loaded, err := store.Load("prod")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if loaded.ClusterID != "cluster-id" || loaded.Revision != "rev2" {
+		t.Fatalf("identity = %q/%q, want cluster-id/rev2", loaded.ClusterID, loaded.Revision)
+	}
+	if len(loaded.Nodes) != 1 || loaded.Nodes[0].Name != "api" || loaded.Nodes[0].Id != "container-3" {
+		t.Fatalf("nodes = %#v, want only updated api", loaded.Nodes)
+	}
+}
+
+func TestLegacyNodeSaveStateJSON(t *testing.T) {
+	meta := &ClusterMeta{ClusterID: "id", Revision: "rev", Cluster: "prod"}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ClusterMeta
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.ClusterID != "id" || decoded.Revision != "rev" {
+		t.Fatalf("decoded = %#v", decoded)
+	}
+}
+
+func contains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
 }
