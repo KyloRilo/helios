@@ -41,12 +41,12 @@ func IsRetryable(err error) bool {
 
 // RetryPolicy defines timeout and retry behavior for operations and tasks.
 type RetryPolicy struct {
-	MaxAttempts     int           `json:"max_attempts"`
-	InitialBackoff  time.Duration `json:"initial_backoff"`
-	MaxBackoff      time.Duration `json:"max_backoff"`
-	BackoffMultiplier float64     `json:"backoff_multiplier"`
-	TaskTimeout     time.Duration `json:"task_timeout"`
-	OperationTimeout time.Duration `json:"operation_timeout"`
+	MaxAttempts       int           `json:"max_attempts"`
+	InitialBackoff    time.Duration `json:"initial_backoff"`
+	MaxBackoff        time.Duration `json:"max_backoff"`
+	BackoffMultiplier float64       `json:"backoff_multiplier"`
+	TaskTimeout       time.Duration `json:"task_timeout"`
+	OperationTimeout  time.Duration `json:"operation_timeout"`
 }
 
 // DefaultRetryPolicy returns a reasonable default retry policy.
@@ -89,9 +89,9 @@ func (p *RetryPolicy) ShouldRetry(attempts int, err error) bool {
 type RetryDecision string
 
 const (
-	RetryDecisionRetry      RetryDecision = "retry"
-	RetryDecisionIntervene  RetryDecision = "needs_intervention"
-	RetryDecisionAbandon    RetryDecision = "abandon"
+	RetryDecisionRetry     RetryDecision = "retry"
+	RetryDecisionIntervene RetryDecision = "needs_intervention"
+	RetryDecisionAbandon   RetryDecision = "abandon"
 )
 
 // RetryRecord tracks retry history for a task.

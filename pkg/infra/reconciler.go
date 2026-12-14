@@ -12,7 +12,7 @@ import (
 type ReconcilePolicy string
 
 const (
-	PolicyReportOnly ReconcilePolicy = "report_only"
+	PolicyReportOnly  ReconcilePolicy = "report_only"
 	PolicyAutoCorrect ReconcilePolicy = "auto_correct"
 )
 
@@ -20,25 +20,25 @@ const (
 type ReconcileStatus string
 
 const (
-	ReconcileConverged    ReconcileStatus = "converged"
-	ReconcileDrifted      ReconcileStatus = "drifted"
-	ReconcileCorrected    ReconcileStatus = "corrected"
-	ReconcileFailed       ReconcileStatus = "failed"
-	ReconcileBlocked      ReconcileStatus = "blocked"
-	ReconcilePaused       ReconcileStatus = "paused"
-	ReconcileUnknown      ReconcileStatus = "unknown"
+	ReconcileConverged ReconcileStatus = "converged"
+	ReconcileDrifted   ReconcileStatus = "drifted"
+	ReconcileCorrected ReconcileStatus = "corrected"
+	ReconcileFailed    ReconcileStatus = "failed"
+	ReconcileBlocked   ReconcileStatus = "blocked"
+	ReconcilePaused    ReconcileStatus = "paused"
+	ReconcileUnknown   ReconcileStatus = "unknown"
 )
 
 // ReconcileResult captures the full output of a reconciliation pass.
 type ReconcileResult struct {
-	ClusterName string          `json:"cluster_name"`
-	Status      ReconcileStatus `json:"status"`
-	DriftReport *DriftReport    `json:"drift_report,omitempty"`
-	Plan        *InfraPlan      `json:"plan,omitempty"`
+	ClusterName string           `json:"cluster_name"`
+	Status      ReconcileStatus  `json:"status"`
+	DriftReport *DriftReport     `json:"drift_report,omitempty"`
+	Plan        *InfraPlan       `json:"plan,omitempty"`
 	Execution   *ExecutionResult `json:"execution,omitempty"`
 	Operation   *model.Operation `json:"operation,omitempty"`
-	Error       string          `json:"error,omitempty"`
-	Timestamp   time.Time       `json:"timestamp"`
+	Error       string           `json:"error,omitempty"`
+	Timestamp   time.Time        `json:"timestamp"`
 }
 
 // IsConverged returns true if no changes were needed.
@@ -90,19 +90,19 @@ func WithMetrics(m *Metrics) ReconcilerOption {
 // generates corrective plans, and optionally executes them through
 // the durable operation lifecycle.
 type Reconciler struct {
-	observer       *ClusterObserver
-	planner        *InfraPlanner
-	opExecutor     *OperationExecutor
-	driftDetector  *DriftDetector
-	expanders      *ExpanderRegistry
-	metrics        *Metrics
+	observer      *ClusterObserver
+	planner       *InfraPlanner
+	opExecutor    *OperationExecutor
+	driftDetector *DriftDetector
+	expanders     *ExpanderRegistry
+	metrics       *Metrics
 
 	policy         ReconcilePolicy
 	backoffInitial time.Duration
 	backoffMax     time.Duration
 
-	paused         map[string]bool
-	lastResult     map[string]*ReconcileResult
+	paused           map[string]bool
+	lastResult       map[string]*ReconcileResult
 	consecutiveFails map[string]int
 }
 

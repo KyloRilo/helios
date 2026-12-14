@@ -14,7 +14,7 @@ type testConstruct struct {
 	children  []Construct
 }
 
-func (c *testConstruct) Name() string              { return c.name }
+func (c *testConstruct) Name() string               { return c.name }
 func (c *testConstruct) Resources() []*compute.Node { return c.resources }
 func (c *testConstruct) Children() []Construct      { return c.children }
 

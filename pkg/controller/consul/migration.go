@@ -17,13 +17,13 @@ const (
 
 // MigrationResult captures the outcome of migrating a single cluster.
 type MigrationResult struct {
-	Cluster      string   `json:"cluster"`
-	Migrated     bool     `json:"migrated"`
-	NodesFound   int      `json:"nodes_found"`
-	Skipped      bool     `json:"skipped"`
-	SkipReason   string   `json:"skip_reason,omitempty"`
-	Errors       []string `json:"errors,omitempty"`
-	BackupKey    string   `json:"backup_key,omitempty"`
+	Cluster    string   `json:"cluster"`
+	Migrated   bool     `json:"migrated"`
+	NodesFound int      `json:"nodes_found"`
+	Skipped    bool     `json:"skipped"`
+	SkipReason string   `json:"skip_reason,omitempty"`
+	Errors     []string `json:"errors,omitempty"`
+	BackupKey  string   `json:"backup_key,omitempty"`
 }
 
 // MigrationReport is the aggregate result of a migration run.

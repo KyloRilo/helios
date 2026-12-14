@@ -17,7 +17,7 @@ jobs:
         uses: ./.github/actions/setup-go
 
       - name: Build
-        run: go build ./...
+        run: make build
 
   unit:
     runs-on: ubuntu-latest

@@ -15,12 +15,12 @@ import (
 	"github.com/KyloRilo/helios/pkg/model/compute"
 
 	"github.com/docker/go-connections/nat"
-	"github.com/docker/go-units"
-	dockerContainer "github.com/moby/moby/api/types/container"
-	dockerNetwork "github.com/moby/moby/api/types/network"
 	"github.com/docker/go-sdk/client"
 	"github.com/docker/go-sdk/image"
 	"github.com/docker/go-sdk/network"
+	"github.com/docker/go-units"
+	dockerContainer "github.com/moby/moby/api/types/container"
+	dockerNetwork "github.com/moby/moby/api/types/network"
 
 	"github.com/docker/go-sdk/container"
 	apiClient "github.com/moby/moby/client"

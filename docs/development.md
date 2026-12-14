@@ -7,29 +7,54 @@ Technical reference for building, testing, and CI workflows.
 ## Build Commands
 
 ```bash
-# Build everything and run unit tests
+# Verify formatting and module metadata, build, then run unit tests
 make
 
-# Build only
+# Verify formatting and module metadata, then build
 make build
 
-# Build CLI binary to bin/helios/helios
+# Verify formatting only (non-mutating)
+make fmt-check
+
+# Verify go.mod/go.sum tidy state (non-mutating)
+make tidy-check
+
+# Run both hygiene checks
+make check
+
+# Build CLI binary to bin/helios/helios (rebuilds when sources change)
 make cli
+
+# Validate Makefile prerequisites without building or running tests
+make test-makefile
 
 # Run TUI (sets HELIOS_CONFIG_FILE, builds, then runs cmd/ui/)
 make ui
 
-# Regenerate gRPC protobuf code
+# Regenerate gRPC protobuf code (mutates generated files)
 make gen-proto
 ```
+
+`fmt-check` and `tidy-check` are **verify-only**: they fail when `gofmt` or
+`go mod tidy` would change files, and never rewrite the working tree. `build`
+depends on both checks, so `make`, `make unit`, `make race`, and the
+integration targets all inherit the same prerequisites. `test-makefile` uses
+`make -n` to verify target ordering and confirms hygiene checks do not alter
+`go.mod` or `go.sum`. `gen-proto` is the only Make target that intentionally
+mutates generated source; keep it out of read-only CI paths.
+
+Parallel `make -j` is safe for independent targets that do not share output
+artifacts, such as `fmt-check` and `tidy-check`. Serialize targets that write
+the same artifact (`cli` writes `bin/helios/helios`) or share Docker resources
+(`integration`).
 
 ## Test Commands
 
 ```bash
-# Unit tests (no Docker required)
+# Unit tests (no Docker required); also runs build and hygiene checks
 make unit
 
-# Unit tests with the race detector
+# Unit tests with the race detector; also runs build and hygiene checks
 make race
 
 # Compile Docker integration tests without running them
@@ -41,7 +66,7 @@ go test -v -run TestCreateNodeSuccess ./pkg/controller/compute/
 # Run Docker integration tests (requires Docker, 10min timeout)
 make integration
 
-# Equivalent to `make unit`
+# Equivalent to `make unit`, bypassing Make prerequisites
 go test ./pkg/... ./cmd/...
 ```
 
@@ -93,7 +118,7 @@ GitHub Actions (`.github/workflows/ci.yml`):
 
 - **Triggers:** push/PR to `master` and manual `workflow_dispatch`
 - **Environment:** Go version from `go.mod` (`1.26.0`), installed through the repository-local `.github/actions/setup-go` composite action with module/build caching enabled.
-- **Jobs:** `build` → `go build ./...`; `unit` → `go test ./pkg/... ./cmd/...`; `race` → `go test -race ./pkg/... ./cmd/...`; `integration-compile` → compile-only for `./test/integration/...`
+- **Jobs:** `build` → `make build` (hygiene checks + `go build ./...`); `unit` → `go test ./pkg/... ./cmd/...`; `race` → `go test -race ./pkg/... ./cmd/...`; `integration-compile` → compile-only for `./test/integration/...`
 - **Docker integration:** the separate `.github/workflows/docker-integration.yml` runs `make integration` on a cron schedule (`0 6 * * *`, 06:00 UTC daily) against the default branch, and on manual `workflow_dispatch`. It is the only job in that workflow, so nightly runs do not repeat the build/unit/race jobs. It has no `pull_request` trigger, so untrusted fork code does not receive repository secrets, and a 15-minute timeout. To rerun a failed integration pass, open the Docker integration workflow in GitHub Actions and choose **Run workflow**, or use `gh workflow run "Docker integration" --ref master`.
 - **Go toolchain updates:** change `go.mod`; the composite action uses `go-version-file`, so all CI jobs follow without editing each workflow.
 - **Not in CI:** proto generation, linting
