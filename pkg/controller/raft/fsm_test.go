@@ -636,6 +636,6 @@ type mockSink struct {
 }
 
 func (s *mockSink) Write(p []byte) (int, error) { return s.buf.Write(p) }
-func (s *mockSink) Close() error                 { return nil }
-func (s *mockSink) ID() string                   { return "test" }
-func (s *mockSink) Cancel() error                { s.canceled = true; return nil }
+func (s *mockSink) Close() error                { return nil }
+func (s *mockSink) ID() string                  { return "test" }
+func (s *mockSink) Cancel() error               { s.canceled = true; return nil }

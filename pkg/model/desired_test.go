@@ -38,8 +38,8 @@ func testCluster() HCluster {
 				Image: "postgres:16",
 			},
 			{
-				Name:  "worker",
-				Build: &Build{Context: ".", Dockerfile: "Dockerfile", Target: "prod", Args: map[string]string{"GO": "1.22"}},
+				Name:      "worker",
+				Build:     &Build{Context: ".", Dockerfile: "Dockerfile", Target: "prod", Args: map[string]string{"GO": "1.22"}},
 				DependsOn: []string{"db"},
 			},
 		},
@@ -237,9 +237,15 @@ func TestDesiredState_DiffTargets(t *testing.T) {
 		t.Fatalf("expected 3 targets, got %d", len(targets))
 	}
 
-	targetMap := make(map[string]struct{ image, cmd string; replicas int })
+	targetMap := make(map[string]struct {
+		image, cmd string
+		replicas   int
+	})
 	for _, tgt := range targets {
-		targetMap[tgt.Name] = struct{ image, cmd string; replicas int }{tgt.Image, tgt.Command, tgt.Replicas}
+		targetMap[tgt.Name] = struct {
+			image, cmd string
+			replicas   int
+		}{tgt.Image, tgt.Command, tgt.Replicas}
 	}
 
 	api := targetMap["api"]

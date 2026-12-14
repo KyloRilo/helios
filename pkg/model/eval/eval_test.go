@@ -600,8 +600,8 @@ name = cluster.prod
 	}
 
 	var result struct {
-		Name     string `hcl:"name"`
-		Remain   hcl.Body `hcl:",remain"`
+		Name   string   `hcl:"name"`
+		Remain hcl.Body `hcl:",remain"`
 	}
 	diags := gohcl.DecodeBody(body, ctx, &result)
 	if diags.HasErrors() {

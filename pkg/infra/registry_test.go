@@ -13,7 +13,7 @@ type fakeProvider struct {
 	types []compute.ResourceType
 }
 
-func (f *fakeProvider) Name() string                        { return f.name }
+func (f *fakeProvider) Name() string                           { return f.name }
 func (f *fakeProvider) SupportedTypes() []compute.ResourceType { return f.types }
 func (f *fakeProvider) Supports(rt compute.ResourceType) bool {
 	for _, t := range f.types {

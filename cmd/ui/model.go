@@ -28,11 +28,11 @@ type initStep struct {
 }
 
 type model struct {
-	screen       screen
-	prevScreen   screen
-	width        int
-	height       int
-	cursor       int
+	screen        screen
+	prevScreen    screen
+	width         int
+	height        int
+	cursor        int
 	serviceCursor int
 
 	helios   *ClusterInfo
