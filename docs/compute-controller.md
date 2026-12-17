@@ -88,7 +88,7 @@ The `pkg/infra/` package provides the generalized evolution of the `CtrlShim`/`C
 - `provider` field never set in factory — `GetProvider()` always returns `""`
 - `AwsCtrl` embeds `CompImpl` instead of implementing `CtrlShim` — runtime panic
 - GCP implementation empty
-- Unreachable switch case in Docker `createNode` (`docker.go:159`)
+- Unreachable image-plus-context validation branch in Docker `createNode` (`docker.go:214`); tracked with build/healthcheck semantics in HELIOS-265
 - `isECR`/`isDockerHub` helpers unused in production code
 - `platform`/`authToken` fields on `DockerCtrl` never populated
 - No recovery path from `Error` status at the `CompImpl` level (health monitor handles recovery externally by recreating nodes)

@@ -120,7 +120,7 @@ Built via `bin/docker/leader.Dockerfile` (Go 1.24.2 base, exposes ports 6330 for
 
 ## Worker Binary (`cmd/worker/worker.go`)
 
-Empty stub — no implementation. Commented code indicates planned Proto.Actor cluster membership.
+Loads worker configuration, initializes Consul and the Proto.Actor cluster, starts the build/health worker service, and waits for shutdown. Coverage is currently limited to configuration parsing.
 
 ---
 
@@ -128,4 +128,3 @@ Empty stub — no implementation. Commented code indicates planned Proto.Actor c
 
 - TUI is entirely mock-driven, no integration with `pkg/` types
 - `cmd/api/` referenced in `bin/docker/api.dockerfile` but doesn't exist
-- Worker binary is empty

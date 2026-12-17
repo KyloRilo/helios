@@ -173,7 +173,7 @@ Health monitor tests cover 9 scenarios in `core/core_test.go`: basic unhealthy r
 ## Known Issues
 
 - `stateMgrRef *actor.PID` in CoreService is declared but never used (`core.go:18`)
-- `Receive` on CoreService uses a value receiver — state mutations are lost
-- No shared interface between CoreService and LeaderService
-- `ApplyPlan` uses recreate strategy only — rolling updates planned for a future task
-- If the ephemeral bootstrap leader crashes mid-bootstrap, the Consul KV lock remains held and real leaders block indefinitely. Mitigation: CLI detects non-zero exit code. Future improvement: Consul session with TTL for auto-release.
+- `Receive` on CoreService uses a value receiver, but its current body only logs actor startup; Core is not registered as an actor kind, so no state mutation is currently lost. Revisit only if Core becomes actor-managed.
+- No shared cluster lifecycle interface between CoreService and LeaderService (the common actor surface is only `ActorService`).
+- `ApplyPlan` uses recreate strategy only — rolling updates tracked as an explicit deferral.
+- If the ephemeral bootstrap leader crashes mid-bootstrap, the Consul KV lock remains until external cleanup or leader timeout. Session-backed auto-release is tracked by HELIOS-262.
