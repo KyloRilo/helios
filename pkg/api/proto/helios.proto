@@ -71,6 +71,12 @@ message ApplyPlanRequest {
 message OperationResponse {
   bool success = 1;
   string error = 2;
+  // Revision of the desired state applied by the leader. Empty on older
+  // leaders and on operations that do not apply desired state.
+  string desired_revision = 3;
+  // SHA-256 of the exact desired-state snapshot applied by the leader. Empty
+  // when the request did not carry a snapshot (legacy manifest-only path).
+  string snapshot_sha256 = 4;
 }
 
 message BuildImageRequest {

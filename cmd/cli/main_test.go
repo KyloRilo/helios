@@ -363,3 +363,118 @@ func (r *recordingApplyClient) Request(identity, kind string, msg interface{}, o
 }
 
 func (r *recordingApplyClient) Shutdown() { r.fake.Shutdown() }
+
+func TestValidateApplyResponse(t *testing.T) {
+	const revision = "sha256:reviewed"
+	const digest = "0123456789abcdef"
+
+	tests := []struct {
+		name    string
+		resp    *pb.OperationResponse
+		wantErr string
+	}{
+		{
+			name: "legacy leader without binding fields",
+			resp: &pb.OperationResponse{Success: true},
+		},
+		{
+			name: "matching applied snapshot",
+			resp: &pb.OperationResponse{
+				Success:         true,
+				DesiredRevision: revision,
+				SnapshotSha256:  digest,
+			},
+		},
+		{
+			name: "revision mismatch",
+			resp: &pb.OperationResponse{
+				Success:         true,
+				DesiredRevision: "sha256:other",
+				SnapshotSha256:  digest,
+			},
+			wantErr: "apply revision mismatch",
+		},
+		{
+			name: "digest mismatch",
+			resp: &pb.OperationResponse{
+				Success:         true,
+				DesiredRevision: revision,
+				SnapshotSha256:  "fedcba9876543210",
+			},
+			wantErr: "apply snapshot mismatch",
+		},
+		{
+			name: "missing applied revision",
+			resp: &pb.OperationResponse{
+				Success:        true,
+				SnapshotSha256: digest,
+			},
+			wantErr: "did not return an applied desired revision",
+		},
+		{
+			name: "missing applied digest",
+			resp: &pb.OperationResponse{
+				Success:         true,
+				DesiredRevision: revision,
+			},
+			wantErr: "did not return an applied snapshot digest",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateApplyResponse(tc.resp, revision, digest)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected %q error, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestApplyCLIReturnsErrorWhenAppliedSnapshotDiffers(t *testing.T) {
+	manifest := filepath.Join(t.TempDir(), "cluster.hcl")
+	if err := os.WriteFile(manifest, []byte(`cluster "prod" {
+  service "api" {
+    image = "nginx:latest"
+  }
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	base := &fakeApplyClient{
+		apply: &pb.OperationResponse{
+			Success:         true,
+			DesiredRevision: "sha256:not-the-reviewed-revision",
+			SnapshotSha256:  strings.Repeat("0", 64),
+		},
+	}
+	client := &recordingApplyClient{
+		fake: base,
+		onPlan: func(req *pb.PlanUpdateRequest) {
+			base.plan = &pb.PlanUpdateResponse{
+				HasChanges:      true,
+				Summary:         "create 1, update 0, replace 0, delete 0, noop 0, unknown 0",
+				DesiredRevision: req.DesiredRevision,
+				SnapshotSha256:  req.SnapshotSha256,
+			}
+		},
+	}
+	withFakeApply(t, client)
+
+	output, err := captureStdout(t, func() error {
+		return runApply([]string{manifest}, nil, nil)
+	})
+	if err == nil || !strings.Contains(err.Error(), "apply revision mismatch") {
+		t.Fatalf("expected applied revision mismatch, got %v", err)
+	}
+	if strings.Contains(output, "updated successfully") {
+		t.Fatalf("must not report success when applied snapshot differs:\n%s", output)
+	}
+}

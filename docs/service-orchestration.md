@@ -29,7 +29,13 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 
 **Partial failure:** `CreateCluster` always sets the graph even when some nodes fail, so callers can inspect node statuses and persist state. All lifecycle methods collect failures rather than short-circuiting.
 
-**Plan/update:** `PlanUpdate` and `ApplyPlan` accept `*model.DesiredState` (not raw `HCluster`). The CLI evaluates the manifest (including variable overrides), serializes it once, and sends that snapshot to both `PlanUpdateRequest` and `ApplyPlanRequest`. Requests also carry the desired revision and a SHA-256 digest of the exact snapshot bytes. The leader treats a supplied snapshot as authoritative and never re-reads the manifest on that path, so plan and apply cannot silently diverge or lose CLI overrides. Snapshot shape, revision, and digest are validated before planning; `handleApplyPlan` plans before persisting desired state. Legacy path-only callers remain supported, but are still subject to revision checks. `PlanUpdate` expands and validates provider resources before diffing, then uses `DesiredState.DiffTargets()` and `DesiredState.DependencyMap()` to feed `graph.Diff`. `ApplyPlan` uses `DesiredState.ToHServices()` to bridge back to `NodeFromService` for execution:
+**Plan/update:** `PlanUpdate` and `ApplyPlan` accept `*model.DesiredState` (not raw `HCluster`). The CLI evaluates the manifest (including variable overrides), serializes it once, and sends that snapshot to both `PlanUpdateRequest` and `ApplyPlanRequest`. Requests also carry the desired revision and a SHA-256
+digest of the exact snapshot bytes. The leader treats a supplied snapshot as authoritative and never re-reads the
+manifest on that path, so plan and apply cannot silently diverge or lose CLI overrides. Snapshot shape, revision,
+digest, and cluster identity are validated before planning: the snapshot's `ClusterName` must equal the leader's
+configured cluster name and its `ClusterID` must equal the deterministic ID for that name. Cross-cluster snapshots
+are rejected before planning or persistence. `handleApplyPlan` plans before persisting desired state. Legacy
+path-only callers remain supported, but are still subject to revision and cluster identity checks. `PlanUpdate` expands and validates provider resources before diffing, then uses `DesiredState.DiffTargets()` and `DesiredState.DependencyMap()` to feed `graph.Diff`. `ApplyPlan` uses `DesiredState.ToHServices()` to bridge back to `NodeFromService` for execution:
 
 | Op | What ApplyPlan does |
 |---|---|
@@ -137,7 +143,7 @@ After `Bootstrap()` returns, the ephemeral leader process exits. The real leader
 
 **Proto.Actor message handlers:** The leader's `Receive` method dispatches:
 - `ClusterStatusRequest` → node list from in-memory graph
-- `PlanUpdateRequest`/`ApplyPlanRequest` → explicit error/revision/snapshot-bound plan computation and apply via CoreService
+- `PlanUpdateRequest`/`ApplyPlanRequest` → explicit error/revision/digest/cluster-identity-bound plan computation and apply via CoreService; `OperationResponse` echoes the applied revision and digest
 - `ListOperationsRequest`/`GetOperationRequest` → operation inspection from Raft FSM
 - `ConvergenceRequest` → reads desired state and resource state from Consul KV, runs `model.ComputeConvergence()`, returns `ConvergenceResponse` with cluster-level status (converged/drifted/incomplete/unknown), per-resource details (status, provider, health, stale flag, error), and summary counts. Handles nil Consul gracefully (returns error), and missing state keys gracefully (empty desired or resource state).
 
