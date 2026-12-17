@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestNewOperation(t *testing.T) {
@@ -515,5 +516,50 @@ func TestOperation_PayloadFingerprint_DifferentRevision(t *testing.T) {
 	op2 := NewOperation("prod", OpTypeApply, "rev2")
 	if op1.PayloadFingerprint() == op2.PayloadFingerprint() {
 		t.Error("different revisions should produce different fingerprints")
+	}
+}
+
+func TestOperation_Clone_DeepCopiesMutableFields(t *testing.T) {
+	op := NewOperation("prod", OpTypeApply, "rev1")
+	op.AddTasks(NewTask("", "web", "create"))
+	accepted := time.Now().UTC()
+	started := accepted.Add(time.Second)
+	ended := started.Add(time.Second)
+	op.AcceptedAt = &accepted
+	op.StartedAt = &started
+	op.EndedAt = &ended
+	task := &op.Tasks[0]
+	dispatched := accepted.Add(100 * time.Millisecond)
+	taskStarted := accepted.Add(200 * time.Millisecond)
+	taskEnded := accepted.Add(300 * time.Millisecond)
+	task.DispatchedAt = &dispatched
+	task.StartedAt = &taskStarted
+	task.EndedAt = &taskEnded
+
+	clone := op.Clone()
+	clone.Tasks[0].Status = TaskFailed
+	clone.Tasks[0].ResourceName = "changed"
+	*clone.AcceptedAt = time.Time{}
+	*clone.StartedAt = time.Time{}
+	*clone.EndedAt = time.Time{}
+	*clone.Tasks[0].DispatchedAt = time.Time{}
+	*clone.Tasks[0].StartedAt = time.Time{}
+	*clone.Tasks[0].EndedAt = time.Time{}
+
+	if op.Tasks[0].Status != TaskPending || op.Tasks[0].ResourceName != "web" {
+		t.Error("mutating the clone's tasks affected the original operation")
+	}
+	if op.AcceptedAt.IsZero() || op.StartedAt.IsZero() || op.EndedAt.IsZero() {
+		t.Error("mutating the clone's timestamps affected the original operation")
+	}
+	if task.DispatchedAt.IsZero() || task.StartedAt.IsZero() || task.EndedAt.IsZero() {
+		t.Error("mutating the clone's task timestamps affected the original task")
+	}
+}
+
+func TestOperation_Clone_NilReceiver(t *testing.T) {
+	var op *Operation
+	if clone := op.Clone(); clone != nil {
+		t.Fatalf("expected nil clone, got %#v", clone)
 	}
 }

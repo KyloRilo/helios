@@ -56,7 +56,7 @@ A story is complete only when:
 | HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Done — 2026-12-13 |
 | HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Not started |
 | HELIOS-210 | Wire durable operation coordination through Raft | P0 | HELIOS-204 | Not started |
-| HELIOS-211 | Fix Raft FSM isolation, snapshot, and restore safety | P0 | — | Not started |
+| HELIOS-211 | Fix Raft FSM isolation, snapshot, and restore safety | P0 | — | Done — 2026-12-13 |
 | HELIOS-212 | Implement usable leader recovery | P0 | HELIOS-210, 211 | Not started |
 | HELIOS-213 | Enforce worker fencing and coordinator loss semantics | P0 | HELIOS-210 | Not started |
 | HELIOS-214 | Wire timeout, retry, and intervention policies | P1 | HELIOS-210, 212 | Not started |
@@ -419,13 +419,21 @@ FSM read methods and snapshots shallow-copy `model.Operation`, leaving `Tasks` a
 
 ### Acceptance criteria
 
-- [ ] `GetOperation`, idempotency lookups, list methods, non-terminal queries, and snapshots deep-copy all slices and mutable fields.
-- [ ] Snapshot persistence cannot race with FSM mutations.
-- [ ] Restore rejects unsupported schema versions and malformed snapshots.
-- [ ] Commands cannot silently overwrite an existing operation ID.
-- [ ] Test-only insertion is unavailable or clearly excluded from production composition.
-- [ ] Operation history retention/bounding is documented and enforced, or explicitly deferred with an operational warning.
-- [ ] Race tests apply task updates concurrently with reads and snapshot persistence.
+- [x] `GetOperation`, idempotency lookups, list methods, non-terminal queries, and snapshots deep-copy all slices and mutable fields.
+- [x] Snapshot persistence cannot race with FSM mutations.
+- [x] Restore rejects unsupported schema versions and malformed snapshots.
+- [x] Commands cannot silently overwrite an existing operation ID.
+- [x] Test-only insertion is unavailable or clearly excluded from production composition.
+- [x] Operation history retention/bounding is documented and enforced, or explicitly deferred with an operational warning.
+- [x] Race tests apply task updates concurrently with reads and snapshot persistence.
+
+### Verified behavior (2026-12-13)
+
+- `model.Operation.Clone` deep-copies tasks and all pointer timestamps; FSM read methods, idempotency lookups, snapshot creation, restore, and command-boundary ingestion use it.
+- `Snapshot()` holds the FSM read lock only while cloning, so `Persist` serializes an immutable point-in-time copy without blocking concurrent FSM mutations.
+- `Restore` validates the snapshot schema version, operation IDs/map keys, idempotency uniqueness, operation/task statuses, task ownership, duplicate task IDs, and active-op records before atomically replacing FSM state. Invalid snapshots leave existing state untouched.
+- `CmdCreateOperation` rejects an empty or already-existing operation ID instead of overwriting it. The direct `InsertOperation` production API was removed; leader tests now apply a `CmdCreateOperation` through the FSM.
+- **Operational warning:** operation history is not currently retained or bounded. Every operation is kept indefinitely in memory and in each Raft snapshot, and the idempotency index is rebuilt from the full history. Configure external monitoring of memory/snapshot growth until a retention policy is implemented; retention compaction is deferred to a future story.
 
 ---
 
