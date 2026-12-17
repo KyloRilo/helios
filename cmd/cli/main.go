@@ -1086,6 +1086,9 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	if !result.Success {
 		return fmt.Errorf("apply failed: %s", result.Error)
 	}
+	if err := validateApplyResponse(result, desiredState.Revision, snapshotDigest(snapshot)); err != nil {
+		return err
+	}
 
 	fmt.Printf("Cluster %q updated successfully\n", desired.Name)
 	return nil
@@ -1121,6 +1124,30 @@ func desiredSnapshot(desired *model.DesiredState) ([]byte, error) {
 func snapshotDigest(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func validateApplyResponse(result *pb.OperationResponse, expectedRevision, expectedDigest string) error {
+	if result == nil {
+		return fmt.Errorf("apply failed: empty response from leader")
+	}
+	// Older leaders only return success/error. Preserve compatibility with
+	// them by treating a response without any binding fields as legacy.
+	if result.DesiredRevision == "" && result.SnapshotSha256 == "" {
+		return nil
+	}
+	if result.DesiredRevision == "" {
+		return fmt.Errorf("apply failed: leader did not return an applied desired revision")
+	}
+	if expectedRevision != "" && result.DesiredRevision != expectedRevision {
+		return fmt.Errorf("apply revision mismatch: requested %q, leader applied %q", expectedRevision, result.DesiredRevision)
+	}
+	if result.SnapshotSha256 == "" {
+		return fmt.Errorf("apply failed: leader did not return an applied snapshot digest")
+	}
+	if expectedDigest != "" && result.SnapshotSha256 != expectedDigest {
+		return fmt.Errorf("apply snapshot mismatch: requested %q, leader applied %q", expectedDigest, result.SnapshotSha256)
+	}
+	return nil
 }
 
 func validatePlanResponse(plan *pb.PlanUpdateResponse, expectedRevision, expectedDigest string) error {

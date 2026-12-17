@@ -188,6 +188,7 @@ func TestHandlePlanUpdateProviderFailureHasExplicitError(t *testing.T) {
 	createPlanTestCluster(t, l)
 
 	desired := &model.DesiredState{
+		ClusterID:   model.ClusterID("test-cluster"),
 		ClusterName: "test-cluster",
 		Revision:    "provider-failure",
 		Resources: []model.DesiredResource{{
@@ -279,6 +280,12 @@ func TestPlanAndApplyUseSameProvidedSnapshot(t *testing.T) {
 	})
 	if !applyResp.Success {
 		t.Fatalf("apply failed: %s", applyResp.Error)
+	}
+	if applyResp.DesiredRevision != desired.Revision {
+		t.Fatalf("apply revision = %q, want %q", applyResp.DesiredRevision, desired.Revision)
+	}
+	if want := snapshotDigest(applySnapshot); applyResp.SnapshotSha256 != want {
+		t.Fatalf("apply snapshot digest = %q, want %q", applyResp.SnapshotSha256, want)
 	}
 	if node := provider.createdNode("web"); node == nil || node.Image != "caddy:2" {
 		t.Fatalf("apply did not use provided snapshot: %#v", node)
@@ -468,5 +475,84 @@ func TestHandlePlanUpdateRejectsMalformedSnapshot(t *testing.T) {
 	})
 	if resp.Error == "" || !strings.Contains(resp.Error, "not valid JSON") {
 		t.Fatalf("expected malformed snapshot error, got %q", resp.Error)
+	}
+}
+
+func TestPlanAndApplyRejectSnapshotFromAnotherCluster(t *testing.T) {
+	provider := newRecordingProvider("docker")
+	l := newPlanTestLeader(t, genClusterConfig(), provider)
+	electTestLeader(t, l)
+	createPlanTestCluster(t, l)
+
+	foreign := model.NewDesiredState(model.HCluster{
+		Name: "other-cluster",
+		Services: []model.HService{
+			{Name: "web", Image: "nginx:1.27"},
+		},
+	})
+	foreignSnapshot := marshalDesired(t, foreign)
+
+	planResp := l.handlePlanUpdate(&pb.PlanUpdateRequest{
+		ManifestPath:    "/does/not/matter.hcl",
+		DesiredState:    foreignSnapshot,
+		DesiredRevision: foreign.Revision,
+		SnapshotSha256:  snapshotDigest(foreignSnapshot),
+	})
+	if planResp.Error == "" || !strings.Contains(planResp.Error, "cluster identity mismatch") {
+		t.Fatalf("plan expected cross-cluster rejection, got %q", planResp.Error)
+	}
+
+	applyResp := l.handleApplyPlan(&pb.ApplyPlanRequest{
+		ManifestPath:    "/does/not/matter.hcl",
+		DesiredState:    foreignSnapshot,
+		DesiredRevision: foreign.Revision,
+		SnapshotSha256:  snapshotDigest(foreignSnapshot),
+	})
+	if applyResp.Success || !strings.Contains(applyResp.Error, "cluster identity mismatch") {
+		t.Fatalf("apply expected cross-cluster rejection, got %#v", applyResp)
+	}
+	if node := provider.createdNode("web"); node != nil {
+		t.Fatalf("cross-cluster snapshot must not be applied, got node %#v", node)
+	}
+}
+
+func TestPlanRejectsSnapshotWithForeignClusterID(t *testing.T) {
+	l := newPlanTestLeader(t, genClusterConfig(), newRecordingProvider("docker"))
+	electTestLeader(t, l)
+	createPlanTestCluster(t, l)
+
+	desired := model.NewDesiredState(*genClusterConfig())
+	desired.ClusterID = model.ClusterID("other-cluster")
+	resp := l.handlePlanUpdate(planRequestFor(t, "/does/not/matter.hcl", desired))
+	if resp.Error == "" || !strings.Contains(resp.Error, "cluster identity mismatch") {
+		t.Fatalf("expected cluster ID mismatch, got %q", resp.Error)
+	}
+}
+
+func TestPlanManifestOnlyResponseOmitsSnapshotDigest(t *testing.T) {
+	provider := newRecordingProvider("docker")
+	l := newPlanTestLeader(t, genClusterConfig(), provider)
+	electTestLeader(t, l)
+	createPlanTestCluster(t, l)
+
+	manifest := filepath.Join(t.TempDir(), "cluster.hcl")
+	if err := os.WriteFile(manifest, []byte(`cluster "test-cluster" {
+  service "db" {
+    image = "postgres:16"
+  }
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := l.handlePlanUpdate(&pb.PlanUpdateRequest{ManifestPath: manifest})
+	if resp.Error != "" {
+		t.Fatalf("manifest-only plan failed: %s", resp.Error)
+	}
+	if resp.DesiredRevision == "" {
+		t.Fatal("manifest-only plan must return the revision it used")
+	}
+	if resp.SnapshotSha256 != "" {
+		t.Fatalf("manifest-only plan must not claim a snapshot digest, got %q", resp.SnapshotSha256)
 	}
 }

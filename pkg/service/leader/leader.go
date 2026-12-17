@@ -382,33 +382,65 @@ func snapshotDigestBytes(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+func snapshotDigestForResponse(snapshot []byte) string {
+	if len(snapshot) == 0 {
+		return ""
+	}
+	return snapshotDigestBytes(snapshot)
+}
+
+func (l *LeaderService) validateDesiredClusterIdentity(desired *model.DesiredState) error {
+	expectedName := l.clusterName()
+	expectedID := model.ClusterID(expectedName)
+	if desired.ClusterName != expectedName {
+		return fmt.Errorf("desired state snapshot cluster identity mismatch: snapshot is for %q, leader is configured for %q", desired.ClusterName, expectedName)
+	}
+	if desired.ClusterID == "" {
+		return fmt.Errorf("desired state snapshot for cluster %q has no cluster ID", desired.ClusterName)
+	}
+	if desired.ClusterID != expectedID {
+		return fmt.Errorf("desired state snapshot cluster identity mismatch: snapshot is for %q (%s), leader is configured for %q (%s)", desired.ClusterName, desired.ClusterID, expectedName, expectedID)
+	}
+	return nil
+}
+
 func (l *LeaderService) desiredForRequest(manifestPath string, snapshot []byte, expectedRevision, expectedDigest string) (*model.DesiredState, error) {
+	var desired *model.DesiredState
 	if len(snapshot) > 0 {
 		// A caller-provided snapshot is authoritative. Re-reading the manifest
 		// would drop CLI variable overrides and could apply a different revision
 		// than the one the caller planned.
-		return decodeDesiredSnapshot(snapshot, expectedRevision, expectedDigest)
-	}
-	if manifestPath == "" {
-		return nil, fmt.Errorf("no manifest path or desired state snapshot provided")
+		decoded, err := decodeDesiredSnapshot(snapshot, expectedRevision, expectedDigest)
+		if err != nil {
+			return nil, err
+		}
+		desired = decoded
+	} else {
+		if manifestPath == "" {
+			return nil, fmt.Errorf("no manifest path or desired state snapshot provided")
+		}
+
+		manifest, err := model.ReadManifestFile(manifestPath)
+		if err != nil {
+			return nil, fmt.Errorf("reading manifest: %w", err)
+		}
+		if ok, err := manifest.IsValid(); !ok {
+			return nil, fmt.Errorf("invalid manifest: %w", err)
+		}
+		if len(manifest.Clusters) == 0 {
+			return nil, fmt.Errorf("manifest contains no clusters")
+		}
+		if ok, err := manifest.Clusters[0].IsValid(); !ok {
+			return nil, fmt.Errorf("invalid cluster: %w", err)
+		}
+		desired = model.NewDesiredState(manifest.Clusters[0])
+		if expectedRevision != "" && desired.Revision != expectedRevision {
+			return nil, fmt.Errorf("desired revision mismatch: request expects %q but manifest has %q", expectedRevision, desired.Revision)
+		}
 	}
 
-	manifest, err := model.ReadManifestFile(manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("reading manifest: %w", err)
-	}
-	if ok, err := manifest.IsValid(); !ok {
-		return nil, fmt.Errorf("invalid manifest: %w", err)
-	}
-	if len(manifest.Clusters) == 0 {
-		return nil, fmt.Errorf("manifest contains no clusters")
-	}
-	if ok, err := manifest.Clusters[0].IsValid(); !ok {
-		return nil, fmt.Errorf("invalid cluster: %w", err)
-	}
-	desired := model.NewDesiredState(manifest.Clusters[0])
-	if expectedRevision != "" && desired.Revision != expectedRevision {
-		return nil, fmt.Errorf("desired revision mismatch: request expects %q but manifest has %q", expectedRevision, desired.Revision)
+	if err := l.validateDesiredClusterIdentity(desired); err != nil {
+		return nil, err
 	}
 	return desired, nil
 }
@@ -431,7 +463,7 @@ func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpda
 		HasChanges:      plan.HasChanges(),
 		Summary:         plan.Summary(),
 		DesiredRevision: desired.Revision,
-		SnapshotSha256:  snapshotDigestBytes(msg.DesiredState),
+		SnapshotSha256:  snapshotDigestForResponse(msg.DesiredState),
 	}
 	for i, level := range plan.Levels() {
 		for _, action := range level {
@@ -466,8 +498,14 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
 	}
 
+	appliedRevision := desired.Revision
+	appliedDigest := snapshotDigestForResponse(msg.DesiredState)
 	if !plan.HasChanges() {
-		return &pb.OperationResponse{Success: true}
+		return &pb.OperationResponse{
+			Success:         true,
+			DesiredRevision: appliedRevision,
+			SnapshotSha256:  appliedDigest,
+		}
 	}
 
 	if err := l.ApplyPlan(l.ctx, plan, desired); err != nil {
@@ -480,7 +518,11 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 		}
 	}
 
-	return &pb.OperationResponse{Success: true}
+	return &pb.OperationResponse{
+		Success:         true,
+		DesiredRevision: appliedRevision,
+		SnapshotSha256:  appliedDigest,
+	}
 }
 
 func (l *LeaderService) handleListOperations(msg *pb.ListOperationsRequest) *pb.ListOperationsResponse {

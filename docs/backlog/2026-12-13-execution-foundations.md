@@ -1,12 +1,12 @@
 # Helios Engineering Backlog
 
 **Status:** Active — integration and correctness iteration  
-**Last reviewed:** 2026-12-13  
+**Last reviewed:** 2026-12-16  
 **Scope:** Convert the existing model, construct, provider, and control-plane building blocks into a runnable, safe, end-to-end system.
 
 This backlog supersedes the previous HELIOS-001 through HELIOS-163 delivery tracker and its phase sections. Those stories produced useful implementations, but a code review found that many acceptance criteria were satisfied only by isolated libraries or tests. In several cases the production path still used the old compute stack, had no provider registered, or did not persist the state required by the new abstractions.
 
-The earlier work is not discarded. Existing code may be reused, repaired, or replaced as these stories are completed. The old “Done” markers are intentionally not carried forward.
+The earlier work is not discarded. Existing code may be reused, repaired, or replaced as these stories are completed. Completion state for every story, including HELIOS-200–206, lives in GitHub Issues rather than this batch.
 
 ---
 
@@ -43,39 +43,56 @@ A story is complete only when:
 
 ---
 
-## Completion tracker
+## Story index
 
-| Story | Title | Priority | Depends on | Status |
-|---|---|---:|---|---|
-| HELIOS-200 | Restore a truthful build and test baseline | P0 | — | Done — 2026-12-13 |
-| HELIOS-201 | Provide and register a production Docker provider | P0 | HELIOS-200 | Done — 2026-12-13 |
-| HELIOS-202 | Establish canonical scoped resource identity | P0 | — | Done — 2026-12-13 |
-| HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, 202 | Done — 2026-12-13 |
-| HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Done — 2026-12-13 |
-| HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Done — 2026-12-13 |
-| HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Done — 2026-12-13 |
-| HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Done — 2026-12-13 |
-| HELIOS-210 | Wire durable operation coordination through Raft | P0 | HELIOS-204 | Not started |
-| HELIOS-211 | Fix Raft FSM isolation, snapshot, and restore safety | P0 | — | Not started |
-| HELIOS-212 | Implement usable leader recovery | P0 | HELIOS-210, 211 | Not started |
-| HELIOS-213 | Enforce worker fencing and coordinator loss semantics | P0 | HELIOS-210 | Not started |
-| HELIOS-214 | Wire timeout, retry, and intervention policies | P1 | HELIOS-210, 212 | Not started |
-| HELIOS-220 | Correct Consul state persistence semantics | P0 | HELIOS-204 | Not started |
-| HELIOS-221 | Hydrate leader state before serving requests | P0 | HELIOS-201, 220 | Not started |
-| HELIOS-222 | Run reconciliation safely as a leader-owned workflow | P0 | HELIOS-201, 204, 220, 221 | Not started |
-| HELIOS-223 | Remove secrets from durable state and diagnostics | P0 | HELIOS-203, 220 | Not started |
-| HELIOS-224 | Make Consul migration and rollback safe | P1 | HELIOS-220 | Not started |
-| HELIOS-230 | Harden construct and graph edge cases | P1 | HELIOS-202, 206 | Not started |
-| HELIOS-231 | Add end-to-end and failure-injection verification | P0 | HELIOS-210 through 214, 221 through 223 | Not started |
-| HELIOS-240 | Define the observability architecture and telemetry identity | P1 | HELIOS-202, 207 | Not started |
-| HELIOS-241 | Manage the OpenTelemetry Collector lifecycle | P1 | HELIOS-201, 204, 220, 222, 240 | Not started |
-| HELIOS-242 | Configure telemetry backends and the reference stack | P1 | HELIOS-223, 240, 241 | Not started |
-| HELIOS-243 | Implement metrics and health telemetry | P1 | HELIOS-221, 223, 240, 241 | Not started |
-| HELIOS-244 | Implement centralized logging | P1 | HELIOS-201, 223, 240, 241 | Not started |
-| HELIOS-245 | Implement tracing and telemetry correlation | P2 | HELIOS-240, 241, 242, 243, 244 | Not started |
-| HELIOS-246 | Expose unified operational views and queries | P1 | HELIOS-207, 221, 241, 242, 243, 244 | Not started |
-| HELIOS-247 | Add declarative observability configuration | P1 | HELIOS-203, 205, 220, 223, 241, 242 | Not started |
-| HELIOS-248 | Verify the observability vertical slice | P1 | HELIOS-231, 243, 244, 246, 247 | Not started |
+GitHub Issues are the source of truth for completion state. This index records scope, priority, and dependencies only.
+
+| Story | Title | Priority | Depends on |
+|---|---|---:|---|
+| HELIOS-200 | Restore a truthful build and test baseline | P0 | — |
+| HELIOS-201 | Provide and register a production Docker provider | P0 | HELIOS-200 |
+| HELIOS-202 | Establish canonical scoped resource identity | P0 | — |
+| HELIOS-203 | Preserve complete desired resources through planning and execution | P0 | HELIOS-201, HELIOS-202 |
+| HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 |
+| HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 |
+| HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, HELIOS-203, HELIOS-205 |
+| HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 |
+| HELIOS-210 | Persist and serialize durable operations through Raft | P0 | HELIOS-204 |
+| HELIOS-211 | Fix Raft FSM isolation, snapshot, and restore safety | P0 | — |
+| HELIOS-212 | Reconcile operation ownership after leadership changes | P0 | HELIOS-210, HELIOS-211, HELIOS-255 |
+| HELIOS-213 | Enforce worker fencing and coordinator loss semantics | P0 | HELIOS-210, HELIOS-255 |
+| HELIOS-214 | Wire timeout, retry, and intervention policies | P0 | HELIOS-210, HELIOS-212, HELIOS-255 |
+| HELIOS-220 | Correct Consul state persistence semantics | P0 | HELIOS-204 |
+| HELIOS-221 | Hydrate leader state before serving requests | P0 | HELIOS-201, HELIOS-220, HELIOS-262 |
+| HELIOS-222 | Run reconciliation safely as a leader-owned workflow | P0 | HELIOS-201, HELIOS-204, HELIOS-210, HELIOS-220, HELIOS-221, HELIOS-255, HELIOS-256 |
+| HELIOS-223 | Remove secrets from durable state and diagnostics | P0 | HELIOS-203, HELIOS-220 |
+| HELIOS-224 | Make Consul migration and rollback safe | P1 | HELIOS-220 |
+| HELIOS-230 | Harden construct and graph edge cases | P1 | HELIOS-202, HELIOS-206 |
+| HELIOS-231 | Verify Docker deployment lifecycle end to end | P0 | HELIOS-207, HELIOS-210, HELIOS-211, HELIOS-212, HELIOS-213, HELIOS-214, HELIOS-220, HELIOS-221, HELIOS-222, HELIOS-223, HELIOS-255, HELIOS-256, HELIOS-262, HELIOS-269 |
+| HELIOS-240 | Define the observability architecture and telemetry identity | P1 | HELIOS-202, HELIOS-207 |
+| HELIOS-241 | Generate and reconcile managed collector configuration | P1 | HELIOS-201, HELIOS-204, HELIOS-220, HELIOS-222, HELIOS-240, HELIOS-258 |
+| HELIOS-242 | Configure telemetry backends and the reference stack | P1 | HELIOS-223, HELIOS-240, HELIOS-241 |
+| HELIOS-243 | Implement metrics and health telemetry | P1 | HELIOS-221, HELIOS-223, HELIOS-240, HELIOS-241 |
+| HELIOS-244 | Collect and attribute workload logs | P1 | HELIOS-201, HELIOS-223, HELIOS-240, HELIOS-241 |
+| HELIOS-245 | Implement tracing and telemetry correlation | P1 | HELIOS-240, HELIOS-241, HELIOS-242, HELIOS-243, HELIOS-244 |
+| HELIOS-246 | Expose unified cluster and service operational views | P1 | HELIOS-207, HELIOS-221, HELIOS-241, HELIOS-242, HELIOS-243, HELIOS-244, HELIOS-259 |
+| HELIOS-247 | Add declarative observability configuration | P1 | HELIOS-203, HELIOS-205, HELIOS-220, HELIOS-223, HELIOS-241, HELIOS-242 |
+| HELIOS-248 | Verify the observability vertical slice | P1 | HELIOS-231, HELIOS-243, HELIOS-244, HELIOS-245, HELIOS-246, HELIOS-247, HELIOS-258, HELIOS-259, HELIOS-260, HELIOS-261 |
+| HELIOS-255 | Persist task progress and expose operation history | P0 | HELIOS-210 |
+| HELIOS-256 | Resume interrupted operations safely after leader recovery | P0 | HELIOS-212, HELIOS-213, HELIOS-221, HELIOS-255 |
+| HELIOS-257 | Verify coordination failure injection and recovery | P0 | HELIOS-210, HELIOS-211, HELIOS-212, HELIOS-213, HELIOS-214, HELIOS-255, HELIOS-256 |
+| HELIOS-258 | Verify state-store failure handling and release readiness | P0 | HELIOS-220, HELIOS-221, HELIOS-222, HELIOS-223, HELIOS-231, HELIOS-257, HELIOS-262 |
+| HELIOS-259 | Manage collector runtime health and lifecycle | P1 | HELIOS-214, HELIOS-222, HELIOS-241 |
+| HELIOS-260 | Route, retain, and secure centralized logs | P1 | HELIOS-242, HELIOS-244 |
+| HELIOS-261 | Query logs, metrics, and traces through the CLI | P1 | HELIOS-242, HELIOS-243, HELIOS-244, HELIOS-245, HELIOS-246, HELIOS-260 |
+| HELIOS-262 | Make bootstrap coordination crash-safe | P0 | HELIOS-201 |
+| HELIOS-263 | Make health monitoring fail safely on observation errors | P1 | HELIOS-221, HELIOS-222 |
+| HELIOS-264 | Bound retained operation history | P1 | HELIOS-210, HELIOS-211, HELIOS-255 |
+| HELIOS-265 | Correct Docker build, healthcheck, and validation semantics | P1 | HELIOS-201, HELIOS-206 |
+| HELIOS-266 | Repair legacy AWS controller shim semantics | P2 | HELIOS-201 |
+| HELIOS-267 | Fix Node tag mutation semantics | P2 | HELIOS-205 |
+| HELIOS-268 | Remove or repair the broken API container target | P2 | HELIOS-200 |
+| HELIOS-269 | Align CLI plan previews with apply planning | P0 | HELIOS-207, HELIOS-221 |
 
 ---
 
@@ -245,8 +262,6 @@ The executor calls `Create` but never `Start`, marks resources active prematurel
 
 Define and enforce the complete per-resource lifecycle in `PlanExecutor`, including startable and create/destroy-only resources. Update state at the correct point in each operation and expose failures accurately.
 
-### Acceptance criteria
-
 ### Completed
 
 The executor now executes the complete lifecycle for startable resources: create → start → active. Providers that implement `CreateStartBehavior` (AWS EC2 `RunInstances`) skip the redundant start because create already launches the resource, and `CoreService.StartCluster` uses the same `RequiresStartAfterCreate` check. Create/destroy-only resources skip start/stop. Resource state transitions are checked and surfaced as errors instead of silently ignored. New resources are inserted into cluster state before execution, so provider IDs, desired revisions, and last-operation metadata are recorded as each action succeeds.
@@ -287,8 +302,6 @@ go vet ./...               PASS
 ### Current gap
 
 `ResourceRevision` omits healthchecks, resources, build context, and tags. `%v`-based property normalization collapses types such as boolean `true` and string `"true"`, and can change after a JSON round-trip.
-
-### Acceptance criteria
 
 ### Completed
 
@@ -366,35 +379,20 @@ git diff --check           PASS
 
 Leader planning errors are encoded only in `PlanUpdateResponse.Summary` while `HasChanges` remains false. The CLI interprets that response as “No changes detected,” hiding not-leader and missing-state failures.
 
-### Completed
-
-`PlanUpdateResponse` now has an explicit `error` field, and the CLI treats any non-empty value as a failed plan before it can print “No changes” or submit apply. `helios apply` serializes the evaluated `DesiredState` (including `-var`/environment/file overrides), sends that same immutable snapshot to plan and apply, and binds both requests with the desired revision plus a SHA-256 digest of the exact snapshot bytes. The leader requires leadership before parsing, accepts the snapshot as authoritative when provided, validates its shape/revision/digest, and rejects mutation before persisting state when validation or planning fails. Provider validation runs during planning so unsupported resources fail before apply.
-
 ### Acceptance criteria
 
-- [x] Plan responses have an explicit error field or equivalent typed error mechanism.
-- [x] CLI plan/apply returns a non-zero exit status when planning fails.
-- [x] “No changes” is printed only when planning succeeded and no mutating actions exist.
-- [x] Plan and apply are bound to the same desired revision or manifest snapshot.
-- [x] CLI variable overrides are not silently lost when a manifest is re-read by the leader.
-- [x] Tests cover not-leader, missing state, invalid manifest, provider failure, and a genuine no-op plan.
-
-### Verification
-
-```text
-make build                 PASS
-make unit                  PASS
-make race                  PASS
-make integration-compile   PASS
-go vet ./...               PASS
-git diff --check           PASS
-```
+- [ ] Plan responses have an explicit error field or equivalent typed error mechanism.
+- [ ] CLI plan/apply returns a non-zero exit status when planning fails.
+- [ ] “No changes” is printed only when planning succeeded and no mutating actions exist.
+- [ ] Plan and apply are bound to the same desired revision or manifest snapshot.
+- [ ] CLI variable overrides are not silently lost when a manifest is re-read by the leader.
+- [ ] Tests cover not-leader, missing state, invalid manifest, provider failure, and a genuine no-op plan.
 
 ---
 
 # Phase 11 — Make mutation coordination real
 
-## HELIOS-210: Wire durable operation coordination through Raft
+## HELIOS-210: Persist and serialize durable operations through Raft
 
 **Priority:** P0  
 **Issue type:** Feature
@@ -402,23 +400,21 @@ git diff --check           PASS
 
 ### Current gap
 
-`OperationExecutor` creates an in-memory operation and Core discards it. No production path writes operations, task progress, active ownership, idempotency records, or fencing tokens to the Raft FSM. The CLI operation history is therefore empty, and old leaders are not prevented from mutating providers.
+`OperationExecutor` creates an in-memory operation and Core discards it. No production path writes operations, ownership, idempotency records, or fencing tokens to the Raft FSM, and old leaders are not prevented from mutating providers.
 
 ### Scope
 
-Introduce a coordinator through which every apply, destroy, recovery, and corrective reconciliation mutation passes. It must create/deduplicate operations, acquire per-cluster ownership, persist task progress, and clear ownership correctly.
+Introduce the coordinator primitives through which mutation workflows submit operations: create/deduplicate, acquire per-cluster ownership, allocate fencing tokens, and clear ownership. Core integration is owned by HELIOS-255, reconciliation wiring by HELIOS-222, and executable recovery/resume behavior by HELIOS-256.
 
 ### Acceptance criteria
 
 - [ ] Accepted operations are persisted before provider mutation begins.
 - [ ] Per-cluster mutating operations are serialized through Raft, not only through a process-local mutex.
 - [ ] Duplicate submissions with the same idempotency key return the original operation; conflicting payloads fail.
-- [ ] Task status, attempts, errors, and provider IDs are persisted as execution progresses.
 - [ ] Active-op fencing tokens are allocated and enforced without read-then-propose races.
-- [ ] Stale leaders cannot commit task outcomes or provider changes under an older generation.
+- [ ] Stale leaders cannot commit operation outcomes or provider changes under an older generation.
 - [ ] Terminal operations clear active ownership only with the matching operation and token.
-- [ ] `helios ops` reads real operation history produced by apply/teardown/reconciliation.
-- [ ] Failure injection covers duplicate requests, leader loss during execution, and completion persistence failures.
+- [ ] Concurrent submission tests pass with `-race`.
 
 ---
 
@@ -439,12 +435,11 @@ FSM read methods and snapshots shallow-copy `model.Operation`, leaving `Tasks` a
 - [ ] Restore rejects unsupported schema versions and malformed snapshots.
 - [ ] Commands cannot silently overwrite an existing operation ID.
 - [ ] Test-only insertion is unavailable or clearly excluded from production composition.
-- [ ] Operation history retention/bounding is documented and enforced, or explicitly deferred with an operational warning.
 - [ ] Race tests apply task updates concurrently with reads and snapshot persistence.
 
 ---
 
-## HELIOS-212: Implement usable leader recovery
+## HELIOS-212: Reconcile operation ownership after leadership changes
 
 **Priority:** P0  
 **Issue type:** Feature
@@ -452,19 +447,20 @@ FSM read methods and snapshots shallow-copy `model.Operation`, leaving `Tasks` a
 
 ### Current gap
 
-Recovery has no production implementation of its store/writer interfaces, is never invoked after election, uses transitions the FSM rejects, and leaves `RecoveryResume` without an executor. Active locks referencing terminal, missing, or unsuccessfully superseded operations can remain forever.
+Recovery has no production implementation of its store/writer interfaces, is never invoked after election, and uses transitions the FSM rejects. Active locks referencing terminal, missing, or unsuccessfully superseded operations can remain forever.
+
+### Scope
+
+Re-establish operation ownership after an election. This story owns recovery invocation, generation establishment, and lock reconciliation; executable resume decisions and provider observation belong to HELIOS-256.
 
 ### Acceptance criteria
 
-- [ ] Recovery runs after leadership acquisition and establishes a new ownership generation before resuming work.
+- [ ] Recovery runs after leadership acquisition and establishes a new ownership generation before work resumes.
 - [ ] Store and writer implementations use the real Raft FSM types and command responses.
 - [ ] Recovery uses only valid operation transitions.
 - [ ] Active-op records are reconciled independently of the non-terminal operation list.
 - [ ] Locks for terminal, missing, stale, or unrecoverable operations are cleared safely.
-- [ ] Uncertain provider side effects are observed before retry.
-- [ ] Resume decisions result in an executable work set through `OperationExecutor.ResumeOperation`.
-- [ ] Superseded, interrupted, failed, and needs-intervention outcomes are visible in operation history.
-- [ ] Integration tests terminate the active leader before execution, during execution, and after provider side effects but before result persistence.
+- [ ] Recovery state and the new ownership generation are visible through operation history.
 
 ---
 
@@ -485,14 +481,14 @@ Recovery has no production implementation of its store/writer interfaces, is nev
 - [ ] Workers reject unrecognized coordinators and stale task/result messages.
 - [ ] Coordinator loss triggers the documented cancellation or checkpoint behavior.
 - [ ] Stale workers cannot overwrite operation or resource state created by a newer generation.
-- [ ] Results produced after coordinator loss are reconciled against provider observations before acceptance.
+- [ ] Results produced after coordinator loss are rejected or handed to HELIOS-256 for observation before acceptance.
 - [ ] Concurrent acquire/heartbeat/report/cancel tests pass with `-race`.
 
 ---
 
 ## HELIOS-214: Wire timeout, retry, and intervention policies
 
-**Priority:** P1  
+**Priority:** P0  
 **Issue type:** Feature
 **Type:** Reliability
 
@@ -505,11 +501,51 @@ Retry and timeout policies exist as helpers but are not used by the executor or 
 - [ ] Operations and provider tasks have configurable, documented timeouts.
 - [ ] Retryable and non-retryable errors are distinguishable.
 - [ ] Retries have bounded attempts and backoff while preserving stable operation/task identity.
-- [ ] Ambiguous outcomes are observed before repeating provider side effects.
+- [ ] Ambiguous outcomes are handed to HELIOS-256 for observation before repeating provider side effects.
 - [ ] Exhausted or ambiguous work enters the manual-intervention state.
 - [ ] Retry decisions, timestamps, attempts, and errors are persisted in operation history.
 - [ ] Context cancellation interrupts in-flight provider calls where the provider supports it.
 - [ ] Tests cover timeout, exhausted retries, ambiguous outcomes, and recovery after retry.
+
+---
+
+## HELIOS-255: Persist task progress and expose operation history
+
+**Priority:** P0  
+**Issue type:** Feature
+**Type:** Operations / State
+
+### Current gap
+
+Operation coordination can persist an accepted operation, but Core does not consistently persist task progress or expose the resulting history through the CLI.
+
+### Acceptance criteria
+
+- [ ] Core passes apply, teardown, and reconciliation work through the durable operation coordinator instead of discarding operation records.
+- [ ] Task status, attempts, errors, and provider IDs are persisted as execution progresses.
+- [ ] `helios ops` reads real operation history produced by apply, teardown, and reconciliation.
+- [ ] Operation and task history survive leader restart.
+- [ ] Persistence failures stop mutation and return an error rather than leaving provider side effects unrecorded.
+
+---
+
+## HELIOS-256: Resume interrupted operations safely after leader recovery
+
+**Priority:** P0  
+**Issue type:** Feature
+**Type:** Recovery / Execution
+
+### Current gap
+
+`RecoveryResume` has no executor. A new leader can reconcile ownership records but cannot turn interrupted work into a safe, executable work set.
+
+### Acceptance criteria
+
+- [ ] Resume decisions produce an executable work set through `OperationExecutor.ResumeOperation`.
+- [ ] Uncertain provider side effects are observed through the provider/observer boundary before retry; this story is the sole owner of observation-before-retry for recovery and late worker results.
+- [ ] Superseded, interrupted, failed, and needs-intervention outcomes are visible in operation history.
+- [ ] Resumed tasks retain stable operation/task identity and are fenced by the new generation.
+- [ ] Tests terminate the leader before execution, during execution, and after provider side effects but before result persistence.
 
 ---
 
@@ -574,7 +610,8 @@ Reconciliation runs only as a one-shot call during `CreateCluster`. There is no 
 - [ ] A leader-gated reconciliation loop runs at a controlled interval and stops on leadership loss or shutdown.
 - [ ] Each pass loads the active desired revision and sufficiently fresh resource/provider observations.
 - [ ] Unknown provider observations block destructive or mutating corrective actions.
-- [ ] Corrective mutations pass through the durable operation coordinator.
+- [ ] Corrective mutations are submitted through the HELIOS-210 coordinator primitives and recorded through HELIOS-255.
+- [ ] Reconciliation starts only after the HELIOS-256 recovery barrier has completed or is explicitly paused.
 - [ ] Repeated reconciliation of unchanged state does not create duplicate operations or resources.
 - [ ] Report-only, auto-correct, pause, resume, and backoff behavior are externally observable.
 - [ ] Reconciler and Core state accesses are synchronized with apply, teardown, and health monitoring.
@@ -627,6 +664,48 @@ Migration writes resources and a global version non-atomically, marks a global v
 
 ---
 
+## HELIOS-262: Make bootstrap coordination crash-safe
+
+**Priority:** P0  
+**Issue type:** Bug
+**Type:** Bootstrap / Consul
+
+### Current gap
+
+The ephemeral bootstrap lock is an unconditional KV write/delete rather than an atomic, session-backed lock. A crash leaves the key behind until external cleanup, and competing writers are not prevented by compare-and-set semantics. Normal leaders stop waiting after 300 seconds, but the key remains and automatic recovery is not possible.
+
+### Acceptance criteria
+
+- [ ] Bootstrap lock acquisition is atomic and ownership is tied to a Consul session with a documented TTL.
+- [ ] A crashed bootstrap leader’s lock expires without manual KV deletion.
+- [ ] Lock release is ownership-checked so a different bootstrap process cannot delete it.
+- [ ] Normal leaders distinguish lock expiry, malformed ownership, and Consul query failures.
+- [ ] Bootstrap retries are bounded and cannot run concurrent migrations under different owners.
+- [ ] Tests cover crash expiry, competing acquisition, release by non-owner, and Consul interruption.
+
+---
+
+## HELIOS-263: Make health monitoring fail safely on observation errors
+
+**Priority:** P1  
+**Issue type:** Bug
+**Type:** Health / Reliability
+
+### Current gap
+
+`HealthMonitor.isNodeHealthy` returns healthy when the Consul health query fails. This avoids restarts during Consul outages but hides genuine workload failures and can leave the control plane reporting an incorrect health picture.
+
+### Acceptance criteria
+
+- [ ] Consul query failures produce an explicit unknown health result rather than healthy.
+- [ ] Unknown observations do not trigger destructive restart loops and do not count as confirmed healthy.
+- [ ] Provider inspection failures and empty/stale Consul results have documented, distinct behavior.
+- [ ] Health status exposes observation freshness and the source of the last successful check.
+- [ ] Consecutive observation failures are logged/metered without secret leakage and surface a degraded operational status.
+- [ ] Tests cover Consul errors, provider-inspection errors, empty results, stale results, and recovery after observation resumes.
+
+---
+
 # Phase 13 — Harden and verify the platform
 
 ## HELIOS-230: Harden construct and graph edge cases
@@ -654,30 +733,186 @@ Several edge-case defects remain outside the critical integration path: construc
 
 ---
 
-## HELIOS-231: Add end-to-end and failure-injection verification
+## HELIOS-231: Verify Docker deployment lifecycle end to end
 
 **Priority:** P0  
 **Issue type:** Task
-**Type:** Testing / Release gate
+**Type:** Integration / Release gate
 
 ### Current gap
 
-The current tests are strongest at the isolated package level and weakest at the production boundaries where the review found the most severe defects.
+Unit and package tests do not prove that a real manifest can move through validation, planning, provider execution, observation, update, and teardown through the production CLI/Core/provider path.
 
 ### Acceptance criteria
 
 - [ ] A Docker-backed manifest can be validated, planned, created, started, observed, updated, stopped, and torn down through the real CLI/Core/provider path.
 - [ ] A no-op reapply after a successful deployment performs no provider mutations.
 - [ ] A config change affects only the intended resources and produces the expected lifecycle operations.
-- [ ] Leader termination is injected before mutation, during provider work, and before operation completion.
-- [ ] Duplicate apply/destroy requests and stale leader/worker messages are exercised against the real FSM.
-- [ ] Consul interruption and malformed/partial state are exercised.
 - [ ] `go test -race ./pkg/... ./cmd/...` passes for the affected paths.
 - [ ] Docker integration tests are repeatable, clean up after themselves, and distinguish setup failure from product failure.
 - [ ] Architecture, orchestration, compute-controller, model, CLI, development, and known-issues docs match the verified behavior.
-- [ ] The completion tracker is updated only from evidence produced by these tests.
+- [ ] Verification evidence is recorded on the GitHub issue; batch files are not updated to mark completion.
 
 ---
+
+## HELIOS-257: Verify coordination failure injection and recovery
+
+**Priority:** P0  
+**Issue type:** Task
+**Type:** Testing / Distributed systems
+
+### Current gap
+
+Operation coordination, recovery, fencing, and retry policies need verification together at the production FSM and executor boundaries, not only through isolated unit tests.
+
+### Acceptance criteria
+
+- [ ] Duplicate apply/destroy requests and conflicting idempotency payloads are exercised against the real FSM.
+- [ ] Leader termination is injected before mutation, during provider work, and before operation completion.
+- [ ] Completion persistence failures are injected and leave recoverable operation state.
+- [ ] Stale leader and worker messages cannot mutate operation or resource state under a newer generation.
+- [ ] Retry, timeout, intervention, and resume behavior are verified through the real coordinator.
+- [ ] Coordination tests pass repeatedly with `-race`.
+
+---
+
+## HELIOS-258: Verify state-store failure handling and release readiness
+
+**Priority:** P0  
+**Issue type:** Task
+**Type:** Testing / Persistence
+
+### Current gap
+
+Lifecycle and coordination verification must include the persistence boundaries that can lose state or leave partially applied work: Consul interruption and malformed records. Migration-specific verification remains in HELIOS-224.
+
+### Acceptance criteria
+
+- [ ] Consul interruption and malformed/partial desired and resource state are exercised through the production composition path.
+- [ ] Secret values are absent from persisted state, operation history, control-plane logs, plans, and errors. Telemetry backend verification belongs to HELIOS-248.
+- [ ] The lifecycle, coordination, and failure-injection suites pass repeatedly and clean up their own resources.
+- [ ] Release verification evidence is recorded on the GitHub issue and linked from the relevant milestone.
+- [ ] This is the foundation release gate that must pass before observability implementation begins under Phase 14.
+
+---
+
+## HELIOS-264: Bound retained operation history
+
+**Priority:** P1  
+**Issue type:** Task
+**Type:** Raft / Operations
+
+### Current gap
+
+The Raft FSM retains every operation and snapshots the full history. Raft log compaction and retaining three snapshot files do not bound logical operation history, so memory and snapshot size grow indefinitely once durable coordination is wired.
+
+### Acceptance criteria
+
+- [ ] A documented retention policy bounds terminal operation history without deleting active or non-terminal operations.
+- [ ] Retention is configurable with a safe default and applies consistently to memory, snapshots, and operation queries.
+- [ ] Pruning is replicated through Raft and cannot race task completion or recovery.
+- [ ] Active-operation ownership and idempotency guarantees for retained operations remain intact.
+- [ ] Operational metrics or status expose history size and pruning activity.
+- [ ] Tests cover retention boundaries, snapshots, restart, concurrent completion, and preserved active operations.
+
+---
+
+## HELIOS-265: Correct Docker build, healthcheck, and validation semantics
+
+**Priority:** P1  
+**Issue type:** Bug
+**Type:** Docker / Validation
+
+### Current gap
+
+Docker `createNode` has an unreachable image-plus-context validation branch, build `args` and `target` are parsed but ignored, and only the first healthcheck reaches the runtime while HCL and Consul support repeated healthchecks.
+
+### Acceptance criteria
+
+- [ ] Image-plus-context validation is reachable through direct provider calls as well as HCL validation.
+- [ ] Docker builds honor configured `args` and `target` without leaking secret build values into logs.
+- [ ] Healthcheck translation behavior is explicit: either every supported healthcheck is applied or unsupported combinations fail validation.
+- [ ] Docker runtime healthchecks and Consul health registrations agree for the same service.
+- [ ] Revision calculation covers every deployment-relevant healthcheck, and the documented HELIOS-205 canonical-revision claim is qualified until this is fixed.
+- [ ] Build-only and image-only behavior remains intact.
+- [ ] Tests cover direct node construction, build options, multiple healthchecks, revisions, and invalid image/build combinations.
+
+---
+
+## HELIOS-266: Repair legacy AWS controller shim semantics
+
+**Priority:** P2  
+**Issue type:** Bug
+**Type:** AWS / Legacy controller
+
+### Current gap
+
+`AwsCtrl` embeds `CompImpl` and therefore satisfies `CtrlShim` through a nil embedded shim. Any promoted lifecycle call can panic. The AWS SDK provider is separate; this story is limited to the legacy compute controller.
+
+### Acceptance criteria
+
+- [ ] `AwsCtrl` cannot satisfy `CtrlShim` with a nil or uninitialized shim.
+- [ ] Unsupported legacy AWS lifecycle operations return actionable errors instead of panicking.
+- [ ] Construction validates any required credentials/configuration and reports the failed phase.
+- [ ] Tests exercise every advertised legacy AWS operation and confirm the separate SDK provider remains unaffected.
+
+---
+
+## HELIOS-267: Fix Node tag mutation semantics
+
+**Priority:** P2  
+**Issue type:** Bug
+**Type:** Model / Compute
+
+### Current gap
+
+`Node.AddTags` uses a value receiver, so both tag-map initialization and appended tags are lost to the caller.
+
+### Acceptance criteria
+
+- [ ] Mutating tag operations persist on the receiving `Node`.
+- [ ] Existing tag initialization and deterministic ordering behavior is preserved.
+- [ ] Tests cover adding the first tags, adding to existing tags, and reuse after JSON round-trips.
+- [ ] Callers that relied on value-copy behavior are reviewed for aliasing safety.
+
+---
+
+## HELIOS-268: Remove or repair the broken API container target
+
+**Priority:** P2  
+**Issue type:** Task
+**Type:** Build / Docker
+
+### Current gap
+
+`bin/docker/api.dockerfile` copies and builds nonexistent `cmd/api/` sources. There is no API server implementation in the current scope.
+
+### Acceptance criteria
+
+- [ ] The repository has no Dockerfile target that references nonexistent source paths.
+- [ ] Documentation reflects whether the API image is removed or a real API entrypoint exists.
+- [ ] If the image is retained, its build is exercised in the build verification path.
+- [ ] No unrelated API/server functionality is introduced solely to satisfy the stale Dockerfile.
+
+---
+
+## HELIOS-269: Align CLI plan previews with apply planning
+
+**Priority:** P0  
+**Issue type:** Bug
+**Type:** CLI / Planning
+
+### Current gap
+
+CLI `plan` uses the legacy graph diff that compares a small field subset, while leader apply uses revision-based infrastructure planning. A user can therefore see a preview that disagrees with the actual apply actions.
+
+### Acceptance criteria
+
+- [ ] CLI plan and leader apply use the same desired-state normalization, revision calculation, and diff implementation.
+- [ ] Plan output distinguishes create, update, replace, destroy, and no-op actions consistently with apply.
+- [ ] Variable overrides and the selected manifest revision are identical between plan and apply.
+- [ ] Previewing does not mutate state or providers.
+- [ ] Tests compare CLI plan output with the actions executed by apply for representative changes.
 
 # Phase 14 — Integrated observability
 
@@ -728,7 +963,7 @@ The canonical attribute set should include, where available:
 
 ---
 
-## HELIOS-241: Manage the OpenTelemetry Collector lifecycle
+## HELIOS-241: Generate and reconcile managed collector configuration
 
 **Priority:** P1  
 **Issue type:** Feature
@@ -736,11 +971,11 @@ The canonical attribute set should include, where available:
 
 ### Current gap
 
-The local-dev manifest starts an OpenTelemetry Collector from a static object and service definition. Helios does not generate, validate, reconcile, health-check, upgrade, or remove that collector as a distinct managed capability. Collection failures are not surfaced through Helios operational state.
+The local-dev manifest starts an OpenTelemetry Collector from a static object and service definition. Helios does not generate, validate, or reconcile that collector as a distinct managed capability.
 
 ### Scope
 
-Represent the collector as desired observability infrastructure and manage it through the same provider/executor/operation path as other resources. Generate deterministic collector configuration, including OTLP receivers, Prometheus scraping, resource enrichment, and configured pipelines.
+Represent the collector as desired observability infrastructure managed through the same provider/executor/operation path as other resources. This story exposes an internal desired-state API; user-facing HCL configuration is added later by HELIOS-247. Generate deterministic OTLP, Prometheus scraping, enrichment, and pipeline configuration. Runtime health and failure policy are covered by HELIOS-259.
 
 ### Acceptance criteria
 
@@ -749,12 +984,30 @@ Represent the collector as desired observability infrastructure and manage it th
 - [ ] Configuration supports independent metrics, logs, and traces pipelines where enabled.
 - [ ] OTLP ingestion and Prometheus scraping can be configured together.
 - [ ] Resource attributes from HELIOS-240 are added consistently at collection time.
-- [ ] Collector instances are discoverable and have health checks.
 - [ ] Configuration changes are reconciled through durable operations; failed changes are observable.
-- [ ] Collector restarts and failures follow the normal recovery policy.
 - [ ] Collector resources are removed during cluster teardown without deleting unrelated/user-managed containers.
-- [ ] Collector/backend failure does not block unrelated workload scheduling or reconciliation.
 - [ ] Integration tests verify a configuration reload or replacement and teardown, not just container existence.
+
+---
+
+## HELIOS-259: Manage collector runtime health and lifecycle
+
+**Priority:** P1  
+**Issue type:** Feature
+**Type:** Observability infrastructure
+
+### Current gap
+
+A managed collector can be rendered and reconciled, but its runtime health, restart behavior, and failure isolation are not surfaced through Helios operational state.
+
+### Acceptance criteria
+
+- [ ] Collector instances are discoverable and have health checks.
+- [ ] Collector restarts and failures follow the normal recovery policy.
+- [ ] Collector/backend failure does not block unrelated workload scheduling or reconciliation.
+- [ ] Collection failures are surfaced operationally without secret-bearing configuration or logs.
+- [ ] Collector health is exposed as a signal that HELIOS-246 can include in cluster/service operational views.
+- [ ] Tests cover collector restart, persistent failure, recovery, and leader changes.
 
 ---
 
@@ -816,7 +1069,7 @@ Standardize Helios control-plane, worker, provider, reconciliation, operation, c
 
 ---
 
-## HELIOS-244: Implement centralized logging
+## HELIOS-244: Collect and attribute workload logs
 
 **Priority:** P1  
 **Issue type:** Feature
@@ -828,7 +1081,7 @@ Helios does not collect or persist container logs. Core and infra logs are ordin
 
 ### Scope
 
-Collect stdout/stderr from managed workloads through the Docker provider or a provider-appropriate agent, forward logs through the configured telemetry pipeline, and support configurable retention/routing. Adopt structured logging for Helios-owned logs while preserving application content.
+Collect stdout/stderr from managed workloads through the Docker provider or a provider-appropriate agent and attach stable telemetry identity. Routing, retention, and backend delivery policy are covered by HELIOS-260.
 
 ### Acceptance criteria
 
@@ -839,16 +1092,14 @@ Collect stdout/stderr from managed workloads through the Docker provider or a pr
 - [ ] Log collection can be enabled per cluster and service.
 - [ ] Container restart and log rotation do not permanently break collection.
 - [ ] Sensitive values are redacted from Helios-owned logs and telemetry metadata; known secrets are never emitted.
-- [ ] Log routing is configurable independently of collection and supports the reference and external destinations.
-- [ ] Retention/default behavior is documented and reconciled where the backend supports it.
 - [ ] Collection failures are surfaced operationally without interrupting workloads.
-- [ ] Tests verify actual log delivery and metadata, not only collector provisioning.
+- [ ] Tests verify actual log collection and metadata at the provider boundary, not only collector provisioning.
 
 ---
 
 ## HELIOS-245: Implement tracing and telemetry correlation
 
-**Priority:** P2  
+**Priority:** P1  
 **Issue type:** Feature
 **Type:** Tracing / Correlation
 
@@ -875,7 +1126,29 @@ Enable OTLP trace ingestion across workers, support W3C Trace Context propagatio
 
 ---
 
-## HELIOS-246: Expose unified operational views and queries
+## HELIOS-260: Route, retain, and secure centralized logs
+
+**Priority:** P1  
+**Issue type:** Feature
+**Type:** Logging / Backend integration
+
+### Current gap
+
+Collected workload logs have no supported routing, retention, or backend lifecycle. Collector or storage failures must not become workload-lifecycle failures.
+
+### Acceptance criteria
+
+- [ ] Log routing is configurable independently of collection and supports the reference and external destinations.
+- [ ] Retention/default behavior is documented and reconciled where the backend supports it.
+- [ ] Collector routing can change without modifying workload resources.
+- [ ] Credentials for external destinations use Vault-backed references or equivalent secret references.
+- [ ] Routing or destination failure is surfaced without interrupting workloads.
+- [ ] Tests verify delivery to Loki and at least one external OTLP-compatible destination.
+- [ ] Tests verify actual log delivery and metadata, not only collector provisioning.
+
+---
+
+## HELIOS-246: Expose unified cluster and service operational views
 
 **Priority:** P1  
 **Issue type:** Feature
@@ -883,24 +1156,41 @@ Enable OTLP trace ingestion across workers, support W3C Trace Context propagatio
 
 ### Current gap
 
-`status` exposes a node table and `convergence` exposes state separately. There is no service-level operational inspection, log query, metrics/trace query, or managed dashboard integration. Existing status is not a reliable source of truth until state hydration and plan error handling are repaired.
+`status` exposes a node table and `convergence` exposes state separately. There is no service-level operational inspection or managed dashboard integration. Existing status is not a reliable source of truth until state hydration and plan error handling are repaired.
 
 ### Scope
 
-Extend existing CLI/proto conventions rather than creating a separate telemetry API. Add a unified cluster health view, service inspection, log retrieval, and bounded metrics/trace queries with backend-native escape hatches. Provision reference Grafana dashboards without overwriting user customization.
+Extend existing CLI/proto conventions rather than creating a separate telemetry API. Add a unified cluster health view, service inspection, telemetry references, and provisioned reference dashboards. Log, metric, and trace retrieval is owned by HELIOS-261.
 
 ### Acceptance criteria
 
 - [ ] Cluster status distinguishes desired state, observed provider state, workload health, worker availability, and observability-component health.
 - [ ] Status remains useful when a telemetry backend is unavailable and reports that degradation explicitly.
 - [ ] Users can inspect a service and its instances, health, deployment metadata, and available telemetry.
+- [ ] CLI commands do not require users to contact Docker hosts directly.
+- [ ] Grafana data sources and reference infrastructure, workload, and collector dashboards are provisioned repeatably.
+- [ ] Dashboard reconciliation preserves user modifications through a documented ownership or copy-on-write policy.
+
+---
+
+## HELIOS-261: Query logs, metrics, and traces through the CLI
+
+**Priority:** P1  
+**Issue type:** Feature
+**Type:** CLI / Telemetry query
+
+### Current gap
+
+The operational views expose health and telemetry references, but there is no unified user-facing retrieval path for service logs, metrics, or traces across configured backends.
+
+### Acceptance criteria
+
 - [ ] `helios logs <service>` supports instance and time filters plus follow/streaming mode where the backend supports it.
 - [ ] Log and telemetry query output supports readable and structured formats and reports backend errors clearly.
 - [ ] Metrics and traces can be queried by service and time range with their source identified.
 - [ ] Backend-specific query languages remain available through explicit native interfaces rather than being poorly reimplemented.
-- [ ] CLI commands do not require users to contact Docker hosts directly.
-- [ ] Grafana data sources and reference infrastructure, workload, and collector dashboards are provisioned repeatably.
-- [ ] Dashboard reconciliation preserves user modifications through a documented ownership or copy-on-write policy.
+- [ ] Query credentials and responses follow the secret-redaction rules and do not expose backend credentials.
+- [ ] CLI commands do not require users to contact Docker hosts or backend storage directly.
 
 ---
 
@@ -989,6 +1279,7 @@ No test proves that a user can deploy a workload and inspect real telemetry thro
 - [ ] Collector/backend failure is surfaced without stopping the workload.
 - [ ] Disabling a telemetry signal updates routing without deleting unrelated workloads.
 - [ ] Destroying the cluster removes only Helios-managed observability resources and preserves configured external data.
+- [ ] Secret values are absent from collected logs, metrics, traces, backend configuration, and CLI query output.
 - [ ] The test cleans up containers, volumes, networks, and temporary state and runs repeatably in the integration environment.
 
 ---
@@ -1000,15 +1291,15 @@ The previous backlog’s major implementation themes map to this iteration as fo
 | Previous theme | Current disposition |
 |---|---|
 | Desired/observed/operation/resource models | Retained as building blocks; correctness and persistence gaps are covered by HELIOS-202, 204, 205, 211, and 220 |
-| Raft operation persistence, idempotency, serialization, fencing | Requires production integration through HELIOS-210–214 |
+| Raft operation persistence, idempotency, serialization, fencing | Requires production integration through HELIOS-210–214, 255, and 256 |
 | Constructs, graph, provider registry, translation | Requires identity, execution, and edge-case remediation through HELIOS-202, 203, 206, and 230 |
-| Planning, execution, destruction, drift, reconciliation | Reopened through HELIOS-203–207 and HELIOS-222 |
-| Leader recovery, worker coordination, retry policy | Reopened through HELIOS-212–214 |
+| Planning, execution, destruction, drift, reconciliation | Reopened through HELIOS-203–207, 222, and 269 |
+| Leader recovery, worker coordination, retry policy | Reopened through HELIOS-212–214, 255, and 256 |
 | Service expansion and graph visualization | Reopened through HELIOS-206 and HELIOS-230 |
-| Operation/convergence APIs and telemetry | Must be revalidated after durable coordination and reconciliation are wired; release verification is HELIOS-231 |
-| Test fixtures and distributed failure tests | Existing fixtures are reusable, but the required production-boundary and real-FSM coverage is HELIOS-231 |
+| Operation/convergence APIs and telemetry | Must be revalidated after durable coordination and reconciliation are wired; release verification is HELIOS-231 and HELIOS-257–258 |
+| Test fixtures and distributed failure tests | Existing fixtures are reusable, but the required production-boundary and real-FSM coverage is HELIOS-231 and HELIOS-257–258 |
 | Consul migration | Reopened through HELIOS-224 |
-| Observability roadmap (OBS/OPS/CFG) | Folded into HELIOS-240–248 after correcting its dependency on the real provider, desired-state, operation, and reconciliation paths |
+| Observability roadmap (OBS/OPS/CFG) | Folded into HELIOS-240–248 and the collector/logging/query splits HELIOS-259–261 after correcting its dependency on the real provider, desired-state, operation, and reconciliation paths |
 
 ---
 
@@ -1022,9 +1313,14 @@ The previous backlog’s major implementation themes map to this iteration as fo
 - Exactly-once execution of arbitrary external infrastructure side effects.
 - Multi-cloud constructs spanning several providers.
 - General-purpose workflow execution or remote provider execution.
-- AI-assisted diagnostics or remediation.
+- AI-assisted diagnostics or remediation. The read-only AI workflow in `docs/requirements.md` remains a later product track, not part of this backlog batch.
+- Wiring the TUI to live cluster state and management operations; it remains a separate product track after the CLI/API surface is stable.
 - Automatic instrumentation of arbitrary application runtimes; applications use standard OpenTelemetry instrumentation.
 - A proprietary telemetry storage or query engine.
+- Docker Compose/Kubernetes parity expansions beyond the explicit stories in this batch. The parity lists in `docs/known-issues.md` remain a deferred roadmap, not unowned bug work.
+- Rolling-update orchestration (`maxSurge`/`maxUnavailable`-style policies) and one-command rollback; current behavior is replacement/recreate only.
+- Multi-instance `replicas` scheduling; the field remains modeled but runtime execution creates one resource instance per desired resource.
+- AWS default registration and provider-name-based dispatch; AWS remains explicitly configured/opt-in until that design is implemented.
 
 ---
 

@@ -83,8 +83,8 @@ When the CLI sends an `ApplyPlanRequest`:
 
 1. **Leader receives** the message via `Receive()` → `handleApplyPlan()`.
 2. **requireLeader()** checks `raft.State() == raft.Leader`. Rejects if not leader.
-3. **Validate the caller's snapshot** — the CLI evaluates the manifest once and sends the serialized `DesiredState`, desired revision, and SHA-256 snapshot digest. The same values are sent to `PlanUpdateRequest`, so plan and apply share one immutable snapshot and CLI variable overrides are preserved. Legacy requests without a snapshot still read `manifest_path`.
-4. **Plan before persisting** — validate snapshot structure/revision/digest, expand and provider-validate the desired resources, then compute the plan. Validation or planning failures return `OperationResponse.error` without writing desired state.
+3. **Validate the caller's snapshot** — the CLI evaluates the manifest once and sends the serialized `DesiredState`, desired revision, and SHA-256 snapshot digest. The same values are sent to `PlanUpdateRequest`, so plan and apply share one immutable snapshot and CLI variable overrides are preserved. Legacy requests without a snapshot still read `manifest_path`. The snapshot's cluster name and deterministic cluster ID must match the receiving leader's configured cluster; a snapshot for another cluster is rejected before planning or persistence.
+4. **Plan before persisting** — validate snapshot structure/revision/digest/cluster identity, expand and provider-validate the desired resources, then compute the plan. Validation or planning failures return `OperationResponse.error` without writing desired state.
 5. **Acquire write lock** (`l.mtx.Lock()`) in `PlanUpdate`/`ApplyPlan`; persist the validated desired state.
 6. **Apply plan** via `CoreService.ApplyPlan()` — iterates plan levels in topological order:
    - `OpCreate` → create container, start it, register with Consul.
@@ -94,7 +94,7 @@ When the CLI sends an `ApplyPlanRequest`:
 7. **Rebuild graph** from the desired config, merge node IDs and statuses from the applied nodes.
 8. **Release lock**, respond to CLI.
 
-Planning failures are returned in `PlanUpdateResponse.error` (not `summary`); the CLI exits non-zero and only prints “No changes” after a successful plan with no mutating actions.
+Planning failures are returned in `PlanUpdateResponse.error` (not `summary`); the CLI exits non-zero and only prints “No changes” after a successful plan with no mutating actions. `PlanUpdateResponse.snapshot_sha256` is empty when no snapshot bytes were supplied (legacy manifest-only plan), and echoes the digest only for caller-supplied snapshots.
 
 ### 2.5 Teardown flow
 
@@ -299,7 +299,7 @@ The in-memory graph is authoritative during operation, but Consul KV is what sur
 
 ### 7.5 Manifest snapshot binding
 
-`handleApplyPlan()` still supports a filesystem path for legacy callers, but the production CLI path sends a serialized `DesiredState` snapshot in both plan and apply requests. The desired revision and a SHA-256 digest of the exact snapshot bytes bind the two requests together, so a file changing between plan and apply cannot alter the applied config and CLI variable overrides are not lost. The leader validates the snapshot before planning/persisting, but this is not yet a server-side plan cache: apply recomputes the plan against current resource state using the bound snapshot.
+`handleApplyPlan()` still supports a filesystem path for legacy callers, but the production CLI path sends a serialized `DesiredState` snapshot in both plan and apply requests. The desired revision and a SHA-256 digest of the exact snapshot bytes bind the two requests together, so a file changing between plan and apply cannot alter the applied config and CLI variable overrides are not lost. The leader validates the snapshot before planning/persisting, but this is not yet a server-side plan cache: apply recomputes the plan against current resource state using the bound snapshot. `PlanUpdateResponse.snapshot_sha256` is empty for legacy manifest-only requests (no snapshot bytes were supplied); it is populated only when the caller sent a snapshot. Successful `OperationResponse` values echo the applied `desired_revision` and `snapshot_sha256`, and the CLI validates them when present; responses from older leaders without the fields are still accepted.
 
 ### 7.6 Health monitor assumes healthy on query failure
 
