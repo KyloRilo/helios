@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
-	"github.com/KyloRilo/helios/pkg/infra"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
@@ -125,6 +125,13 @@ func (p *Provider) Capabilities() []infra.ResourceCapability {
 		caps[i] = infra.DefaultCapabilities(rt)
 	}
 	return caps
+}
+
+// StartsOnCreate reports that RunInstances already launches EC2 instances.
+// Calling StartInstances immediately afterwards fails while the instance is
+// pending or running.
+func (p *Provider) StartsOnCreate(rt compute.ResourceType) bool {
+	return rt == compute.ResInstance
 }
 
 func (p *Provider) Create(ctx context.Context, node *compute.Node) (string, error) {

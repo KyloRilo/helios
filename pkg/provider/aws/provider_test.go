@@ -19,14 +19,15 @@ import (
 // --- Mock EC2 ---
 
 type mockEC2 struct {
-	vpcID    string
-	subnetID string
-	sgID     string
-	rtID     string
-	instID   string
-	volID    string
-	eniID    string
-	createErr error
+	vpcID               string
+	subnetID            string
+	sgID                string
+	rtID                string
+	instID              string
+	volID               string
+	eniID               string
+	createErr           error
+	startInstancesCalls int
 }
 
 func (m *mockEC2) CreateVpc(_ context.Context, _ *ec2.CreateVpcInput, _ ...func(*ec2.Options)) (*ec2.CreateVpcOutput, error) {
@@ -94,6 +95,7 @@ func (m *mockEC2) TerminateInstances(context.Context, *ec2.TerminateInstancesInp
 	return &ec2.TerminateInstancesOutput{}, nil
 }
 func (m *mockEC2) StartInstances(context.Context, *ec2.StartInstancesInput, ...func(*ec2.Options)) (*ec2.StartInstancesOutput, error) {
+	m.startInstancesCalls++
 	return &ec2.StartInstancesOutput{}, nil
 }
 func (m *mockEC2) StopInstances(context.Context, *ec2.StopInstancesInput, ...func(*ec2.Options)) (*ec2.StopInstancesOutput, error) {
@@ -356,6 +358,16 @@ func TestProvider_CreateInstance(t *testing.T) {
 	}
 }
 
+func TestProvider_CreateStartedInstance(t *testing.T) {
+	p := testProvider()
+	if !p.StartsOnCreate(compute.ResInstance) {
+		t.Fatal("EC2 instances are launched by RunInstances and must be create-started")
+	}
+	if p.StartsOnCreate(compute.ResVPC) {
+		t.Fatal("VPCs must not report create-started behavior")
+	}
+}
+
 func TestProvider_StartStopInstance(t *testing.T) {
 	p := testProvider()
 	node := compute.NewNode(
@@ -489,8 +501,8 @@ func TestProvider_TranslateVPC(t *testing.T) {
 		Provider:     "aws",
 		ResourceType: compute.ResVPC,
 		Properties: map[string]any{
-			"cidr_block":          "10.0.0.0/16",
-			"enable_dns_support":  true,
+			"cidr_block":         "10.0.0.0/16",
+			"enable_dns_support": true,
 		},
 	}
 

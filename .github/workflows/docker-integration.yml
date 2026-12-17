@@ -1,0 +1,23 @@
+name: Docker integration
+
+on:
+  schedule:
+    # Nightly at 06:00 UTC; scheduled workflows run on the default branch.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docker-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: ./.github/actions/setup-go
+
+      - name: Docker integration tests
+        run: make integration

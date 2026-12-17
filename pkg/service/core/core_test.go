@@ -55,6 +55,27 @@ func buildRegistry(tp *testProvider) *infra.Registry {
 	return reg
 }
 
+type createStartedProvider struct {
+	*infra.FakeProvider
+	resourceType compute.ResourceType
+	startCalls   int
+}
+
+func (p *createStartedProvider) Name() string { return "aws" }
+func (p *createStartedProvider) SupportedTypes() []compute.ResourceType {
+	return []compute.ResourceType{p.resourceType}
+}
+func (p *createStartedProvider) Supports(rt compute.ResourceType) bool {
+	return rt == p.resourceType
+}
+func (p *createStartedProvider) StartsOnCreate(rt compute.ResourceType) bool {
+	return rt == p.resourceType
+}
+func (p *createStartedProvider) Start(ctx context.Context, node *compute.Node) error {
+	p.startCalls++
+	return p.FakeProvider.Start(ctx, node)
+}
+
 func genClusterConfig() *model.HCluster {
 	return &model.HCluster{
 		Name: "test-cluster",
@@ -597,6 +618,56 @@ func TestCreateCluster_PreservesServiceConfig(t *testing.T) {
 	}
 	if err := svc.StartCluster(t.Context()); err != nil {
 		t.Fatalf("start after expansion: %v", err)
+	}
+}
+
+func TestStartCluster_MissingProviderIsNotSkipped(t *testing.T) {
+	svc := NewCoreService(t.Context(), CoreArgs{
+		Conf:     genClusterConfig(),
+		Registry: infra.NewRegistry(),
+	})
+	rs := model.NewResourceState(model.ResourceID{Cluster: "test-cluster", Name: "api"}, "missing", compute.ResInstance, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "i-123"
+	svc.SetResourceState(&model.ClusterResourceState{
+		ClusterName: "test-cluster",
+		Resources:   []model.ResourceState{*rs},
+	})
+
+	if err := svc.StartCluster(t.Context()); err == nil {
+		t.Fatal("expected missing provider to fail StartCluster")
+	}
+}
+
+func TestStartCluster_SkipsCreateStartedResources(t *testing.T) {
+	tp := &createStartedProvider{
+		FakeProvider: infra.NewFakeProvider("aws"),
+		resourceType: compute.ResInstance,
+	}
+	reg := infra.NewRegistry()
+	if err := reg.Register(tp); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewCoreService(t.Context(), CoreArgs{
+		Conf: &model.HCluster{
+			Name:     "aws-cluster",
+			Services: []model.HService{{Name: "web", Image: "ami-123"}},
+		},
+		Registry: reg,
+	})
+	rs := model.NewResourceState(model.ResourceID{Cluster: "aws-cluster", Name: "web"}, "aws", compute.ResInstance, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "i-123"
+	svc.SetResourceState(&model.ClusterResourceState{
+		ClusterName: "aws-cluster",
+		Resources:   []model.ResourceState{*rs},
+	})
+
+	if err := svc.StartCluster(t.Context()); err != nil {
+		t.Fatalf("StartCluster: %v", err)
+	}
+	if tp.startCalls != 0 {
+		t.Fatalf("create-started instance should not be started again, got %d calls", tp.startCalls)
 	}
 }
 

@@ -516,10 +516,10 @@ func TestConcurrent_ResumeAfterPartialFailure(t *testing.T) {
 
 func TestInvariant_OperationStateMachineEnforced(t *testing.T) {
 	tests := []struct {
-		name     string
-		from     model.OpStatus
-		to       model.OpStatus
-		wantErr  bool
+		name    string
+		from    model.OpStatus
+		to      model.OpStatus
+		wantErr bool
 	}{
 		{"pending→accepted", model.OpPending, model.OpAccepted, false},
 		{"pending→rejected", model.OpPending, model.OpRejected, false},

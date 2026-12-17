@@ -11,9 +11,9 @@ import (
 )
 
 type observeProvider struct {
-	name       string
-	types      []compute.ResourceType
-	inspectFn  func(ctx context.Context, n *compute.Node) (*model.ObservedResource, error)
+	name      string
+	types     []compute.ResourceType
+	inspectFn func(ctx context.Context, n *compute.Node) (*model.ObservedResource, error)
 }
 
 func (p *observeProvider) Name() string                           { return p.name }
@@ -125,6 +125,8 @@ func TestObserver_MixedResults(t *testing.T) {
 			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "missing"}, "docker", compute.ResContainer, "rev1"),
 		},
 	}
+	crs.Resources[0].ProviderID = "web-id"
+	crs.Resources[1].ProviderID = "missing-id"
 
 	result := obs.Observe(context.Background(), crs)
 
@@ -165,6 +167,8 @@ func TestObserver_ProviderError_RecordsUnknown(t *testing.T) {
 			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "flaky"}, "docker", compute.ResContainer, "rev1"),
 		},
 	}
+	crs.Resources[0].ProviderID = "web-id"
+	crs.Resources[1].ProviderID = "flaky-id"
 
 	result := obs.Observe(context.Background(), crs)
 
@@ -211,6 +215,7 @@ func TestObserver_SkipsTerminalResources(t *testing.T) {
 			},
 		},
 	}
+	crs.Resources[0].ProviderID = "alive-id"
 
 	result := obs.Observe(context.Background(), crs)
 
@@ -219,6 +224,60 @@ func TestObserver_SkipsTerminalResources(t *testing.T) {
 	}
 	if len(result.Observed.Resources) != 1 {
 		t.Errorf("expected 1 observed resource, got %d", len(result.Observed.Resources))
+	}
+}
+
+func TestObserver_PendingWithoutProviderIDIsNotInspected(t *testing.T) {
+	inspectCalls := 0
+	prov := &observeProvider{
+		name:  "aws",
+		types: []compute.ResourceType{compute.ResInstance},
+		inspectFn: func(_ context.Context, n *compute.Node) (*model.ObservedResource, error) {
+			inspectCalls++
+			return nil, fmt.Errorf("must not inspect an empty provider ID")
+		},
+	}
+	observer := NewClusterObserver(newObserverRC(prov))
+	state := &model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "aws", compute.ResInstance, "rev1"),
+		},
+	}
+
+	result := observer.Observe(context.Background(), state)
+	if inspectCalls != 0 {
+		t.Fatalf("expected no provider inspection for pending resource, got %d", inspectCalls)
+	}
+	if len(result.Errors) != 0 {
+		t.Fatalf("pending resource should not produce observation errors: %v", result.Errors)
+	}
+	obs := result.Observed.ResourceByName("web")
+	if obs == nil || obs.Status != model.ObsNotFound {
+		t.Fatalf("pending resource should be observed as missing, got %#v", obs)
+	}
+}
+
+func TestObserver_PendingWithMissingProviderIsUnknown(t *testing.T) {
+	prov := &observeProvider{
+		name:  "aws",
+		types: []compute.ResourceType{compute.ResInstance},
+	}
+	observer := NewClusterObserver(newObserverRC(prov))
+	state := &model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "missing", compute.ResVPC, "rev1"),
+		},
+	}
+
+	result := observer.Observe(context.Background(), state)
+	if len(result.Errors) != 1 {
+		t.Fatalf("expected missing provider to be an observation error, got %v", result.Errors)
+	}
+	obs := result.Observed.ResourceByName("web")
+	if obs == nil || obs.Status != model.ObsUnknown {
+		t.Fatalf("missing provider must not be treated as not found, got %#v", obs)
 	}
 }
 
@@ -238,6 +297,7 @@ func TestObserver_ObserveAndUpdate(t *testing.T) {
 	obs := NewClusterObserver(rc)
 
 	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1")
+	rs.ProviderID = "old-id"
 	crs := &model.ClusterResourceState{
 		ClusterName: "prod",
 		Resources:   []model.ResourceState{*rs},
@@ -279,6 +339,7 @@ func TestObserver_RefreshCluster_CorrelatesDesired(t *testing.T) {
 			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1"),
 		},
 	}
+	crs.Resources[0].ProviderID = "web-id"
 
 	desired := &model.DesiredState{
 		ClusterName: "prod",
@@ -332,6 +393,8 @@ func TestObserver_MultiProvider(t *testing.T) {
 			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "main-vpc"}, "aws", compute.ResVPC, "rev1"),
 		},
 	}
+	crs.Resources[0].ProviderID = "web-id"
+	crs.Resources[1].ProviderID = "vpc-id"
 
 	result := obs.Observe(context.Background(), crs)
 
@@ -375,6 +438,7 @@ func TestObserver_Timeout(t *testing.T) {
 			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "slow"}, "docker", compute.ResContainer, "rev1"),
 		},
 	}
+	crs.Resources[0].ProviderID = "slow-id"
 
 	result := obs.Observe(context.Background(), crs)
 
@@ -410,6 +474,7 @@ func TestObserver_ReadOnly(t *testing.T) {
 			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1"),
 		},
 	}
+	crs.Resources[0].ProviderID = "web-id"
 
 	obs.Observe(context.Background(), crs)
 

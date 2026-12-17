@@ -2,9 +2,10 @@ package infra
 
 import (
 	"context"
+	"fmt"
 
-	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
 )
 
 // Operation represents a lifecycle operation on a resource.
@@ -87,6 +88,31 @@ type Provider interface {
 
 	// List returns all resources of a given type known to the provider.
 	List(ctx context.Context, rt compute.ResourceType) ([]*compute.Node, error)
+}
+
+// CreateStartBehavior is an optional interface for providers whose Create
+// operation already starts a resource, making a separate Start call invalid.
+type CreateStartBehavior interface {
+	StartsOnCreate(resourceType compute.ResourceType) bool
+}
+
+// RequiresStartAfterCreate reports whether a resource needs a separate Start
+// call after Create. It defaults to true for startable resources unless the
+// provider implements CreateStartBehavior and opts out. A missing provider is
+// an error, never a reason to skip the start.
+func RequiresStartAfterCreate(registry *Registry, rt compute.ResourceType) (bool, error) {
+	if !rt.IsStartable() {
+		return false, nil
+	}
+	if registry == nil {
+		return false, fmt.Errorf("no provider registry configured for resource type %q", rt)
+	}
+	provider, err := registry.ForType(rt)
+	if err != nil {
+		return false, err
+	}
+	behavior, ok := provider.(CreateStartBehavior)
+	return !ok || !behavior.StartsOnCreate(rt), nil
 }
 
 // Builder is an optional interface for providers that support image/artifact builds.

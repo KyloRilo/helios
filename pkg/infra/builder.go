@@ -168,12 +168,12 @@ func (c ContainerConfig) ToNode() *compute.Node {
 // InfraResourceConfig is typed configuration for non-container infrastructure
 // resources (VPCs, subnets, security groups, instances, etc.).
 type InfraResourceConfig struct {
-	Name         string
-	Type         compute.ResourceType
-	Properties   map[string]any
-	DependsOn    []string
-	Image        string // for instances
-	Labels       map[string]string
+	Name       string
+	Type       compute.ResourceType
+	Properties map[string]any
+	DependsOn  []string
+	Image      string // for instances
+	Labels     map[string]string
 }
 
 // DefaultType is ResVPC if unset.

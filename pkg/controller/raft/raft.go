@@ -13,10 +13,10 @@ import (
 )
 
 type RaftService struct {
-	mtx   sync.Mutex
-	conf  raft.Server
-	raft  *raft.Raft
-	fsm   *OperationFSM
+	mtx  sync.Mutex
+	conf raft.Server
+	raft *raft.Raft
+	fsm  *OperationFSM
 }
 
 func (m *RaftService) IsLeader() bool {

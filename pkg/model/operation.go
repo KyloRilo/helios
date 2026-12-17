@@ -215,15 +215,15 @@ func ValidTaskTransition(from, to TaskStatus) bool {
 
 // Task represents a unit of work within an operation.
 type Task struct {
-	ID             string     `json:"id"`
-	OperationID    string     `json:"operation_id"`
-	ResourceName   string     `json:"resource_name"`
-	Action         string     `json:"action"`
-	FencingToken   uint64     `json:"fencing_token,omitempty"`
-	Status         TaskStatus `json:"status"`
-	Error          string     `json:"error,omitempty"`
-	ProviderID     string     `json:"provider_id,omitempty"`
-	Attempts       int        `json:"attempts"`
+	ID           string     `json:"id"`
+	OperationID  string     `json:"operation_id"`
+	ResourceName string     `json:"resource_name"`
+	Action       string     `json:"action"`
+	FencingToken uint64     `json:"fencing_token,omitempty"`
+	Status       TaskStatus `json:"status"`
+	Error        string     `json:"error,omitempty"`
+	ProviderID   string     `json:"provider_id,omitempty"`
+	Attempts     int        `json:"attempts"`
 
 	CreatedAt    time.Time  `json:"created_at"`
 	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
@@ -236,13 +236,13 @@ type Task struct {
 func NewTask(operationID, resourceName, action string) *Task {
 	now := time.Now().UTC()
 	return &Task{
-		ID:          uuid.New().String(),
-		OperationID: operationID,
+		ID:           uuid.New().String(),
+		OperationID:  operationID,
 		ResourceName: resourceName,
-		Action:      action,
-		Status:      TaskPending,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		Action:       action,
+		Status:       TaskPending,
+		CreatedAt:    now,
+		UpdatedAt:    now,
 	}
 }
 
