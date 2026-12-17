@@ -184,9 +184,9 @@ coreSvc := core.NewCoreService(ctx, core.CoreArgs{
 
 `aws.Config` accepts `Region`, `AccessKeyID`, `SecretAccessKey`, `SessionToken`, `EndpointURL`, and `InsecureSkipVerify`. Region defaults to `us-east-1` when omitted. The credential behavior is:
 
-- Leave both `AccessKeyID` and `SecretAccessKey` empty to use the AWS SDK v2 default credential chain (environment, shared configuration, web identity, or instance/task role, depending on the runtime).
-- Set `AccessKeyID` and `SecretAccessKey` together to use static credentials. `SessionToken` is optional and intended for temporary credentials.
-- Setting only one of `AccessKeyID` or `SecretAccessKey`, or supplying a session token without both static fields, is not a supported credential mode; the provider forwards those values to the SDK rather than validating them.
+- Leave `AccessKeyID` empty to use the AWS SDK v2 default credential chain (environment, shared configuration, web identity, or instance/task role, depending on the runtime). In this case `SecretAccessKey` and `SessionToken` are ignored, even if set; the provider does not install static credentials or report an error.
+- Set `AccessKeyID` and `SecretAccessKey` together to use static credentials. `SessionToken` is optional and intended for temporary credentials. When `AccessKeyID` is non-empty, all three values are forwarded to the SDK's static credentials provider as-is.
+- Partial credentials are not validated and can silently select an unintended mode: `AccessKeyID` without `SecretAccessKey` uses static credentials with an empty secret, while `SecretAccessKey` or `SessionToken` without `AccessKeyID` is ignored and the default credential chain remains active. Set both static fields explicitly, and check that `AWS_ACCESS_KEY_ID` is actually populated when credentials appear to be ignored.
 
 Do not place credentials in manifests, documentation, source, state, or logs—pass them through environment or workload identity. The example reads environment variables directly; `HELIOS_AWS_ENDPOINT_URL` is an example-specific variable, not a name interpreted by the provider.
 
