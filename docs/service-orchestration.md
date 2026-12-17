@@ -25,6 +25,8 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 | `StopCluster` | Reverse | Stops nodes in reverse dependency order |
 | `TeardownCluster` | Reverse | Removes nodes in reverse dependency order, then removes the network |
 
+**Durable state:** Core accepts optional `model.DesiredStateStore` and `model.ResourceStateStore` (or a combined `StateStore`) through `CoreArgs`. CLI and leader composition roots wire the production `ConsulStateStore` whenever Consul is available. Create, apply, start, stop, wait-for-exit, health recovery, and teardown persist resource state; create/apply also persist the desired snapshot. Failed lifecycle operations still save the state captured before returning the error. Teardown persists final resource state, then removes the resource key and the desired current/revision tree.
+
 **Graph generation:** `GenGraph` converts `[]HService` into `[]*compute.Node` via the `NodeFromService` helper (exported, which uses functional options), builds a DAG topology from `depends_on`, and wraps it in a `ClusterGraph`.
 
 **Partial failure:** `CreateCluster` always sets the graph even when some nodes fail, so callers can inspect node statuses and persist state. All lifecycle methods collect failures rather than short-circuiting.
@@ -40,7 +42,7 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 
 After applying, `ApplyPlan` rebuilds the cluster graph from the desired state's services and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config (`HCluster`) is derived from the desired state for backward compatibility with `findService` and service registration.
 
-**CLI integration:** `helios apply <manifest>` loads the desired manifest, diffs against the persisted state, prints the plan, then applies it. State is persisted after apply via the `StateStore` interface.
+**CLI integration:** `helios apply <manifest>` loads the desired manifest, diffs against the persisted state, prints the plan, then applies it. The leader persists the desired snapshot before planning and Core persists desired/resource state after apply. State-store failures are returned to the caller instead of being logged and ignored.
 
 **Service registration:** CoreService defines a `ServiceRegistrar` interface with `RegisterService(ServiceRegistration)` and `DeregisterService(serviceID)` methods using its own domain types (`ServiceRegistration`, `ServiceHealthcheck`). When a registrar is set via `SetRegistrar`, lifecycle operations automatically register/deregister nodes with the service discovery layer:
 
@@ -81,13 +83,13 @@ If unhealthy:
 2. Acquire the graph mutex (if configured) to prevent concurrent mutations with LeaderService operations.
 3. Deregister from service discovery, stop and remove the old container.
 4. Retry loop (up to 3 attempts): rebuild a replacement from the service config (`NodeFromService`), create, start, and register. On partial failure (e.g. create succeeds but start fails), clean up the partial container before retrying.
-5. Update the original node's ID and status in the graph.
-6. Persist the new node state to Consul KV via `StatePersister` (if configured), so a leader restart loads correct container IDs.
-7. On total failure (all retries exhausted), set the node status to `Error`.
+5. Update the original resource's provider ID and status.
+6. Persist the complete resource state through Core's production resource store and the new node state via `StatePersister` (if configured), so a leader restart loads correct provider IDs. Persistence failures are returned from the check/restart path.
+7. On total failure (all retries exhausted), set the resource status to `Failed` and persist it.
 
 **Circuit breaker:** `ResetRestarts(name)` clears the restart record for a node after manual intervention.
 
-The monitor only runs on the elected leader (started in `LeaderService.SpinUp`, stopped in `SpinDown`). `SpinUp` wires `WithLeaderCheck(leaderService)`, `WithGraphMutex(leaderService.mtx)`, and `WithStatePersister(consulNodePersister)`. Default interval is 30 seconds.
+The monitor only runs on the elected leader (started in `LeaderService.SpinUp`, stopped in `SpinDown`). `SpinUp` wires `WithLeaderCheck(leaderService)`, `WithGraphMutex(leaderService.mtx)`, Core's `ConsulStateStore`, and `WithStatePersister(consulNodePersister)`. Default interval is 30 seconds.
 
 ---
 
@@ -122,7 +124,7 @@ The composition point for a leader node. Embeds `CoreService` and gates all clus
 7. **Init Proto.Actor** cluster so the ephemeral leader can coordinate with the worker
 8. **Create worker** from the shared `helios:local` image (no build needed), mount project directory, wait for it to join the actor cluster
 9. **Create all leaders** from the shared `helios:local` image (build blocks cleared, image set directly)
-10. **Migrate state** from `FileStateStore` → `ConsulStateStore` via `MigrateState`
+10. **Migrate state** from `FileStateStore` → `ConsulStateStore` via `MigrateState`, save the final legacy cluster/node metadata, desired snapshot, and complete resource state, and only then release the bootstrap lock. Migration and persistence errors abort bootstrap instead of being logged and ignored.
 11. **Release bootstrap lock** via `ReleaseBootstrapLock`, shutdown actor cluster, return
 
 After `Bootstrap()` returns, the ephemeral leader process exits. The real leaders, which have been polling the bootstrap lock via `WaitAndOrganize`, detect the release and proceed to Raft self-organization (see below).
