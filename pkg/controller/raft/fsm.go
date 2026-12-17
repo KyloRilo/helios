@@ -129,8 +129,8 @@ func (f *OperationFSM) applyCreateOperation(data json.RawMessage) interface{} {
 		return fmt.Errorf("unmarshal create_operation: %w", err)
 	}
 	op := p.Operation
-	if op.ID == "" {
-		return fmt.Errorf("create_operation: operation ID is required")
+	if err := validateOperationState(&op); err != nil {
+		return fmt.Errorf("create_operation: %w", err)
 	}
 
 	if op.IdempotencyKey != "" {
@@ -213,6 +213,9 @@ func (f *OperationFSM) applySetActiveOp(data json.RawMessage) interface{} {
 	var p SetActiveOpPayload
 	if err := json.Unmarshal(data, &p); err != nil {
 		return fmt.Errorf("unmarshal set_active_op: %w", err)
+	}
+	if err := validateActiveOp(p.ClusterName, p.OperationID); err != nil {
+		return fmt.Errorf("set_active_op: %w", err)
 	}
 	current := f.activeOps[p.ClusterName]
 	if current != nil && current.FencingToken >= p.FencingToken {
@@ -297,11 +300,8 @@ func (f *OperationFSM) Restore(r io.ReadCloser) error {
 
 	activeOps := make(map[string]*ActiveOp, len(snap.ActiveOps))
 	for clusterName, active := range snap.ActiveOps {
-		if clusterName == "" {
-			return fmt.Errorf("OperationFSM.Restore: active op has empty cluster name")
-		}
-		if active.OperationID == "" {
-			return fmt.Errorf("OperationFSM.Restore: active op for cluster %q has empty operation ID", clusterName)
+		if err := validateActiveOp(clusterName, active.OperationID); err != nil {
+			return fmt.Errorf("OperationFSM.Restore: %w", err)
 		}
 		clone := active
 		activeOps[clusterName] = &clone
@@ -323,7 +323,14 @@ func validateSnapshotOperation(key string, op *model.Operation) error {
 	if key != op.ID {
 		return fmt.Errorf("operation map key %q does not match operation ID %q", key, op.ID)
 	}
-	if op.SchemaVersion > 1 {
+	return validateOperationState(op)
+}
+
+func validateOperationState(op *model.Operation) error {
+	if op.ID == "" {
+		return fmt.Errorf("operation has empty ID")
+	}
+	if op.SchemaVersion > fsmSchemaVersion {
 		return fmt.Errorf("operation %q has unsupported schema version %d", op.ID, op.SchemaVersion)
 	}
 	if !validOpStatus(op.Status) {
@@ -345,6 +352,16 @@ func validateSnapshotOperation(key string, op *model.Operation) error {
 		if !validTaskStatus(task.Status) {
 			return fmt.Errorf("task %q has invalid status %q", task.ID, task.Status)
 		}
+	}
+	return nil
+}
+
+func validateActiveOp(clusterName, operationID string) error {
+	if clusterName == "" {
+		return fmt.Errorf("active op has empty cluster name")
+	}
+	if operationID == "" {
+		return fmt.Errorf("active op for cluster %q has empty operation ID", clusterName)
 	}
 	return nil
 }

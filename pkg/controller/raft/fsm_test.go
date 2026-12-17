@@ -1010,6 +1010,165 @@ func TestFSM_Restore_RestoresValidSnapshot(t *testing.T) {
 	}
 }
 
+func TestFSM_CreateOperation_RejectsInvalidOperationState(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(op *model.Operation)
+	}{
+		{
+			name: "empty operation ID",
+			mutate: func(op *model.Operation) {
+				op.ID = ""
+			},
+		},
+		{
+			name: "unsupported schema version",
+			mutate: func(op *model.Operation) {
+				op.SchemaVersion = fsmSchemaVersion + 1
+			},
+		},
+		{
+			name: "invalid operation status",
+			mutate: func(op *model.Operation) {
+				op.Status = model.OpStatus("bogus")
+			},
+		},
+		{
+			name: "empty task ID",
+			mutate: func(op *model.Operation) {
+				op.Tasks[0].ID = ""
+			},
+		},
+		{
+			name: "duplicate task IDs",
+			mutate: func(op *model.Operation) {
+				op.Tasks[1].ID = op.Tasks[0].ID
+			},
+		},
+		{
+			name: "task belongs to another operation",
+			mutate: func(op *model.Operation) {
+				op.Tasks[0].OperationID = "another-op"
+			},
+		},
+		{
+			name: "invalid task status",
+			mutate: func(op *model.Operation) {
+				op.Tasks[0].Status = model.TaskStatus("bogus")
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fsm := NewOperationFSM()
+			op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+			op.AddTasks(
+				model.NewTask("", "web", "create"),
+				model.NewTask("", "db", "create"),
+			)
+			tt.mutate(op)
+
+			resp := applyCmd(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+			if _, ok := resp.(error); !ok {
+				t.Fatalf("expected error, got %T: %v", resp, resp)
+			}
+			if ops := fsm.ListOperations("prod"); len(ops) != 0 {
+				t.Fatalf("invalid operation was admitted: %#v", ops)
+			}
+			if got := fsm.GetOperationByIdempotencyKey(op.IdempotencyKey); got != nil {
+				t.Fatalf("invalid operation populated idempotency index: %#v", got)
+			}
+		})
+	}
+}
+
+func TestFSM_SetActiveOp_RejectsMissingIdentity(t *testing.T) {
+	fsm := NewOperationFSM()
+	mustApply(t, fsm, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: "op-1", FencingToken: 1,
+	}))
+
+	if resp := applyCmd(t, fsm, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "", OperationID: "op-2", FencingToken: 2,
+	})); resp == nil {
+		t.Fatal("expected empty cluster name error")
+	}
+	if resp := applyCmd(t, fsm, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: "", FencingToken: 2,
+	})); resp == nil {
+		t.Fatal("expected empty operation ID error")
+	}
+
+	active := fsm.GetActiveOp("prod")
+	if active == nil || active.OperationID != "op-1" || active.FencingToken != 1 {
+		t.Fatalf("invalid set_active_op mutated active operation: %#v", active)
+	}
+}
+
+func TestFSM_CommandAdmission_SnapshotRestoreRoundTrip(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(
+		model.NewTask("", "web", "create"),
+		model.NewTask("", "db", "create"),
+	)
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID, Status: model.OpAccepted,
+	}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateTask, UpdateTaskPayload{
+		OperationID: op.ID, TaskID: op.Tasks[0].ID, Status: model.TaskDispatched,
+	}))
+	mustApply(t, fsm, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: 7,
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+
+	restored := NewOperationFSM()
+	if err := restored.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	got := restored.GetOperation(op.ID)
+	if got == nil {
+		t.Fatal("operation not found after restore")
+	}
+	if got.Status != model.OpAccepted {
+		t.Errorf("operation status: got %s", got.Status)
+	}
+	if len(got.Tasks) != 2 {
+		t.Fatalf("tasks: got %d", len(got.Tasks))
+	}
+	if got.Tasks[0].Status != model.TaskDispatched {
+		t.Errorf("first task status: got %s", got.Tasks[0].Status)
+	}
+	if got.Tasks[1].Status != model.TaskPending {
+		t.Errorf("second task status: got %s", got.Tasks[1].Status)
+	}
+	active := restored.GetActiveOp("prod")
+	if active == nil || active.OperationID != op.ID || active.FencingToken != 7 {
+		t.Errorf("active op after restore: %#v", active)
+	}
+
+	resp := mustApply(t, restored, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+	result, ok := resp.(CreateOperationResult)
+	if !ok {
+		t.Fatalf("expected CreateOperationResult, got %T", resp)
+	}
+	if !result.Existing || result.OperationID != op.ID {
+		t.Errorf("idempotency after restore: %#v", result)
+	}
+}
+
 // mockSink implements raft.SnapshotSink for testing.
 type mockSink struct {
 	buf      *bytes.Buffer
