@@ -54,7 +54,7 @@ A story is complete only when:
 | HELIOS-204 | Correct executor lifecycle and resource-state updates | P0 | HELIOS-203 | Done — 2026-12-13 |
 | HELIOS-205 | Make resource revisions complete and canonical | P1 | HELIOS-203 | Done — 2026-12-13 |
 | HELIOS-206 | Repair service expansion and resource references | P1 | HELIOS-202, 203, 205 | Done — 2026-12-13 |
-| HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Not started |
+| HELIOS-207 | Make plan and apply errors explicit | P0 | HELIOS-201 | Done — 2026-12-13 |
 | HELIOS-210 | Wire durable operation coordination through Raft | P0 | HELIOS-204 | Not started |
 | HELIOS-211 | Fix Raft FSM isolation, snapshot, and restore safety | P0 | — | Not started |
 | HELIOS-212 | Implement usable leader recovery | P0 | HELIOS-210, 211 | Not started |
@@ -366,14 +366,29 @@ git diff --check           PASS
 
 Leader planning errors are encoded only in `PlanUpdateResponse.Summary` while `HasChanges` remains false. The CLI interprets that response as “No changes detected,” hiding not-leader and missing-state failures.
 
+### Completed
+
+`PlanUpdateResponse` now has an explicit `error` field, and the CLI treats any non-empty value as a failed plan before it can print “No changes” or submit apply. `helios apply` serializes the evaluated `DesiredState` (including `-var`/environment/file overrides), sends that same immutable snapshot to plan and apply, and binds both requests with the desired revision plus a SHA-256 digest of the exact snapshot bytes. The leader requires leadership before parsing, accepts the snapshot as authoritative when provided, validates its shape/revision/digest, and rejects mutation before persisting state when validation or planning fails. Provider validation runs during planning so unsupported resources fail before apply.
+
 ### Acceptance criteria
 
-- [ ] Plan responses have an explicit error field or equivalent typed error mechanism.
-- [ ] CLI plan/apply returns a non-zero exit status when planning fails.
-- [ ] “No changes” is printed only when planning succeeded and no mutating actions exist.
-- [ ] Plan and apply are bound to the same desired revision or manifest snapshot.
-- [ ] CLI variable overrides are not silently lost when a manifest is re-read by the leader.
-- [ ] Tests cover not-leader, missing state, invalid manifest, provider failure, and a genuine no-op plan.
+- [x] Plan responses have an explicit error field or equivalent typed error mechanism.
+- [x] CLI plan/apply returns a non-zero exit status when planning fails.
+- [x] “No changes” is printed only when planning succeeded and no mutating actions exist.
+- [x] Plan and apply are bound to the same desired revision or manifest snapshot.
+- [x] CLI variable overrides are not silently lost when a manifest is re-read by the leader.
+- [x] Tests cover not-leader, missing state, invalid manifest, provider failure, and a genuine no-op plan.
+
+### Verification
+
+```text
+make build                 PASS
+make unit                  PASS
+make race                  PASS
+make integration-compile   PASS
+go vet ./...               PASS
+git diff --check           PASS
+```
 
 ---
 

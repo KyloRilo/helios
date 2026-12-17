@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -686,7 +688,23 @@ func initClusterClient(cc *consul.ConsulController, clusterName string) (*actorC
 	return client, nil
 }
 
-func leaderRequest(client *actorCtrl.ActorSysController, clusterName string, msg interface{}) (interface{}, error) {
+type requestClient interface {
+	Request(identity, kind string, msg interface{}, opts ...cluster.GrainCallOption) (interface{}, error)
+}
+
+type applyClient interface {
+	requestClient
+	Shutdown()
+}
+
+var (
+	requireConsulForApply = requireConsul
+	newApplyClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
+		return initClusterClient(cc, clusterName)
+	}
+)
+
+func leaderRequest(client requestClient, clusterName string, msg interface{}) (interface{}, error) {
 	return client.Request(clusterName, "Leader", msg, cluster.WithTimeout(10*time.Second))
 }
 
@@ -987,12 +1005,12 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		return err
 	}
 
-	cc, err := requireConsul()
+	cc, err := requireConsulForApply()
 	if err != nil {
 		return err
 	}
 
-	client, err := initClusterClient(cc, desired.Name)
+	client, err := newApplyClient(cc, desired.Name)
 	if err != nil {
 		return err
 	}
@@ -1003,14 +1021,32 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		return err
 	}
 
-	planResp, err := leaderRequest(client, desired.Name, &pb.PlanUpdateRequest{ManifestPath: absPath})
+	// Bind planning and apply to one immutable snapshot. The leader must not
+	// re-read the manifest: doing so loses CLI variable overrides and can apply
+	// a different configuration than the one just reviewed.
+	desiredState := model.NewDesiredState(*desired)
+	snapshot, err := desiredSnapshot(desiredState)
+	if err != nil {
+		return err
+	}
+	planReq := &pb.PlanUpdateRequest{
+		ManifestPath:    absPath,
+		DesiredState:    snapshot,
+		DesiredRevision: desiredState.Revision,
+		SnapshotSha256:  snapshotDigest(snapshot),
+	}
+
+	planResp, err := leaderRequest(client, desired.Name, planReq)
 	if err != nil {
 		return fmt.Errorf("requesting plan: %w", err)
 	}
 
-	plan, ok := planResp.(*pb.PlanUpdateResponse)
-	if !ok {
-		return fmt.Errorf("unexpected response type: %T", planResp)
+	plan, err := decodePlanResponse(planResp)
+	if err != nil {
+		return err
+	}
+	if err := validatePlanResponse(plan, desiredState.Revision, snapshotDigest(snapshot)); err != nil {
+		return err
 	}
 
 	if !plan.HasChanges {
@@ -1032,20 +1068,106 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	w.Flush()
 
 	fmt.Printf("\nApplying changes to cluster %q...\n", desired.Name)
-	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{ManifestPath: absPath})
+	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{
+		ManifestPath:    absPath,
+		DesiredState:    snapshot,
+		DesiredRevision: desiredState.Revision,
+		SnapshotSha256:  snapshotDigest(snapshot),
+	})
 	if err != nil {
 		return fmt.Errorf("applying plan: %w", err)
 	}
 
-	result, ok := applyResp.(*pb.OperationResponse)
-	if !ok {
-		return fmt.Errorf("unexpected response type: %T", applyResp)
+	result, err := decodeApplyResponse(applyResp)
+	if err != nil {
+		return err
 	}
 
 	if !result.Success {
 		return fmt.Errorf("apply failed: %s", result.Error)
 	}
+	if err := validateApplyResponse(result, desiredState.Revision, snapshotDigest(snapshot)); err != nil {
+		return err
+	}
 
 	fmt.Printf("Cluster %q updated successfully\n", desired.Name)
+	return nil
+}
+
+func decodePlanResponse(resp interface{}) (*pb.PlanUpdateResponse, error) {
+	plan, ok := resp.(*pb.PlanUpdateResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp)
+	}
+	return plan, nil
+}
+
+func decodeApplyResponse(resp interface{}) (*pb.OperationResponse, error) {
+	result, ok := resp.(*pb.OperationResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp)
+	}
+	return result, nil
+}
+
+func desiredSnapshot(desired *model.DesiredState) ([]byte, error) {
+	if desired == nil {
+		return nil, fmt.Errorf("desired state is nil")
+	}
+	snapshot, err := desired.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("encoding desired state: %w", err)
+	}
+	return snapshot, nil
+}
+
+func snapshotDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func validateApplyResponse(result *pb.OperationResponse, expectedRevision, expectedDigest string) error {
+	if result == nil {
+		return fmt.Errorf("apply failed: empty response from leader")
+	}
+	// Older leaders only return success/error. Preserve compatibility with
+	// them by treating a response without any binding fields as legacy.
+	if result.DesiredRevision == "" && result.SnapshotSha256 == "" {
+		return nil
+	}
+	if result.DesiredRevision == "" {
+		return fmt.Errorf("apply failed: leader did not return an applied desired revision")
+	}
+	if expectedRevision != "" && result.DesiredRevision != expectedRevision {
+		return fmt.Errorf("apply revision mismatch: requested %q, leader applied %q", expectedRevision, result.DesiredRevision)
+	}
+	if result.SnapshotSha256 == "" {
+		return fmt.Errorf("apply failed: leader did not return an applied snapshot digest")
+	}
+	if expectedDigest != "" && result.SnapshotSha256 != expectedDigest {
+		return fmt.Errorf("apply snapshot mismatch: requested %q, leader applied %q", expectedDigest, result.SnapshotSha256)
+	}
+	return nil
+}
+
+func validatePlanResponse(plan *pb.PlanUpdateResponse, expectedRevision, expectedDigest string) error {
+	if plan == nil {
+		return fmt.Errorf("planning failed: empty response from leader")
+	}
+	if plan.Error != "" {
+		return fmt.Errorf("planning failed: %s", plan.Error)
+	}
+	if plan.DesiredRevision == "" {
+		return fmt.Errorf("planning failed: leader did not return a desired revision")
+	}
+	if expectedRevision != "" && plan.DesiredRevision != expectedRevision {
+		return fmt.Errorf("planning revision mismatch: requested %q, leader planned %q", expectedRevision, plan.DesiredRevision)
+	}
+	if plan.SnapshotSha256 == "" {
+		return fmt.Errorf("planning failed: leader did not return a snapshot digest")
+	}
+	if expectedDigest != "" && plan.SnapshotSha256 != expectedDigest {
+		return fmt.Errorf("planning snapshot mismatch: requested %q, leader planned %q", expectedDigest, plan.SnapshotSha256)
+	}
 	return nil
 }
