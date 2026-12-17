@@ -28,6 +28,3 @@ Helios is a WIP proof-of-concept AI-first Docker/compute orchestrator written in
 ## Maintenance Rule
 
 When making changes to the codebase, update the corresponding doc in `docs/` to reflect those changes. This keeps the documentation accurate as the single source of truth for each area. If a change spans multiple areas, update all relevant docs.
-
-Pick up where left off:
-`claude --resume 155d6117-ab36-4e51-a38a-c2878d6f9ffe`
