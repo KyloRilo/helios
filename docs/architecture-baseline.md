@@ -270,7 +270,7 @@ Per-cluster operation serialization and fencing tokens are now enforced in the R
 **Remaining gaps:**
 - The `requireLeader()` check is still a point-in-time poll, not a lease. There is a window between Raft leadership change and the old leader discovering it lost leadership. During this window, the old leader could attempt to dispatch tasks — though the FSM will reject stale fencing tokens on the next Raft write.
 - Fencing tokens are not yet propagated to workers. Workers execute any request from any cluster member without validating the coordinator's fencing token.
-- Operation records exist in the FSM but are not yet wired into the apply/teardown paths — CoreService still operates without creating operations.
+- Operation records exist in the FSM but are not yet submitted/persisted through Raft from the apply/teardown paths — CoreService currently creates only in-memory operations.
 
 ### 7.2 Idempotency (partially mitigated)
 
@@ -281,12 +281,12 @@ Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 - Duplicate terminal status updates on operations and tasks are no-ops.
 
 **Remaining gaps:**
-- CoreService does not yet create operations via the FSM, so idempotency is not wired into actual apply/teardown paths.
+- CoreService does not yet submit operations through the FSM, so idempotency is not wired into actual apply/teardown paths.
 - Worker builds are not deduplicated. `delegateBuild()` sends a build request with no dedup key.
 
 ### 7.3 Bootstrap lock is not crash-safe
 
-`SetBootstrapLock` writes a plain KV key. It is not a Consul session-based lock. If the bootstrap leader crashes before `ReleaseBootstrapLock()`, the key persists and all real leaders wait until the 300-second timeout expires.
+`SetBootstrapLock` writes a plain KV key. It is not a Consul session-based lock. If the bootstrap leader crashes before `ReleaseBootstrapLock()`, the key persists and all real leaders wait until the 300-second timeout expires. The lock also needs atomic/ownership-checked acquisition. Tracked by HELIOS-262.
 
 ### 7.4 State divergence between memory and Consul KV
 
@@ -301,7 +301,7 @@ The in-memory graph is authoritative during operation, but Consul KV is what sur
 
 ### 7.6 Health monitor assumes healthy on query failure
 
-If the Consul health query fails (network error, Consul down), `isNodeHealthy` returns `true` (`health_monitor.go:125`). This prevents spurious restarts during Consul outages but means genuine failures are invisible during Consul unavailability.
+If the Consul health query fails (network error, Consul down), `isNodeHealthy` returns `true` (`health_monitor.go:125`). This prevents spurious restarts during Consul outages but means genuine failures are invisible during Consul unavailability. Tracked by HELIOS-263.
 
 ### 7.7 Workers cannot detect leader loss
 
@@ -342,12 +342,12 @@ Workers respond to any request from any cluster member. They have no concept of 
 
 ### Not implemented
 
-- Wiring idempotency into the apply/teardown paths (FSM dedup exists but CoreService doesn't use it yet)
+- Wiring idempotency into the apply/teardown paths (FSM dedup exists but CoreService doesn't submit operations through it yet)
 - Observed state persistence (model exists per HELIOS-011; not yet stored in Consul or wired into reconciliation)
 - Desired state versioning or content hashing (DesiredState model, identity, and revision exist per HELIOS-002/010; not yet wired into operations or persistence)
 - Reconciliation loop (beyond the health monitor)
 - Leader recovery of interrupted operations
-- Wiring operation records into apply/teardown paths (FSM exists but CoreService doesn't create operations yet)
+- Wiring operation records into apply/teardown paths (FSM exists but CoreService only creates in-memory operations today)
 - Fencing token propagation to workers
 - Operation timeout, retry, or manual-intervention policies
 

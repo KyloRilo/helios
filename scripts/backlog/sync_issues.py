@@ -14,13 +14,13 @@ STORY_HEADING = re.compile(r"^##\s+(HELIOS-\d+):\s*(.+?)\s*$", re.MULTILINE)
 PHASE_HEADING = re.compile(r"^#{1,2}\s+Phase\s+(\d+)\b[^\n]*$", re.MULTILINE)
 HORIZONTAL_RULE = re.compile(r"^---\s*$", re.MULTILINE)
 TITLE_ID = re.compile(r"^(HELIOS-\d+):")
+STORY_ID = re.compile(r"^HELIOS-\d+$")
 MARKER = re.compile(r"<!--\s*helios-story-id:\s*(HELIOS-\d+)\s*-->")
 CLOSING_ISSUE = re.compile(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)")
 
 LABEL_DEFINITIONS = {
     "story": ("0E8A16", "Backlog story"),
     "backlog": ("0052CC", "Backlog batch"),
-    "completed": ("1A7F37", "Implementation completed and verified"),
     "P0": ("B60205", "Blocking"),
     "P1": ("D93F0B", "Required for the iteration"),
     "P2": ("FBCA04", "Hardening"),
@@ -45,20 +45,14 @@ class Story:
     issue_type: str
     phase: str
     depends_on: str
-    status: str
+    dependency_ids: tuple
     source: Path
-
-    @property
-    def is_done(self):
-        return self.status.lower().startswith("done")
 
     @property
     def labels(self):
         labels = ["story", self.priority, ISSUE_TYPES[self.issue_type][1]]
         if self.phase:
             labels.append(f"phase-{self.phase}")
-        if self.is_done:
-            labels.append("completed")
         return labels
 
     @property
@@ -82,7 +76,7 @@ class Story:
             "review_route": self.review_route,
             "phase": self.phase,
             "depends_on": self.depends_on,
-            "status": self.status,
+            "dependency_ids": list(self.dependency_ids),
             "labels": self.labels,
             "milestone": self.milestone_title,
             "source": relative_source(self.source),
@@ -117,19 +111,55 @@ def milestone_title(path):
     return path.stem
 
 
-def parse_tracker(text):
+def parse_story_index(text):
     entries = {}
     for line in text.splitlines():
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) != 5 or not re.fullmatch(r"HELIOS-\d+", cells[0]):
+        if len(cells) != 4 or not re.fullmatch(r"HELIOS-\d+", cells[0]):
             continue
-        entries[cells[0]] = {
+        story_id = cells[0]
+        if story_id in entries:
+            raise ValueError(f"duplicate story index row for {story_id}")
+        entries[story_id] = {
             "title": cells[1],
             "priority": cells[2],
             "depends_on": cells[3],
-            "status": cells[4],
         }
     return entries
+
+
+def parse_dependency_ids(value):
+    if value == "—":
+        return ()
+    parts = [part.strip() for part in value.split(",")]
+    if not parts or any(not STORY_ID.fullmatch(part) for part in parts):
+        raise ValueError(f"invalid dependency list: {value}")
+    return tuple(sorted(set(parts), key=lambda item: int(item.split("-")[1])))
+
+
+def validate_dependency_graph(stories):
+    by_id = {story.story_id: story for story in stories}
+    for story in stories:
+        unknown = [dependency for dependency in story.dependency_ids if dependency not in by_id]
+        if unknown:
+            raise ValueError(f"{story.source}: {story.story_id} depends on unknown stories: {', '.join(unknown)}")
+
+    visiting = set()
+    visited = set()
+
+    def visit(story_id):
+        if story_id in visited:
+            return
+        if story_id in visiting:
+            raise ValueError(f"dependency cycle includes {story_id}")
+        visiting.add(story_id)
+        for dependency in by_id[story_id].dependency_ids:
+            visit(dependency)
+        visiting.remove(story_id)
+        visited.add(story_id)
+
+    for story in stories:
+        visit(story.story_id)
 
 
 def phase_for(text, position):
@@ -150,11 +180,11 @@ def section_end(text, start, next_story):
 
 def parse_backlog(path):
     text = path.read_text()
-    tracker = parse_tracker(text)
     headings = list(STORY_HEADING.finditer(text))
     if not headings:
         return []
 
+    story_index = parse_story_index(text)
     stories = []
     seen = set()
     for index, heading in enumerate(headings):
@@ -166,14 +196,17 @@ def parse_backlog(path):
         next_story = headings[index + 1].start() if index + 1 < len(headings) else None
         end = section_end(text, heading.end(), next_story)
         body = text[heading.end():end].strip()
-        entry = tracker.get(story_id, {})
+
+        if story_id not in story_index:
+            raise ValueError(f"{path}: {story_id} is missing a story index row")
+        entry = story_index[story_id]
 
         priority_match = re.search(r"^\*\*Priority:\*\*\s*(P[0-2])\s*$", body, re.MULTILINE)
-        priority = entry.get("priority") or (priority_match.group(1) if priority_match else "")
-        if priority not in {"P0", "P1", "P2"}:
+        if not priority_match:
             raise ValueError(f"{path}: {story_id} has invalid or missing priority")
-        if priority_match and entry.get("priority") and priority_match.group(1) != entry["priority"]:
-            raise ValueError(f"{path}: {story_id} priority disagrees with completion tracker")
+        priority = priority_match.group(1)
+        if entry["priority"] != priority:
+            raise ValueError(f"{path}: {story_id} priority disagrees with story index")
 
         issue_type_match = re.search(r"^\*\*Issue type:\*\*\s*(Bug|Feature|Task)\s*$", body, re.MULTILINE)
         if not issue_type_match:
@@ -183,8 +216,14 @@ def parse_backlog(path):
         title = heading.group(2).strip()
         if not title or len(title) > 240:
             raise ValueError(f"{path}: {story_id} title is empty or too long")
-        if entry.get("title") and entry["title"] != title:
-            raise ValueError(f"{path}: {story_id} title disagrees with completion tracker")
+        if entry["title"] != title:
+            raise ValueError(f"{path}: {story_id} title disagrees with story index")
+
+        depends_on = entry["depends_on"]
+        try:
+            dependency_ids = parse_dependency_ids(depends_on)
+        except ValueError as error:
+            raise ValueError(f"{path}: {story_id} {error}") from error
 
         stories.append(
             Story(
@@ -194,11 +233,15 @@ def parse_backlog(path):
                 priority=priority,
                 issue_type=issue_type,
                 phase=phase_for(text, heading.start()),
-                depends_on=entry.get("depends_on", "Not listed"),
-                status=entry.get("status", "Not started"),
+                depends_on=depends_on,
+                dependency_ids=dependency_ids,
                 source=path,
             )
         )
+
+    if set(story_index) != seen:
+        extras = sorted(set(story_index) - seen)
+        raise ValueError(f"{path}: story index rows without matching story headings: {', '.join(extras)}")
     return stories
 
 
@@ -224,9 +267,8 @@ def issue_body(story):
 - **Source:** `{source}`
 - **Phase:** {phase}
 - **Depends on:** {story.depends_on}
-- **Backlog status:** {story.status}
 
-This issue is generated from the reviewed backlog. Keep the backlog batch as the source of truth for story scope and acceptance criteria.
+This issue is generated from the reviewed backlog. Keep the backlog batch as the source of truth for story scope and acceptance criteria. GitHub Issues are the source of truth for completion state.
 
 Implement this story in its own branch and pull request assigned to the backlog owner. Link the pull request to this issue with `Closes #<issue>`, apply the issue labels to the pull request, and address automated review feedback before merge.
 """
@@ -360,21 +402,28 @@ def set_issue_milestone(repo, issue, milestone_number, dry_run):
 
 
 def reconcile_generated_issue(repo, issue, story, dry_run):
-    """Refresh generated fields while preserving manually managed issue data."""
+    """Refresh managed content without changing GitHub-owned issue state."""
     body = issue.get("body") or ""
-    is_generated = f"<!-- helios-story-id: {story.story_id} -->" in body
-    if not is_generated:
-        print(f"skip generated-field reconciliation for non-generated #{issue['number']}")
-        return
-    if story.is_done:
-        print(f"skip generated-field reconciliation for closed/tracking #{issue['number']}")
+    marker = f"<!-- helios-story-id: {story.story_id} -->"
+    title_match = TITLE_ID.match(issue.get("title") or "")
+    is_legacy_story = (
+        title_match
+        and title_match.group(1) == story.story_id
+        and ("## Backlog dependencies" in body or "docs/stories.md" in body)
+    )
+    if marker not in body and not is_legacy_story:
+        print(f"skip reconciliation for non-managed #{issue['number']}")
         return
 
     desired_body = issue_body(story)
     desired_title = story.issue_title
+    if marker not in body:
+        action = "adopt legacy story"
+    else:
+        action = "refresh generated content"
     if issue.get("title") != desired_title or body != desired_body:
         if dry_run:
-            print(f"[dry-run] refresh generated content for #{issue['number']}")
+            print(f"[dry-run] {action} for #{issue['number']} (state unchanged)")
         else:
             run(
                 [
@@ -389,28 +438,15 @@ def reconcile_generated_issue(repo, issue, story, dry_run):
                     f"body={desired_body}",
                 ]
             )
-            print(f"refreshed generated content for #{issue['number']}")
-
-    currently_closed = str(issue.get("state", "")).lower() == "closed"
-    if story.is_done and not currently_closed:
-        if dry_run:
-            print(f"[dry-run] close #{issue['number']} because the backlog marks it done")
-        else:
-            run(["gh", "issue", "close", str(issue["number"]), "--repo", repo, "--reason", "completed"])
-            print(f"closed #{issue['number']} because the backlog marks it done")
-    elif not story.is_done and currently_closed:
-        if dry_run:
-            print(f"[dry-run] reopen #{issue['number']} because the backlog no longer marks it done")
-        else:
-            run(["gh", "issue", "reopen", str(issue["number"]), "--repo", repo])
-            print(f"reopened #{issue['number']} because the backlog no longer marks it done")
+            print(f"{action} for #{issue['number']} (state unchanged)")
 
 
 def sync_issue_labels(repo, issue, stories, dry_run):
     desired = {label for story in stories for label in story.labels}
     current = {label["name"] for label in (issue.get("labels") or {}).get("nodes", [])}
-    type_labels = {config[1] for config in ISSUE_TYPES.values()}
-    stale = sorted(current & type_labels - desired)
+    managed = {"story", "completed", "P0", "P1", "P2", *(config[1] for config in ISSUE_TYPES.values())}
+    managed.update(label for label in current if label.startswith("phase-"))
+    stale = sorted((current & managed) - desired)
     missing = sorted(desired - current)
     for label in stale:
         if dry_run:
@@ -497,9 +533,8 @@ def create_issue(repo, assignee, story, milestone_number, dry_run):
     labels = ", ".join(story.labels)
     if dry_run:
         owner = f", assignee={assignee}" if assignee else ""
-        state = "closed" if story.is_done else "open"
         milestone = story.milestone_title if milestone_number is None else f"#{milestone_number}"
-        print(f"[dry-run] create {story.issue_title} [{labels}{owner}] in {milestone} as {state}")
+        print(f"[dry-run] create {story.issue_title} [{labels}{owner}] in {milestone} as open")
         return None
 
     command = [
@@ -525,21 +560,6 @@ def create_issue(repo, assignee, story, milestone_number, dry_run):
     issue_number = int(url.rstrip("/").split("/")[-1])
     issue = json.loads(run(["gh", "api", f"repos/{repo}/issues/{issue_number}"]))
     set_issue_type(repo, issue, story.issue_type, issue_types(repo), dry_run)
-
-    if story.is_done:
-        run(["gh", "issue", "close", url, "--repo", repo, "--reason", "completed"])
-        run(
-            [
-                "gh",
-                "issue",
-                "comment",
-                url,
-                "--repo",
-                repo,
-                "--body",
-                f"Closed automatically because {story.story_id} is marked `{story.status}` in the reviewed backlog.",
-            ]
-        )
     return url
 
 
@@ -580,6 +600,8 @@ def main():
     )
     if duplicate_ids:
         raise ValueError(f"duplicate story IDs in selected batches: {', '.join(duplicate_ids)}")
+
+    validate_dependency_graph(stories)
 
     if args.list:
         print(json.dumps([story.as_dict() for story in stories], indent=2))

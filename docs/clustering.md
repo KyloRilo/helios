@@ -149,7 +149,7 @@ The token flow on startup:
 
 ## Proto Definition
 
-**`pkg/api/proto/helios.proto`** — minimal: one `Helios` service with a `HealthCheck` RPC. No generated `.pb.go` files exist.
+**`pkg/api/proto/helios.proto`** — defines protobuf messages for cluster, plan, status, operation, and convergence RPC-shaped payloads. `pkg/api/proto/helios.pb.go` is the generated, tracked Go representation. There are currently no protobuf `service`/RPC declarations.
 
 ## Consul KV Migration (`pkg/controller/consul/migration.go`)
 
