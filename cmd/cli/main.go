@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -501,6 +502,18 @@ func saveState(store model.StateStore, state *model.ClusterState, nodes []*compu
 	return nil
 }
 
+func teardownClusterState(ctx context.Context, cs core.CoreService, store model.StateStore, state *model.ClusterState) error {
+	teardownErr := cs.TeardownCluster(ctx)
+	if teardownErr == nil {
+		return nil
+	}
+	saveErr := saveState(store, state, cs.GetNodes())
+	if saveErr != nil {
+		saveErr = fmt.Errorf("persisting state after teardown: %w", saveErr)
+	}
+	return errors.Join(fmt.Errorf("tearing down cluster: %w", teardownErr), saveErr)
+}
+
 func resourceStatusFromNode(status compute.Status) model.ResourceStatus {
 	return model.ResourceStatusFromNodeStatus(status)
 }
@@ -644,9 +657,9 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	}
 
 	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
-	if err := cs.TeardownCluster(ctx); err != nil {
-		_ = saveState(store, state, cs.GetNodes())
-		return fmt.Errorf("tearing down cluster: %w", err)
+	teardownErr := teardownClusterState(ctx, cs, store, state)
+	if teardownErr != nil {
+		return teardownErr
 	}
 
 	if err := store.Remove(cluster.Name); err != nil {

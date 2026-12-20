@@ -82,7 +82,7 @@ The ephemeral bootstrap leader handles all real infrastructure creation internal
 
 ### State Persistence
 
-State is persisted through the `model.StateStore` interface. The CLI's `initStateStore()` selects the backend:
+State is persisted through the `model.StateStore` interface. During `helios down`, if teardown fails, the CLI saves the reconstructed node state and returns both teardown and save failures together. Successful teardown does not recreate legacy node state; Core removes the durable resource/desired state through its configured stores. The CLI's `initStateStore()` selects the backend:
 
 - **Consul KV** (primary) — used when Consul is reachable
 - **File-based** (fallback) — writes JSON to `.helios/{cluster}.state.json` for local/offline development

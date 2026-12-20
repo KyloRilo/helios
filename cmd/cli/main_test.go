@@ -11,6 +11,7 @@ import (
 
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/service/core"
 )
 
 func TestNewCoreServiceProviderInitializationFailure(t *testing.T) {
@@ -107,5 +108,107 @@ func TestCLIExitsNonZeroOnProviderInitializationFailure(t *testing.T) {
 	if !strings.Contains(string(output), "provider registry initialization") ||
 		!strings.Contains(string(output), "injected provider failure") {
 		t.Fatalf("expected wrapped provider failure in output:\n%s", output)
+	}
+}
+
+type failingStateStore struct {
+	err error
+}
+
+func (s *failingStateStore) Save(*model.ClusterState) error { return s.err }
+func (s *failingStateStore) Load(string) (*model.ClusterState, error) {
+	return nil, s.err
+}
+func (s *failingStateStore) Remove(string) error { return s.err }
+func (s *failingStateStore) Exists(string) (bool, error) {
+	return false, s.err
+}
+
+func TestTeardownClusterStateJoinsTeardownAndSaveFailures(t *testing.T) {
+	tp := infra.NewFakeProvider("docker")
+	tp.AddResource(&infra.FakeResource{
+		Name:      "db",
+		RemoveErr: errors.New("failed to remove container"),
+	})
+	registry := infra.NewRegistry()
+	if err := registry.Register(tp); err != nil {
+		t.Fatalf("register provider: %v", err)
+	}
+	cs := core.NewCoreService(context.Background(), core.CoreArgs{
+		Conf: &model.HCluster{
+			Name: "prod",
+			Services: []model.HService{
+				{Name: "db", Image: "postgres:16"},
+			},
+		},
+		Registry: registry,
+	})
+	cs.SetResourceState(&model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			{
+				ID:           model.ResourceID{Cluster: "prod", Name: "db"},
+				Provider:     "docker",
+				ProviderID:   "fake-db",
+				ResourceType: "container",
+				Status:       model.ResStatusActive,
+				Managed:      true,
+			},
+		},
+	})
+	state := &model.ClusterState{Cluster: "prod"}
+	store := &failingStateStore{err: errors.New("disk full")}
+
+	err := teardownClusterState(context.Background(), cs, store, state)
+	if err == nil {
+		t.Fatal("expected teardown and persistence failures")
+	}
+	if !strings.Contains(err.Error(), "failed to remove container") {
+		t.Fatalf("expected teardown failure, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("expected state-save failure, got %v", err)
+	}
+	if len(state.Nodes) != 1 || state.Nodes[0].Name != "db" {
+		t.Fatalf("expected state snapshot to include torn-down node, got %#v", state.Nodes)
+	}
+}
+
+func TestTeardownClusterStateSuccessfulTeardownSkipsStateSave(t *testing.T) {
+	tp := infra.NewFakeProvider("docker")
+	registry := infra.NewRegistry()
+	if err := registry.Register(tp); err != nil {
+		t.Fatalf("register provider: %v", err)
+	}
+	cs := core.NewCoreService(context.Background(), core.CoreArgs{
+		Conf: &model.HCluster{
+			Name: "prod",
+			Services: []model.HService{
+				{Name: "db", Image: "postgres:16"},
+			},
+		},
+		Registry: registry,
+	})
+	cs.SetResourceState(&model.ClusterResourceState{
+		ClusterName: "prod",
+		Resources: []model.ResourceState{
+			{
+				ID:           model.ResourceID{Cluster: "prod", Name: "db"},
+				Provider:     "docker",
+				ProviderID:   "fake-db",
+				ResourceType: "container",
+				Status:       model.ResStatusActive,
+				Managed:      true,
+			},
+		},
+	})
+	state := &model.ClusterState{Cluster: "prod"}
+	store := &failingStateStore{err: errors.New("save must not be called")}
+
+	if err := teardownClusterState(context.Background(), cs, store, state); err != nil {
+		t.Fatalf("expected teardown to succeed, got %v", err)
+	}
+	if len(state.Nodes) != 0 {
+		t.Fatalf("expected successful teardown not to recreate state, got %#v", state.Nodes)
 	}
 }
