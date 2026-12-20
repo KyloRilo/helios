@@ -383,8 +383,8 @@ func (s *StateStore) deleteRevisionIfNotCurrent(cluster, key string, revisionInd
 	}
 
 	checkCurrent := &api.KVTxnOp{
-		Verb: api.KVCheckIndex,
-		Key:  desiredKey(cluster),
+		Verb:  api.KVCheckIndex,
+		Key:   desiredKey(cluster),
 		Index: 0,
 	}
 	if currentPair == nil {
