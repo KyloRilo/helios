@@ -93,6 +93,7 @@ GitHub Issues are the source of truth for completion state. This index records s
 | HELIOS-267 | Fix Node tag mutation semantics | P2 | HELIOS-205 |
 | HELIOS-268 | Remove or repair the broken API container target | P2 | HELIOS-200 |
 | HELIOS-269 | Align CLI plan previews with apply planning | P0 | HELIOS-207, HELIOS-221 |
+| HELIOS-270 | Bound retained Consul desired-state revisions | P1 | HELIOS-220 |
 
 ---
 
@@ -913,6 +914,29 @@ CLI `plan` uses the legacy graph diff that compares a small field subset, while 
 - [ ] Variable overrides and the selected manifest revision are identical between plan and apply.
 - [ ] Previewing does not mutate state or providers.
 - [ ] Tests compare CLI plan output with the actions executed by apply for representative changes.
+
+---
+
+## HELIOS-270: Bound retained Consul desired-state revisions
+
+**Priority:** P1  
+**Issue type:** Task
+**Type:** Persistence / Consul
+
+### Current gap
+
+HELIOS-220 (PR #66) makes desired-state writes and revision pruning transactionally safe, but completed revision snapshots can still accumulate without an operational retention policy. Pruning safety alone does not bound Consul storage, so long-running clusters need automatic, configurable retention that preserves active and recoverable revisions. This follow-up builds on HELIOS-220 and complements HELIOS-264, which bounds Raft operation history rather than Consul desired-state revisions.
+
+### Acceptance criteria
+
+- [ ] A documented retention policy bounds desired-state revision snapshots with a safe default and an explicit, validated configuration contract.
+- [ ] Successful desired-state writes automatically apply retention without a separate manual cleanup step.
+- [ ] Pruning retains the current revision and any revision required by an in-flight operation, recovery, or rollback.
+- [ ] Concurrent writers, pruners, and leader changes cannot leave the current pointer referencing deleted content.
+- [ ] Pruning uses Consul CAS/transaction semantics, is idempotent, and preserves bounded, actionable failure behavior without corrupting current state.
+- [ ] Cluster deletion removes or explicitly handles all retained revisions and their retention metadata.
+- [ ] Operational status or metrics expose retained revision count, pruning activity, and pruning failures.
+- [ ] Tests cover retention boundaries, invalid configuration, automatic pruning, restart, concurrent writers/pruners, active/in-flight revision protection, and cluster deletion.
 
 # Phase 14 — Integrated observability
 
