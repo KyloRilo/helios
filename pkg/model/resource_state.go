@@ -74,6 +74,11 @@ func IsValidResourceTransition(from, to ResourceStatus) bool {
 	return false
 }
 
+// ValidTransitionsFrom returns the lifecycle states reachable from status.
+func ValidTransitionsFrom(status ResourceStatus) []ResourceStatus {
+	return append([]ResourceStatus(nil), validResourceTransitions[status]...)
+}
+
 // OperationRef is a lightweight reference to an operation that last touched a resource.
 type OperationRef struct {
 	OperationID string    `json:"operation_id"`

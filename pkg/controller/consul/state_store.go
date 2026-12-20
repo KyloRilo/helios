@@ -361,12 +361,55 @@ func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error
 	}
 	deleted := 0
 	for _, pair := range candidates[:toDelete] {
-		if err := s.delete(pair.Key); err != nil {
+		removed, err := s.deleteRevisionIfNotCurrent(cluster, pair.Key, pair.ModifyIndex)
+		if err != nil {
 			return deleted, err
 		}
-		deleted++
+		if removed {
+			deleted++
+		}
 	}
 	return deleted, nil
+}
+
+// deleteRevisionIfNotCurrent atomically verifies that the current pointer and
+// revision key are unchanged, then deletes the revision. A concurrent writer
+// that advances the current pointer makes the transaction fail and leaves the
+// revision in place.
+func (s *StateStore) deleteRevisionIfNotCurrent(cluster, key string, revisionIndex uint64) (bool, error) {
+	currentPair, _, err := s.kv.Get(desiredKey(cluster), nil)
+	if err != nil {
+		return false, fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
+	}
+
+	checkCurrent := &api.KVTxnOp{
+		Verb: api.KVCheckIndex,
+		Key:  desiredKey(cluster),
+		Index: 0,
+	}
+	if currentPair == nil {
+		checkCurrent.Verb = api.KVCheckNotExists
+	} else {
+		var state struct {
+			Revision string `json:"revision"`
+		}
+		if err := json.Unmarshal(currentPair.Value, &state); err != nil {
+			return false, fmt.Errorf("parsing current desired state for %q: %w", cluster, err)
+		}
+		if state.Revision != "" && key == desiredRevisionKey(cluster, state.Revision) {
+			return false, nil
+		}
+		checkCurrent.Index = currentPair.ModifyIndex
+	}
+
+	ok, _, _, err := s.kv.Txn(api.KVTxnOps{
+		checkCurrent,
+		{Verb: api.KVDeleteCAS, Key: key, Index: revisionIndex},
+	}, nil)
+	if err != nil {
+		return false, fmt.Errorf("consul kv prune revision %q: %w", key, err)
+	}
+	return ok, nil
 }
 
 func (s *StateStore) SaveResourceState(cluster string, data []byte) error {

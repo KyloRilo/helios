@@ -36,6 +36,7 @@ type LeaderService struct {
 	conf          *model.LeaderConfig
 	core          *core.CoreService
 	consulCtrl    *consul.ConsulController
+	desiredStore  model.DesiredStateStore
 	vault         *vaultCtrl.VaultController
 	clusterCtrl   *actor.ActorSysController
 	raft          *heliosRaft.RaftService
@@ -189,6 +190,9 @@ func (l *LeaderService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, de
 }
 
 func (l *LeaderService) desiredStateStore() model.DesiredStateStore {
+	if l.desiredStore != nil {
+		return l.desiredStore
+	}
 	if l.consulCtrl == nil {
 		return nil
 	}
@@ -327,15 +331,14 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 	}
 	desired := model.NewDesiredState(manifest.Clusters[0])
 
-	if err := l.persistDesiredState(desired); err != nil {
-		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
-	}
-
 	plan, err := l.PlanUpdate(desired)
 	if err != nil {
 		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("computing plan: %v", err)}
 	}
 	if !plan.HasChanges() {
+		if err := l.persistDesiredState(desired); err != nil {
+			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
+		}
 		return &pb.OperationResponse{Success: true}
 	}
 

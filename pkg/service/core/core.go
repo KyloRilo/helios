@@ -481,6 +481,7 @@ func (cs *CoreService) StartCluster(ctx context.Context) error {
 		}
 		if !shouldStart {
 			node.Status = compute.Up
+			transitionResource(rs, model.ResStatusActive)
 			cs.registerNode(node)
 			continue
 		}
@@ -488,6 +489,7 @@ func (cs *CoreService) StartCluster(ctx context.Context) error {
 			failed[rs.ID.Name] = err.Error()
 			continue
 		}
+		transitionResource(rs, model.ResStatusActive)
 		cs.registerNode(node)
 	}
 
@@ -521,7 +523,9 @@ func (cs *CoreService) StopCluster(ctx context.Context) error {
 		}
 		if err := cs.controller.Stop(ctx, node); err != nil {
 			failed[rs.ID.Name] = err.Error()
+			continue
 		}
+		transitionResource(rs, model.ResStatusActive)
 	}
 
 	persistErr := cs.persistResourceState()
@@ -529,6 +533,36 @@ func (cs *CoreService) StopCluster(ctx context.Context) error {
 		return errors.Join(fmt.Errorf("the following nodes failed to stop => %s", failed), persistErr)
 	}
 	return persistErr
+}
+
+// transitionResource moves a resource through valid intermediate lifecycle
+// states, preserving the same status semantics as the executor. Invalid
+// transitions are left to the caller's persistence/reconciliation path.
+func transitionResource(rs *model.ResourceState, target model.ResourceStatus) {
+	if rs == nil || rs.Status == target {
+		return
+	}
+	queue := [][]model.ResourceStatus{{rs.Status}}
+	seen := map[model.ResourceStatus]bool{rs.Status: true}
+	for len(queue) > 0 {
+		path := queue[0]
+		queue = queue[1:]
+		current := path[len(path)-1]
+		for _, next := range model.ValidTransitionsFrom(current) {
+			if seen[next] {
+				continue
+			}
+			nextPath := append(append([]model.ResourceStatus(nil), path...), next)
+			if next == target {
+				for _, status := range nextPath[1:] {
+					_ = rs.Transition(status)
+				}
+				return
+			}
+			seen[next] = true
+			queue = append(queue, nextPath)
+		}
+	}
 }
 
 // TeardownCluster tears down all resources using the destroy plan + executor.

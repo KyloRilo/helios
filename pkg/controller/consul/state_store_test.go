@@ -96,6 +96,7 @@ type fakeKV struct {
 	data      map[string]*api.KVPair
 	index     uint64
 	beforeCAS func(string)
+	beforeTxn func(api.KVTxnOps)
 	failGet   bool
 }
 
@@ -197,6 +198,9 @@ func (f *fakeKV) List(prefix string, _ *api.QueryOptions) (api.KVPairs, *api.Que
 }
 
 func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnResponse, *api.QueryMeta, error) {
+	if f.beforeTxn != nil {
+		f.beforeTxn(ops)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -213,8 +217,10 @@ func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnRes
 			}
 		case api.KVCheckIndex:
 			ok = existing != nil && existing.ModifyIndex == op.Index
-		case api.KVDelete:
-			ok = true
+		case api.KVCheckNotExists:
+			ok = existing == nil
+		case api.KVDelete, api.KVDeleteCAS:
+			ok = op.Verb == api.KVDelete || (existing != nil && existing.ModifyIndex == op.Index)
 		}
 		if !ok {
 			resp.Errors = append(resp.Errors, &api.TxnError{OpIndex: i, What: "operation failed"})
@@ -227,9 +233,9 @@ func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnRes
 		case api.KVCAS:
 			f.putLocked(&api.KVPair{Key: op.Key, Value: op.Value, Flags: op.Flags})
 			resp.Results = append(resp.Results, cloneKVPair(f.data[op.Key]))
-		case api.KVCheckIndex:
+		case api.KVCheckIndex, api.KVCheckNotExists:
 			resp.Results = append(resp.Results, cloneKVPair(f.data[op.Key]))
-		case api.KVDelete:
+		case api.KVDelete, api.KVDeleteCAS:
 			delete(f.data, op.Key)
 		}
 	}
