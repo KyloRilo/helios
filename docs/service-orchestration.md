@@ -118,18 +118,18 @@ The composition point for a leader node. Embeds `CoreService` and gates all clus
 3. **Create Docker network** (`helios-<cluster>`), attach ephemeral leader via `ConnectNetwork`
 4. **Create infra services** in topological order (consul, vault, otel, etc.), resolving volume paths via `HELIOS_HOST_DIR` env and build contexts via `resolveBuildContext` for Docker-in-Docker bind mounts. State saved to local `FileStateStore` after each level.
 5. **Wait for Consul** health (polls `/v1/status/leader` with 2s interval, 120s timeout)
-6. **Init Consul** via `NewConsulControllerWithAddr`, set token from env or Vault. **Set registrar** on CoreService so subsequent `CreateAndStartNode` calls register with Consul. **Retroactively register infra nodes** created before Consul was available. **Acquire bootstrap lock** via `SetBootstrapLock` — signals to real leaders that bootstrap is in progress. **Set Connect intentions** via `ensureIntentions(consulCtrl, clusterName)` — helios can reach out, external services cannot reach helios.
+6. **Init Consul** via `NewConsulControllerWithAddr`, set token from env or Vault. **Set registrar** on CoreService so subsequent `CreateAndStartNode` calls register with Consul. **Retroactively register infra nodes** created before Consul was available. **Acquire bootstrap lock** via `AcquireBootstrapLock` — an atomic Consul session lock with a 15-second TTL and 1-second lock-delay. The owner is recorded in the KV value; if the process crashes, Consul expires the session and releases the lock automatically. A lost-lease watcher cancels in-progress bootstrap work. **Set Connect intentions** via `ensureIntentions(consulCtrl, clusterName)` — helios can reach out, external services cannot reach helios.
 7. **Init Proto.Actor** cluster so the ephemeral leader can coordinate with the worker
 8. **Create worker** from the shared `helios:local` image (no build needed), mount project directory, wait for it to join the actor cluster
 9. **Create all leaders** from the shared `helios:local` image (build blocks cleared, image set directly)
 10. **Migrate state** from `FileStateStore` → `ConsulStateStore` via `MigrateState`
-11. **Release bootstrap lock** via `ReleaseBootstrapLock`, shutdown actor cluster, return
+11. **Release the owned bootstrap lock lease** via `BootstrapLockLease.Release`, shutdown actor cluster, return. A deferred release covers failure exits, and a lost lease cancels in-progress work.
 
 After `Bootstrap()` returns, the ephemeral leader process exits. The real leaders, which have been polling the bootstrap lock via `WaitAndOrganize`, detect the release and proceed to Raft self-organization (see below).
 
 **Raft self-organization:** `WaitAndOrganize(ctx)` is called by real leaders during normal startup:
 
-1. Poll `IsBootstrapLocked` (3s interval, 300s timeout). If no lock exists (e.g., leader restart), return immediately.
+1. Poll `InspectBootstrapLock` (3s interval, 300s timeout). Free or expired/released locks proceed; malformed legacy ownership errors immediately; transient Consul query errors are retried with the last error surfaced on timeout.
 2. Build server list from `conf.RaftPeers` + self
 3. Attempt `CASKey("helios/bootstrap/{cluster}/raft-bootstrapped", nodeID)` — first writer wins
 4. Winner calls `BootstrapRaft(servers)` — becomes candidate, wins election, contacts other nodes
@@ -141,7 +141,7 @@ After `Bootstrap()` returns, the ephemeral leader process exits. The real leader
 - `ListOperationsRequest`/`GetOperationRequest` → operation inspection from Raft FSM
 - `ConvergenceRequest` → reads desired state and resource state from Consul KV, runs `model.ComputeConvergence()`, returns `ConvergenceResponse` with cluster-level status (converged/drifted/incomplete/unknown), per-resource details (status, provider, health, stale flag, error), and summary counts. Handles nil Consul gracefully (returns error), and missing state keys gracefully (empty desired or resource state).
 
-Helper functions: `filterDeps` strips depends_on references to services outside a subset (for partial graph building). `resolveVolumePaths` prepends `HELIOS_HOST_DIR` to relative volume source paths. `resolveBuildContext` maps relative build context paths to `/helios/project` inside the container. `waitForConsul` polls the health endpoint with backoff. `waitForBootstrapRelease` polls the Consul KV lock key.
+Helper functions: `filterDeps` strips depends_on references to services outside a subset (for partial graph building). `resolveVolumePaths` prepends `HELIOS_HOST_DIR` to relative volume source paths. `resolveBuildContext` maps relative build context paths to `/helios/project` inside the container. `waitForConsul` polls the health endpoint with backoff. `waitForBootstrapRelease` polls session-backed lock state and distinguishes expiry, malformed ownership, and query failures.
 
 ---
 
@@ -176,4 +176,4 @@ Health monitor tests cover 9 scenarios in `core/core_test.go`: basic unhealthy r
 - `Receive` on CoreService uses a value receiver, but its current body only logs actor startup; Core is not registered as an actor kind, so no state mutation is currently lost. Revisit only if Core becomes actor-managed.
 - No shared cluster lifecycle interface between CoreService and LeaderService (the common actor surface is only `ActorService`).
 - `ApplyPlan` uses recreate strategy only — rolling updates tracked as an explicit deferral.
-- If the ephemeral bootstrap leader crashes mid-bootstrap, the Consul KV lock remains until external cleanup or leader timeout. Session-backed auto-release is tracked by HELIOS-262.
+- If the ephemeral bootstrap leader crashes mid-bootstrap, its Consul session expires and the bootstrap lock is released automatically after the 15-second TTL plus lock-delay.

@@ -27,9 +27,11 @@ Capabilities exposed:
 - `DeregisterService(serviceID)` — removes a service from Consul's catalog
 - `ServiceHealth(serviceName)` — queries health entries for a named service
 - `EnsureIntention(src, dst, action)` — upserts a Connect service intention (allow/deny)
-- `SetBootstrapLock(cluster)` — writes `helios/bootstrap/{cluster}/lock` to Consul KV, signaling that bootstrap is in progress
-- `ReleaseBootstrapLock(cluster)` — deletes the bootstrap lock key, unblocking real leaders
-- `IsBootstrapLocked(cluster)` — checks whether the bootstrap lock key exists
+- `AcquireBootstrapLock(ctx, cluster, owner)` — atomically acquires `helios/bootstrap/{cluster}/lock` using a Consul session with a 15-second TTL, 1-second lock-delay, and renewal while the owner is alive
+- `InspectBootstrapLock(cluster)` — distinguishes free, held, expired/released, malformed legacy, and Consul query-failure states
+- `BootstrapLockLease.Release()` — releases only the caller's owned session; repeated releases are safe
+- `SetBootstrapLock(cluster)` / `ReleaseBootstrapLock(cluster)` — compatibility wrappers retaining the lock on the controller until explicit release
+- `IsBootstrapLocked(cluster)` — reports whether the lock has a live session, returning errors for malformed legacy keys
 - `CASKey(key, value)` — compare-and-swap write that only succeeds if the key does not already exist (`ModifyIndex == 0`). Used for Raft bootstrap coordination among leaders.
 
 ### Consul Service Registration

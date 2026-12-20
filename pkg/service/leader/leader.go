@@ -85,6 +85,30 @@ func (l *LeaderService) clusterName() string {
 	return "helios"
 }
 
+// bootstrapLockCluster returns the coordination identity shared by ephemeral
+// bootstrap leaders and the normal leaders that wait for them.
+func (l *LeaderService) bootstrapLockCluster() string {
+	if l.conf != nil && l.conf.ClusterName != "" {
+		return l.conf.ClusterName
+	}
+	return "helios"
+}
+
+// bootstrapLockWaitDecision distinguishes an acquirable/released lock from a
+// live lock and from malformed legacy ownership.
+func bootstrapLockWaitDecision(state consul.BootstrapLockState) (bool, error) {
+	switch state.Status {
+	case consul.BootstrapLockFree, consul.BootstrapLockExpired:
+		return true, nil
+	case consul.BootstrapLockHeld:
+		return false, nil
+	case consul.BootstrapLockMalformed:
+		return false, fmt.Errorf("bootstrap lock has malformed ownership (owner=%q, session=%q)", state.Owner, state.Session)
+	default:
+		return false, fmt.Errorf("unknown bootstrap lock state %d", state.Status)
+	}
+}
+
 type consulNodePersister struct {
 	ctrl        *consul.ConsulController
 	clusterName string
@@ -816,15 +840,36 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("bootstrap: infra services registered with consul")
 
-	if err := consulCtrl.SetBootstrapLock(clstr.Name); err != nil {
+	lockCluster := l.bootstrapLockCluster()
+	owner := fmt.Sprintf("%s/%d", hostname, os.Getpid())
+	lockLease, err := consulCtrl.AcquireBootstrapLock(ctx, lockCluster, owner)
+	if err != nil {
 		return fmt.Errorf("bootstrap: acquiring lock: %w", err)
 	}
-	log.Printf("bootstrap: lock acquired")
+	log.Printf("bootstrap: lock acquired for %s by %s", lockCluster, owner)
 
-	clusterName := l.conf.ClusterName
-	if clusterName == "" {
-		clusterName = "helios"
-	}
+	// Stop bootstrap work if Consul reports that the session-backed lock was
+	// lost, so another owner cannot begin while this process keeps mutating.
+	lockCtx, cancelBootstrap := context.WithCancel(ctx)
+	lockWatchDone := make(chan struct{})
+	go func() {
+		select {
+		case <-lockLease.Lost():
+			log.Printf("bootstrap: lock ownership lost; cancelling bootstrap")
+			cancelBootstrap()
+		case <-lockWatchDone:
+		}
+	}()
+	defer func() {
+		close(lockWatchDone)
+		cancelBootstrap()
+		if err := lockLease.Release(); err != nil {
+			log.Printf("bootstrap: releasing lock: %v", err)
+		}
+	}()
+	ctx = lockCtx
+
+	clusterName := l.bootstrapLockCluster()
 
 	ensureIntentions(consulCtrl, clusterName)
 	log.Printf("bootstrap: intentions configured")
@@ -900,7 +945,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		log.Printf("bootstrap: save final state: %v", err)
 	}
 
-	if err := consulCtrl.ReleaseBootstrapLock(clstr.Name); err != nil {
+	if err := lockLease.Release(); err != nil {
 		return fmt.Errorf("bootstrap: releasing lock: %w", err)
 	}
 	log.Printf("bootstrap: lock released")
@@ -973,16 +1018,17 @@ func (l *LeaderService) delegateBuild(clusterName string, svc model.HService) (s
 // Consul KV lock, then coordinates Raft cluster formation. Exactly one leader
 // wins the CAS race and calls BootstrapCluster; the others wait to be contacted.
 func (l *LeaderService) WaitAndOrganize(ctx context.Context) error {
-	clusterName := l.conf.ClusterName
-	if clusterName == "" {
-		clusterName = "helios"
-	}
+	clusterName := l.bootstrapLockCluster()
 
-	locked, err := l.consulCtrl.IsBootstrapLocked(clusterName)
+	state, err := l.consulCtrl.InspectBootstrapLock(clusterName)
 	if err != nil {
 		return fmt.Errorf("checking bootstrap lock: %w", err)
 	}
-	if locked {
+	ready, err := bootstrapLockWaitDecision(state)
+	if err != nil {
+		return fmt.Errorf("checking bootstrap lock: %w", err)
+	}
+	if !ready {
 		log.Printf("leader: bootstrap lock held, waiting for release...")
 		if err := l.waitForBootstrapRelease(ctx, clusterName, 300*time.Second); err != nil {
 			return fmt.Errorf("waiting for bootstrap: %w", err)
@@ -1028,24 +1074,39 @@ func (l *LeaderService) WaitAndOrganize(ctx context.Context) error {
 }
 
 func (l *LeaderService) waitForBootstrapRelease(ctx context.Context, cluster string, timeout time.Duration) error {
-	deadline := time.After(timeout)
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 
+	var lastErr error
 	for {
 		select {
 		case <-ctx.Done():
+			if lastErr != nil {
+				return fmt.Errorf("bootstrap lock: %w", lastErr)
+			}
 			return ctx.Err()
-		case <-deadline:
+		case <-deadline.C:
+			if lastErr != nil {
+				return fmt.Errorf("bootstrap lock not released after %s: %w", timeout, lastErr)
+			}
 			return fmt.Errorf("bootstrap lock not released after %s", timeout)
 		case <-ticker.C:
-			locked, err := l.consulCtrl.IsBootstrapLocked(cluster)
+			state, err := l.consulCtrl.InspectBootstrapLock(cluster)
 			if err != nil {
+				lastErr = err
+				log.Printf("leader: checking bootstrap lock: %v", err)
 				continue
 			}
-			if !locked {
+			ready, err := bootstrapLockWaitDecision(state)
+			if err != nil {
+				return err
+			}
+			if ready {
 				return nil
 			}
+			lastErr = fmt.Errorf("bootstrap lock still held by %q (session %s)", state.Owner, state.Session)
 		}
 	}
 }

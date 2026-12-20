@@ -71,7 +71,7 @@ Session-based locks provide:
 - **Lock-delay.** Configurable delay before a released lock can be reacquired (protects against split-brain during brief network partitions).
 - **Explicit invalidation.** The session can be explicitly destroyed.
 
-**Current usage:** None. The bootstrap "lock" is a plain KV key, not a session-based lock. This is why it persists if the bootstrap leader crashes.
+**Current usage:** The bootstrap lock uses `ConsulController.AcquireBootstrapLock` with a 15-second session TTL, `release` behavior, and a 1-second lock-delay. The session is renewed while the bootstrap leader is healthy; if it crashes, TTL expiry releases the lock automatically. `InspectBootstrapLock` distinguishes held, expired/released, malformed legacy keys, and query failures.
 
 ---
 

@@ -78,7 +78,7 @@ helios up \
 6. Checks exit code: 0 = success, non-zero = error with log hint
 7. `TeardownCluster` — removes the ephemeral bootstrap container and its network
 
-The ephemeral bootstrap leader handles all real infrastructure creation internally (see `LeaderService.Bootstrap()` in service-orchestration.md). Once it releases the Consul KV bootstrap lock and exits, the real leaders self-organize via Raft. State is persisted to Consul KV by the bootstrap leader.
+The ephemeral bootstrap leader handles all real infrastructure creation internally (see `LeaderService.Bootstrap()` in service-orchestration.md). It holds the Consul bootstrap lock through an owned, session-backed lease (15-second TTL, 1-second lock-delay) and releases it before exit; a crash expires the session automatically. Once the lock is released, the real leaders self-organize via Raft. State is persisted to Consul KV by the bootstrap leader.
 
 ### State Persistence
 
@@ -113,7 +113,7 @@ Built via `bin/docker/leader.Dockerfile` (Go 1.24.2 base, exposes ports 6330 for
 
 **Flow:** Parse flags → read/validate `LeaderConfig` → branch:
 
-- **Ephemeral bootstrap mode** (`ManifestPath` set): `NewLeader` creates a minimal leader (compute controller only, no consul/raft/actor). Calls `Bootstrap(ctx)` which creates all infrastructure, acquires/releases the Consul KV bootstrap lock, then returns. The process exits immediately — no signal wait.
+- **Ephemeral bootstrap mode** (`ManifestPath` set): `NewLeader` creates a minimal leader (compute controller only, no consul/raft/actor). Calls `Bootstrap(ctx)` which creates all infrastructure, acquires a session-backed Consul bootstrap lease, and releases it before returning. The process exits immediately — no signal wait.
 - **Normal mode** (`ManifestPath` empty): Derive Raft settings (bind, dir, node ID with defaults from config) → construct `LeaderService` (wires CoreService + Raft + Consul + Actor system) → `WaitAndOrganize` (polls bootstrap lock, CAS for Raft bootstrap coordination) → `SpinUp` → block on signal → `SpinDown`
 
 ---

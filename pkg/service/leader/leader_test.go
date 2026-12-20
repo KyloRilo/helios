@@ -1,9 +1,11 @@
 package leader
 
 import (
+	"strings"
 	"testing"
 
 	pb "github.com/KyloRilo/helios/pkg/api/proto"
+	"github.com/KyloRilo/helios/pkg/controller/consul"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/service/core"
@@ -245,6 +247,59 @@ func TestHandleConvergence_NilConsul(t *testing.T) {
 	resp := l.handleConvergence(&pb.ConvergenceRequest{ClusterName: "test"})
 	if resp.Error == "" {
 		t.Error("expected error with nil consul")
+	}
+}
+
+func TestBootstrapLockWaitDecision(t *testing.T) {
+	tests := []struct {
+		name    string
+		state   consul.BootstrapLockState
+		ready   bool
+		wantErr bool
+	}{
+		{name: "free", state: consul.BootstrapLockState{Status: consul.BootstrapLockFree}, ready: true},
+		{name: "released", state: consul.BootstrapLockState{Status: consul.BootstrapLockExpired}, ready: true},
+		{name: "held", state: consul.BootstrapLockState{Status: consul.BootstrapLockHeld}, ready: false},
+		{name: "malformed", state: consul.BootstrapLockState{Status: consul.BootstrapLockMalformed, Owner: "old"}, ready: false, wantErr: true},
+		{name: "unknown", state: consul.BootstrapLockState{Status: consul.BootstrapLockStatus(99)}, ready: false, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ready, err := bootstrapLockWaitDecision(tt.state)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected lock state error")
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if ready != tt.ready {
+				t.Fatalf("ready = %v, want %v", ready, tt.ready)
+			}
+		})
+	}
+}
+
+func TestBootstrapLockClusterIsConsistent(t *testing.T) {
+	l := &LeaderService{conf: &model.LeaderConfig{ClusterName: "prod"}}
+	if got := l.bootstrapLockCluster(); got != "prod" {
+		t.Fatalf("configured cluster = %q", got)
+	}
+
+	l = &LeaderService{conf: &model.LeaderConfig{}}
+	if got := l.bootstrapLockCluster(); got != "helios" {
+		t.Fatalf("default cluster = %q", got)
+	}
+}
+
+func TestBootstrapLockMalformedErrorIncludesOwner(t *testing.T) {
+	_, err := bootstrapLockWaitDecision(consul.BootstrapLockState{
+		Status: consul.BootstrapLockMalformed,
+		Owner:  "legacy",
+	})
+	if err == nil || !strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("expected actionable malformed ownership error, got %v", err)
 	}
 }
 
