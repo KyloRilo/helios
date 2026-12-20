@@ -36,6 +36,8 @@ A story is complete only when:
 4. Relevant legacy material has been mined, consolidated, preserved, or explicitly marked for retirement.
 5. Source paths, note properties, links, and examples have been reviewed, and any discovered defects are recorded rather than silently documented as intended behavior.
 6. The note is reachable from `Home.md` or another approved hub. GitHub Issues remains the source of truth for completion state.
+7. Findings, issue/story references, and forward-link handoffs are recorded when discovered; batch-end stories consolidate rather than serve as the first capture point.
+8. A link to a not-yet-created canonical note is recorded as a HELIOS-295 integration handoff. It must not create an empty placeholder, broken canonical link, or reverse dependency.
 
 ---
 
@@ -69,7 +71,7 @@ GitHub Issues are the source of truth for completion state. This index records s
 | HELIOS-291 | Document build test and CI workflows | P0 | HELIOS-270 |
 | HELIOS-292 | Document local cluster operations | P0 | HELIOS-270, HELIOS-285, HELIOS-289, HELIOS-291 |
 | HELIOS-293 | Preserve the Raft scope decision record | P2 | HELIOS-270, HELIOS-277 |
-| HELIOS-294 | Revalidate known issues and backlog links | P1 | HELIOS-270, HELIOS-271, HELIOS-272, HELIOS-273, HELIOS-274, HELIOS-275, HELIOS-276, HELIOS-277, HELIOS-278, HELIOS-279, HELIOS-280, HELIOS-281, HELIOS-282, HELIOS-283, HELIOS-284, HELIOS-285, HELIOS-286, HELIOS-287, HELIOS-288, HELIOS-289, HELIOS-290, HELIOS-291, HELIOS-292, HELIOS-293 |
+| HELIOS-294 | Reconcile known issues and tracking references | P1 | HELIOS-270, HELIOS-271, HELIOS-281, HELIOS-287, HELIOS-288, HELIOS-290, HELIOS-292, HELIOS-293 |
 | HELIOS-295 | Integrate and validate the documentation vault | P0 | HELIOS-294 |
 | HELIOS-296 | Retire legacy documentation and update repository guidance | P1 | HELIOS-295 |
 
@@ -105,10 +107,12 @@ Create the initial vault skeleton and the rules that all subject stories will fo
 - [ ] `docs/backlog/`, its workflow path filter, and `scripts/backlog/sync_issues.py` remain unchanged.
 - [ ] `Home.md` distinguishes start-here paths for users, contributors, and operators and links to the approved subject map.
 - [ ] The charter requires a distinct source boundary or user task before a new note is created and identifies where cross-cutting subjects live.
-- [ ] Wikilinks are used consistently for vault-internal navigation, or a repository-wide decision is recorded to use GitHub-compatible Markdown links instead.
+- [ ] GitHub-compatible relative Markdown links are used for vault-internal navigation unless a repository-wide decision records why another convention is required. Links must remain readable on GitHub and in ordinary editors.
 - [ ] Note properties and a small controlled tag vocabulary are defined without requiring Dataview or other community plugins.
 - [ ] Source references use repository paths and symbols rather than unresolved wikilinks to Go files.
-- [ ] `Migration Map.md` lists every current top-level document under `docs/` and its initial disposition, including the intentionally retained `docs/backlog/` tree.
+- [ ] `Migration Map.md` contains one row for every tracked `docs/` path, including assets and retained backlog files, with disposition, successor and section or archive rationale, live-reference inventory, and review state.
+- [ ] `Home.md` labels the vault as migration-in-progress until HELIOS-296, while legacy `docs/` remains the authoritative guidance. Note verification metadata is not a story-completion status.
+- [ ] Notes are readable and navigable as plain Markdown without Obsidian. Obsidian graph/backlink views are an optional convenience; community plugins and machine-specific workspace state are not required.
 - [ ] No empty placeholder notes or orphan drafts are introduced.
 
 ### Verification
@@ -141,7 +145,7 @@ Investigate the major package boundaries and the internal cluster-infrastructure
 
 - `pkg/model`, `pkg/controller`, `pkg/infra`, `pkg/provider`, `pkg/service`, `cmd`
 - `bin/helios/*.hcl`
-- `docs/design.md`, `docs/architecture-baseline.md`, `docs/infra-design.md`
+- `docs/design.md`, `docs/architecture-baseline.md`, `docs/infra-design.md`, `docs/requirements.md`
 - `README.md`
 
 ### Deliverable
@@ -156,6 +160,7 @@ Investigate the major package boundaries and the internal cluster-infrastructure
 - [ ] Cohesion, coupling, state ownership, and error-handling principles are retained only where they guide current code changes.
 - [ ] The diagram reflects current wired composition and does not present planned constructs or observability as implemented.
 - [ ] Historical design proposals are labeled and linked rather than copied into current-state sections.
+- [ ] Original product requirements from `docs/requirements.md` are treated as historical input, not current-state truth. Unimplemented or divergent requirements are labeled historical/planned or routed to Known Issues rather than silently documented as implemented.
 
 ### Verification
 
@@ -1050,6 +1055,8 @@ Investigate the supported developer and CI workflows. Produce a task-oriented bu
 - [ ] Test-double patterns and package/integration test conventions are summarized for contributors.
 - [ ] Backlog automation is identified as an operational boundary without documenting every parser implementation detail.
 - [ ] Verification claims distinguish commands run locally from the latest known CI result.
+- [ ] Python 3 and authenticated `gh` are documented as backlog-automation prerequisites only, not Go build/test prerequisites. `sync_issues.py --list` is identified as offline parse/dependency validation; `--all --dry-run` is identified as requiring GitHub access through `gh`.
+- [ ] Environment-limited checks are recorded as unrun or CI-verified; no local execution is claimed when the runtime is unavailable.
 
 ### Verification
 
@@ -1150,7 +1157,7 @@ Compare the migrated ADR with the Git-tracked source and current Raft/state impl
 
 ---
 
-## HELIOS-294: Revalidate known issues and backlog links
+## HELIOS-294: Reconcile known issues and tracking references
 
 **Priority:** P1  
 **Issue type:** Task  
@@ -1162,7 +1169,7 @@ Compare the migrated ADR with the Git-tracked source and current Raft/state impl
 
 ### Scope
 
-After the subject investigations, reconcile discovered discrepancies into one concise issue index linked to source and tracking. Separate actionable defects from deferred ideas and historical observations.
+Consolidate findings captured incrementally during the subject investigations into one concise issue index. Module notes do not maintain duplicate issue lists. Separate actionable defects from deferred ideas and historical observations.
 
 ### Source investigation
 
@@ -1183,7 +1190,10 @@ After the subject investigations, reconcile discovered discrepancies into one co
 - [ ] Module notes link to the canonical issue entry instead of maintaining copies of the same issue list.
 - [ ] Compose/Kubernetes parity items are retained only as a clearly labeled deferred roadmap if still wanted; otherwise they are retired with the legacy document.
 - [ ] Missing tracking is identified for maintainer triage without inventing issue completion state.
+- [ ] Story IDs and issue/story references are valid without inferring completion state from the batch.
 - [ ] The note remains an index and does not copy full issue bodies or backlog acceptance criteria.
+- [ ] Migration-map completeness, vault link/orphan validation, and legacy cutover are owned by HELIOS-295/HELIOS-296, not this story.
+- [ ] Findings arriving after consolidation are handed to HELIOS-295 for integration rather than silently omitted.
 
 ### Verification
 
@@ -1213,8 +1223,8 @@ Integrate all subject notes into a coherent vault, perform cross-note review, va
 ### Deliverables
 
 - Finalized `knowledge/Home.md` and `knowledge/Migration Map.md`
-- A source-to-note coverage review
-- Link, orphan, property, and stale-reference validation
+- A standard-library-only documentation validation script and an explicit GO/NO-GO integration result
+- A source-to-note and legacy-link coverage review
 - Review evidence recorded on the GitHub issue
 
 ### Acceptance criteria
@@ -1223,20 +1233,30 @@ Integrate all subject notes into a coherent vault, perform cross-note review, va
 - [ ] Every vault note has inbound navigation, valid properties where required, and intentional related links; no orphan drafts remain.
 - [ ] Each cross-cutting subject has one canonical owner and other notes link to it rather than repeating it.
 - [ ] Current-versus-planned labels are consistent across module, concept, operations, and known-issue notes.
+- [ ] All cutover notes have `verification: source-verified`; the migration-in-progress notice remains until HELIOS-296.
 - [ ] `Home.md` and hub notes contain concise annotations, not copied introductions from every linked note.
-- [ ] Wikilinks or the approved Markdown-link convention work in Obsidian, and repository/source links are valid.
-- [ ] The migration map records a reviewed disposition for every legacy document and asset, including `docs/backlog/` remaining in place.
+- [ ] Every forward-link handoff is resolved. No empty placeholders, broken canonical links, or reverse dependencies remain.
+- [ ] The approved Markdown-link convention works in both plain repository views and Obsidian; repository/source links are valid.
+- [ ] The migration map contains a reviewed row for every tracked `docs/` path, including assets and retained backlog files, with successor and section where applicable or an archive rationale.
+- [ ] Relevant old sections and anchors have a mapped destination where a legacy document splits across notes. Repository-owned live links have update targets; legacy-to-legacy links are consolidated rather than left dependent on files scheduled for deletion.
+- [ ] Historical references inside merged `docs/backlog/**` batches remain unchanged under a documented checker allowlist; retained operational paths are required to resolve.
+- [ ] A standard-library-only checker, such as `scripts/docs/validate_docs.py`, validates migration-map completeness, note links/anchors and properties, Home reachability, unresolved handoffs, and non-allowlisted references to retiring paths.
+- [ ] The checker has a post-cutover mode that verifies retired paths are absent, retained paths remain, successors resolve, notes are reachable, and stale live references are absent.
+- [ ] A lightweight CI docs job runs the checker and `python3 scripts/backlog/sync_issues.py --list`. It does not require Docker, authenticated `gh`, or network access beyond checkout.
 - [ ] Relevant Go tests and documentation checks pass, with any environment-limited verification stated explicitly.
-- [ ] A legacy Git tag name and pre-migration commit are recorded before deletion begins.
+- [ ] The integration result is explicitly GO or NO-GO. NO-GO leaves the repository in coexistence with legacy `docs/` authoritative and performs no deletion or README/AGENTS switch.
+- [ ] GO records the legacy Git tag name, pre-migration commit, tag requirement before deletion, and rollback procedure. This story itself does not delete legacy files or retarget repository guidance.
 
 ### Verification
 
 ```text
 Open knowledge/ directly as an Obsidian vault and exercise graph/backlink navigation.
-Run link, orphan, property, and stale docs/ reference checks.
+python3 scripts/docs/validate_docs.py --pre-cutover
+python3 scripts/backlog/sync_issues.py --list
 make build
 make unit
 make test-makefile
+Record GO/NO-GO and the baseline commit/tag on the GitHub issue.
 ```
 
 ---
@@ -1264,16 +1284,18 @@ Execute the reviewed cutover: update repository references, preserve the approve
 
 ### Acceptance criteria
 
-- [ ] The pre-migration commit is tagged or otherwise recorded according to HELIOS-295 before deletion.
+- [ ] HELIOS-295 records GO before work begins, and the pre-migration commit is tagged before deletion.
+- [ ] The cutover is one focused, revertible PR. Reverting it restores both the legacy tree and repository guidance as one rollback unit.
 - [ ] `README.md` points to `knowledge/Home.md` and a small set of high-use notes instead of the old document table.
 - [ ] `AGENTS.md` directs contributors to the canonical vault and requires updating existing subject owners rather than creating duplicate summaries.
 - [ ] References such as `pkg/provider/composition_example_test.go` no longer point to retired documents.
-- [ ] `docs/backlog/` and its automation remain functional, and no story identity or completion state is changed by the cutover.
+- [ ] `docs/backlog/` and its automation remain functional, and no story identity or completion state is changed by the cutover. Historical references inside merged backlog batches remain unchanged.
 - [ ] Only documents marked retire/archive in the completed migration map are removed; the Git baseline remains the archive.
-- [ ] No forest of legacy redirect stubs is introduced. If a temporary pointer is approved, it has an explicit removal condition.
+- [ ] No redirect-stub forest is created. Live repository-owned links are updated directly; the migration map plus legacy Git tag preserve historical navigation.
 - [ ] `docs/Helios.excalidraw` and `docs/helios.code-workspace` receive explicit reviewed dispositions rather than being copied automatically.
-- [ ] Final repository search finds no unintended references to removed files.
-- [ ] The vault, backlog sync dry-run, and relevant build/test checks still pass after cutover.
+- [ ] Post-cutover validation verifies retired paths are absent, retained paths remain, successor links resolve, notes are reachable, and no unintended references remain.
+- [ ] The vault, relevant build/test checks, and merged backlog synchronization workflow still pass after cutover. Environment-limited local checks are not represented as passing.
+- [ ] A material knowledge or navigation regression after merge triggers a full cutover-PR revert rather than piecemeal file restoration.
 
 ### Verification
 
@@ -1281,9 +1303,10 @@ Execute the reviewed cutover: update repository references, preserve the approve
 git diff --check
 make build
 make unit
-python3 scripts/backlog/sync_issues.py --all --dry-run
-Search for references to retired docs/ paths.
-Review the final tree and migration map on the GitHub issue.
+python3 scripts/docs/validate_docs.py --post-cutover
+python3 scripts/backlog/sync_issues.py --list
+Review the final tree, link inventory, and migration map on the GitHub issue.
+Verify the merged backlog synchronization workflow result before closing the issue.
 ```
 
 ---
@@ -1309,4 +1332,6 @@ Review the final tree and migration map on the GitHub issue.
 - Copying the legacy tree into an in-vault archive or manufacturing ADRs for every old design document.
 - Documenting generated `helios.pb.go` internals, personal IDE workspace files, build outputs, or secrets.
 - Adding a documentation framework, generated API-doc pipeline, or required Obsidian community plugins.
+- Making Python, `gh`, or documentation validation prerequisites for `make build` or `make unit`; vendoring a Python runtime or rewriting backlog automation for this documentation effort.
+- Guaranteeing arbitrary external bookmarks through redirect stubs, or rewriting historical references in merged backlog batches.
 - Claiming that Docker integration, nightly CI, or another environment-dependent verification ran when it did not.
