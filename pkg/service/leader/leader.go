@@ -869,9 +869,11 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 				}
 				workers[i].Volumes[hostDir] = "/helios/project"
 			}
-			if _, err := l.core.CreateAndStartNode(ctx, workers[i], networkName); err != nil {
+			created, err := l.core.CreateAndStartNode(ctx, workers[i], networkName)
+			if err != nil {
 				return fmt.Errorf("bootstrap: worker %s: %w", workers[i].Name, err)
 			}
+			createdNodes = append(createdNodes, created)
 			log.Printf("bootstrap: started worker %s", workers[i].Name)
 		}
 
@@ -913,23 +915,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	}
 	resourceState := l.core.ResourceState()
 	if resourceState == nil {
-		resourceState = &model.ClusterResourceState{
-			ClusterID:   model.ClusterID(clstr.Name),
-			ClusterName: clstr.Name,
-			UpdatedAt:   time.Now().UTC(),
-		}
-		for _, node := range createdNodes {
-			rs := model.NewResourceState(
-				model.ResourceID{Cluster: clstr.Name, Name: node.Name},
-				"docker",
-				node.EffectiveType(),
-				desired.Revision,
-			)
-			rs.ProviderID = node.Id
-			rs.Status = model.ResourceStatusFromNodeStatus(node.Status)
-			rs.DependsOn = append([]string(nil), node.DependsOn...)
-			resourceState.Resources = append(resourceState.Resources, *rs)
-		}
+		resourceState = bootstrapResourceState(clstr, desired, createdNodes)
 		l.core.SetResourceState(resourceState)
 	}
 	if err := consulStateStore.SaveResourceState(resourceState); err != nil {
@@ -944,6 +930,29 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	l.clusterCtrl.Shutdown()
 	log.Printf("bootstrap: complete — cluster %s is running, ephemeral leader exiting", clstr.Name)
 	return nil
+}
+
+// bootstrapResourceState builds the initial resource snapshot from the nodes
+// actually created during bootstrap, including workers.
+func bootstrapResourceState(clstr model.HCluster, desired *model.DesiredState, createdNodes []*compute.Node) *model.ClusterResourceState {
+	resourceState := &model.ClusterResourceState{
+		ClusterID:   model.ClusterID(clstr.Name),
+		ClusterName: clstr.Name,
+		UpdatedAt:   time.Now().UTC(),
+	}
+	for _, node := range createdNodes {
+		rs := model.NewResourceState(
+			model.ResourceID{Cluster: clstr.Name, Name: node.Name},
+			"docker",
+			node.EffectiveType(),
+			desired.Revision,
+		)
+		rs.ProviderID = node.Id
+		rs.Status = model.ResourceStatusFromNodeStatus(node.Status)
+		rs.DependsOn = append([]string(nil), node.DependsOn...)
+		resourceState.Resources = append(resourceState.Resources, *rs)
+	}
+	return resourceState
 }
 
 // waitForWorker polls the actor cluster until a Worker grain responds to a

@@ -27,4 +27,4 @@ Helios is a WIP proof-of-concept AI-first Docker/compute orchestrator written in
 
 ## Maintenance Rule
 
-When making changes to the codebase, update the corresponding doc in `docs/` to reflect those changes. This keeps the documentation accurate as the single source of truth for each area. If a change spans multiple areas, update all relevant docs.
+When making changes to the codebase, update the canonical doc for the affected subject. Each fact has one home: `model.md` owns domain types, `clustering.md` owns Consul key schema/persistence semantics, `service-orchestration.md` owns lifecycle behavior, `cli-tui.md` owns command behavior, and `architecture-baseline.md` owns current-state/state-ownership analysis. Do not copy key schemas, lifecycle sequences, or API semantics between docs; link to the canonical section instead. If a change spans multiple areas, update each canonical doc but keep the details in their respective homes.

@@ -221,6 +221,8 @@ func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnRes
 			ok = existing == nil
 		case api.KVDelete, api.KVDeleteCAS:
 			ok = op.Verb == api.KVDelete || (existing != nil && existing.ModifyIndex == op.Index)
+		case api.KVDeleteTree:
+			ok = true
 		}
 		if !ok {
 			resp.Errors = append(resp.Errors, &api.TxnError{OpIndex: i, What: "operation failed"})
@@ -237,6 +239,12 @@ func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnRes
 			resp.Results = append(resp.Results, cloneKVPair(f.data[op.Key]))
 		case api.KVDelete, api.KVDeleteCAS:
 			delete(f.data, op.Key)
+		case api.KVDeleteTree:
+			for key := range f.data {
+				if len(key) >= len(op.Key) && key[:len(op.Key)] == op.Key {
+					delete(f.data, key)
+				}
+			}
 		}
 	}
 	return true, resp, &api.QueryMeta{}, nil
@@ -388,6 +396,42 @@ func TestStateStoreDeleteDesiredStateRemovesRevisions(t *testing.T) {
 	}
 	if _, err := store.LoadDesiredState("prod"); !IsKeyNotFound(err) {
 		t.Fatalf("current still exists, err = %v", err)
+	}
+	revisions, err := store.ListDesiredRevisions("prod")
+	if err != nil {
+		t.Fatalf("list revisions: %v", err)
+	}
+	if len(revisions) != 0 {
+		t.Fatalf("revisions remain after deletion: %v", revisions)
+	}
+}
+
+func TestStateStoreDeleteDesiredStateFencesConcurrentSave(t *testing.T) {
+	fake := newFakeKV()
+	store := testStateStore(fake)
+	rev1 := []byte(`{"cluster_name":"prod","revision":"rev1"}`)
+	rev2 := []byte(`{"cluster_name":"prod","revision":"rev2"}`)
+	if err := store.SaveDesiredSnapshot("prod", "rev1", rev1); err != nil {
+		t.Fatalf("save rev1: %v", err)
+	}
+
+	injected := false
+	fake.beforeTxn = func(api.KVTxnOps) {
+		if injected {
+			return
+		}
+		injected = true
+		fake.beforeTxn = nil
+		if err := store.SaveDesiredSnapshot("prod", "rev2", rev2); err != nil {
+			t.Fatalf("concurrent save: %v", err)
+		}
+	}
+
+	if err := store.DeleteDesiredState("prod"); err != nil {
+		t.Fatalf("delete desired: %v", err)
+	}
+	if _, err := store.LoadDesiredState("prod"); !IsKeyNotFound(err) {
+		t.Fatalf("current still exists after delete, err = %v", err)
 	}
 	revisions, err := store.ListDesiredRevisions("prod")
 	if err != nil {

@@ -231,11 +231,39 @@ func (s *StateStore) LoadDesiredState(cluster string) ([]byte, error) {
 	return pair.Value, nil
 }
 
+// DeleteDesiredState removes the current pointer and every revision snapshot
+// in one transaction. A concurrent SaveDesiredSnapshot must either complete
+// before the deletion transaction or fail and retry against the post-delete
+// state, so it cannot leave a pointer to a revision removed by delete-tree.
 func (s *StateStore) DeleteDesiredState(cluster string) error {
-	if err := s.delete(desiredKey(cluster)); err != nil {
-		return err
+	currentKey := desiredKey(cluster)
+	revisionPrefix := desiredRevisionPrefix(cluster)
+
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		currentPair, _, err := s.kv.Get(currentKey, nil)
+		if err != nil {
+			return fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
+		}
+
+		currentOp := &api.KVTxnOp{Verb: api.KVCheckNotExists, Key: currentKey}
+		if currentPair != nil {
+			currentOp.Verb = api.KVDeleteCAS
+			currentOp.Index = currentPair.ModifyIndex
+		}
+
+		ok, _, _, err := s.kv.Txn(api.KVTxnOps{
+			{Verb: api.KVDeleteTree, Key: revisionPrefix},
+			currentOp,
+		}, nil)
+		if err != nil {
+			return fmt.Errorf("consul kv transaction deleting desired state %q: %w", cluster, err)
+		}
+		if ok {
+			return nil
+		}
+		casBackoff(attempt)
 	}
-	return s.deleteTree(desiredRevisionPrefix(cluster))
+	return fmt.Errorf("consul kv transaction deleting desired state %q: concurrent modification after %d attempts", cluster, maxCASRetries)
 }
 
 // SaveDesiredRevision writes a revision-keyed snapshot using create-only CAS.

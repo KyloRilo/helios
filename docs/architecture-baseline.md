@@ -121,29 +121,14 @@ The CLI `down` command:
 
 ### 3.2 Consul KV
 
-| Key pattern | Data | Writer | Reader |
-|---|---|---|---|
-| `helios/clusters/<cluster>/state` | `ClusterMeta` JSON: cluster ID, revision, cluster name, network, manifest path | Bootstrap leader (state migration), CLI | CLI `down`, `ConsulStateStore.Load()` |
-| `helios/clusters/<cluster>/nodes/<name>` | `NodeState` JSON: name, container ID, status, depends_on | Bootstrap leader (state migration), HealthMonitor (on restart) | CLI `down`, `ConsulStateStore.Load()` |
-| `helios/clusters/<cluster>/desired/current` | Current `DesiredState` snapshot | Core create/apply, bootstrap, leader apply handler | Leader convergence handler, CLI/status paths |
-| `helios/clusters/<cluster>/desired/revisions/<revision>` | Immutable `DesiredState` snapshots | Core create/apply, bootstrap | Revision history, pruning, rollback support |
-| `helios/clusters/<cluster>/resources/state` | `ClusterResourceState` JSON | Core create/apply/start/stop/teardown, health recovery, bootstrap | Convergence handler, recovery |
-| `helios/clusters/<cluster>/resources/items/<key>` | Individual `ResourceState` JSON | Per-resource writes through `SaveSingleResourceState` | Future per-resource readers |
-| `helios/bootstrap/<cluster>/lock` | Literal `"locked"` | Bootstrap leader (Phase 2) | Normal leaders polling `IsBootstrapLocked()` |
-| `helios/bootstrap/<cluster>/raft-bootstrapped` | NodeID of CAS winner | First leader to win the CAS race | Same CAS call (read-modify-write) |
-
-**Consistency mode:** All reads use Consul's default consistency (leader-forwarded). No explicit `QueryOptions` are set — `nil` is passed in every `Get`, `List`, and `Health().Service()` call.
-
-**CAS/transactions:** New state keys use create-only CAS (`ModifyIndex: 0`); existing keys use bounded read/CAS retries. `CASKey()` (`consul.go`) remains the Raft bootstrap race guard. Desired snapshots use a transaction that creates/verifies the immutable revision and advances the current pointer atomically. Legacy node saves delete stale node keys and preserve cluster ID/revision. Pruning always retains the active revision and rejects retention below 1; desired-state deletion removes the revision tree.
-
-**Sessions/locks:** Not used. The bootstrap lock is a plain KV key, not a Consul session-based lock.
+Consul owns the durable cluster/node, desired-state, and resource-state records. The canonical key schema, CAS/transaction rules, and retention behavior live in [Consul KV State Store](clustering.md#consul-kv-state-store). The `helios/bootstrap/<cluster>/raft-bootstrapped` key is the Raft election race guard and is separate from application state.
 
 ### 3.3 In-memory state (Leader process)
 
 | Component | State held | Persistence |
 |---|---|---|
-| `CoreService.state` | `ClusterResourceState` — provider IDs, statuses, desired revisions, observation/operation metadata | Persisted to Consul KV after create, apply, start, stop, wait-for-exit, health recovery, and teardown through the production resource store. |
-| `CoreService.desired` | Expanded desired state used for planning/execution | Persisted after create/apply as an immutable revision plus current pointer. The pre-expansion snapshot is stored when available. |
+| `CoreService.state` | `ClusterResourceState` — provider IDs, statuses, desired revisions, observation/operation metadata | Persisted through Core's production resource store; see [CoreService durable state](service-orchestration.md#coreservice). |
+| `CoreService.desired` | Expanded desired state used for planning/execution | Persisted through Core's desired-state store; see [Consul KV State Store](clustering.md#consul-kv-state-store). |
 | `CoreService.conf` | The `HCluster` config (parsed HCL) | Never persisted. Re-read from filesystem on each request. |
 | `LeaderService.mtx` | `sync.RWMutex` guarding graph | Process-local only. |
 | `HealthMonitor.restartRecord` | Restart counts and backoff per node | Lost on restart. |
@@ -431,27 +416,4 @@ Workers respond to any request from any cluster member. They have no concept of 
 
 ## 10. Consul KV schema reference
 
-```
-helios/
-├── clusters/
-│   └── <cluster-name>/
-│       ├── state                    # ClusterMeta JSON
-│       │                            #   { cluster, network, manifest }
-│       │                            #   Written: bootstrap migration, CLI
-│       │                            #   Read: CLI down, state reload
-│       └── nodes/
-│           └── <node-name>          # NodeState JSON
-│                                    #   { name, id, status, depends_on }
-│                                    #   Written: bootstrap migration,
-│                                    #            HealthMonitor restart
-│                                    #   Read: CLI down, state reload
-└── bootstrap/
-    └── <cluster-name>/
-        ├── lock                     # Literal "locked"
-        │                            #   Written: bootstrap Phase 2
-        │                            #   Deleted: bootstrap Phase 7
-        │                            #   Read: leaders polling
-        └── raft-bootstrapped        # NodeID of CAS winner
-                                     #   CAS-written: leader self-org
-                                     #   ModifyIndex: 0 (create-if-not-exists)
-```
+The canonical key layout, write semantics, and retention rules are maintained in [Consul KV State Store](clustering.md#consul-kv-state-store). This baseline intentionally does not duplicate them.

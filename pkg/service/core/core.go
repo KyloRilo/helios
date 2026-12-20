@@ -578,32 +578,32 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	cs.deregisterAllNodes()
 
 	plan := cs.planner.DestroyPlan(cs.state)
-	if !plan.HasChanges() {
-		return nil
-	}
+	if plan.HasChanges() {
+		execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeDestroy)
+		persistErr := cs.persistState()
 
-	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeDestroy)
-	persistErr := cs.persistState()
-
-	if execResult.HasFailures() {
-		failed := make(map[string]string)
-		for _, ar := range execResult.Results {
-			if !ar.Success {
-				failed[ar.ResourceName] = ar.Error
+		if execResult.HasFailures() {
+			failed := make(map[string]string)
+			for _, ar := range execResult.Results {
+				if !ar.Success {
+					failed[ar.ResourceName] = ar.Error
+				}
 			}
+			return errors.Join(fmt.Errorf("Failed to destroy the following nodes => %s", failed), persistErr)
 		}
-		return errors.Join(fmt.Errorf("Failed to destroy the following nodes => %s", failed), persistErr)
-	}
-	if persistErr != nil {
-		return persistErr
+		if persistErr != nil {
+			return persistErr
+		}
+
+		networkName := "helios-" + cs.conf.Name
+		if nm, ok := cs.networkManager(); ok {
+			_ = nm.RemoveNetwork(ctx, networkName)
+		}
 	}
 
-	networkName := "helios-" + cs.conf.Name
-	if nm, ok := cs.networkManager(); ok {
-		_ = nm.RemoveNetwork(ctx, networkName)
-	}
-
-	// The cluster no longer exists: remove its durable state. Desired
+	// The cluster no longer exists: remove its durable state even when the
+	// destroy plan was already a no-op (for example, retrying cleanup after a
+	// previous teardown or when every resource is already terminal). Desired
 	// deletion also removes immutable revision snapshots.
 	var cleanupErr error
 	if cs.resourceStore != nil {

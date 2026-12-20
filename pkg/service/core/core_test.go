@@ -890,6 +890,42 @@ func TestCoreTeardownPersistsAndDeletesDurableState(t *testing.T) {
 	}
 }
 
+func TestCoreTeardownNoOpStillDeletesDurableState(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+
+	state := &model.ClusterResourceState{
+		ClusterID:   "test-cluster",
+		ClusterName: "test-cluster",
+		Resources: []model.ResourceState{
+			{
+				ID:       model.ResourceID{Cluster: "test-cluster", Name: "api"},
+				Provider: "docker",
+				Status:   model.ResStatusDestroyed,
+				Managed:  true,
+			},
+		},
+	}
+	svc.SetResourceState(state)
+	store.resources = nil
+	store.deletedDesired = nil
+	store.deletedResource = nil
+
+	if err := svc.TeardownCluster(context.Background()); err != nil {
+		t.Fatalf("TeardownCluster with no-op plan: %v", err)
+	}
+	if len(store.resources) != 0 {
+		t.Fatalf("no-op teardown persisted resource state: %d", len(store.resources))
+	}
+	if len(store.deletedResource) != 1 || store.deletedResource[0] != "test-cluster" {
+		t.Fatalf("deleted resource states = %v", store.deletedResource)
+	}
+	if len(store.deletedDesired) != 1 || store.deletedDesired[0] != "test-cluster" {
+		t.Fatalf("deleted desired states = %v", store.deletedDesired)
+	}
+}
+
 func TestHealthMonitorPersistsCompleteResourceState(t *testing.T) {
 	tp := newTestProvider()
 	store := &recordingStateStore{}

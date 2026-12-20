@@ -6,6 +6,7 @@ import (
 	pb "github.com/KyloRilo/helios/pkg/api/proto"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/service/core"
 )
 
@@ -245,6 +246,33 @@ func TestHandleConvergence_NilConsul(t *testing.T) {
 	resp := l.handleConvergence(&pb.ConvergenceRequest{ClusterName: "test"})
 	if resp.Error == "" {
 		t.Error("expected error with nil consul")
+	}
+}
+
+func TestBootstrapResourceStateIncludesWorkers(t *testing.T) {
+	clstr := model.HCluster{Name: "prod"}
+	desired := model.NewDesiredState(clstr)
+	created := []*compute.Node{
+		{Name: "helios-worker-1", Id: "worker-id", Status: compute.Up},
+		{Name: "helios-1", Id: "leader-id", Status: compute.Up},
+	}
+
+	state := bootstrapResourceState(clstr, desired, created)
+	if len(state.Resources) != 2 {
+		t.Fatalf("resources = %d, want 2", len(state.Resources))
+	}
+	worker := state.ResourceByName("helios-worker-1")
+	if worker == nil {
+		t.Fatal("worker missing from bootstrap resource snapshot")
+	}
+	if worker.ProviderID != "worker-id" {
+		t.Fatalf("worker provider ID = %q, want worker-id", worker.ProviderID)
+	}
+	if worker.Status != model.ResStatusActive {
+		t.Fatalf("worker status = %q, want active", worker.Status)
+	}
+	if leader := state.ResourceByName("helios-1"); leader == nil || leader.ProviderID != "leader-id" {
+		t.Fatalf("leader missing from bootstrap resource snapshot: %#v", leader)
 	}
 }
 
