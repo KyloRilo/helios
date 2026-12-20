@@ -112,6 +112,7 @@ Create the initial vault skeleton and the rules that all subject stories will fo
 - [ ] Source references use repository paths and symbols rather than unresolved wikilinks to Go files.
 - [ ] `Migration Map.md` contains one row for every tracked `docs/` path, including assets and retained backlog files, with disposition, successor and section or archive rationale, live-reference inventory, and review state.
 - [ ] `Home.md` labels the vault as migration-in-progress until HELIOS-296, while legacy `docs/` remains the authoritative guidance. Note verification metadata is not a story-completion status.
+- [ ] `Home.md` contains a compact maintenance rule and subject-to-canonical-note/source map. Source-changing PRs update affected notes or record a HELIOS-295 handoff through normal PR review; per-topic people/team notification rosters and a second dependency index are not introduced.
 - [ ] Notes are readable and navigable as plain Markdown without Obsidian. Obsidian graph/backlink views are an optional convenience; community plugins and machine-specific workspace state are not required.
 - [ ] No empty placeholder notes or orphan drafts are introduced.
 
@@ -204,6 +205,7 @@ Investigate the domain types used for desired state, observed state, resource st
 - [ ] Node lifecycle and error semantics link to the canonical provider or operation notes where appropriate.
 - [ ] Revision inputs and exclusions are summarized accurately, with implementation discrepancies routed to `Known Issues.md`.
 - [ ] Scope, identity, graph topology, and cross-store consistency are linked to their canonical concept notes rather than redefined.
+- [ ] Canonical `model.ComputeConvergence` report/status, staleness, and orphan semantics are owned here; reconciliation-time `DriftReport` behavior links to HELIOS-281 and convergence wire messages link to HELIOS-288 rather than receiving a second definition.
 - [ ] Tests used to establish important invariants are listed as source anchors.
 
 ### Verification
@@ -409,6 +411,7 @@ Investigate every durable and in-memory state owner. Produce the canonical owner
 
 - `pkg/model` desired, observed, resource, and operation state
 - `pkg/controller/consul`, `pkg/controller/raft`
+- `pkg/controller/vault/vault.go` for the durable/in-memory state and secret-ownership boundary; authentication and token flow remain owned by HELIOS-286
 - `pkg/service/leader`, `pkg/service/core`
 - `pkg/infra` observer, executor, operation executor, reconciler, recovery
 - Local state-file and Docker inspection paths
@@ -1088,6 +1091,7 @@ Investigate the runnable local workflows. Produce a practical operations note wi
 
 - `bin/helios/*.hcl`
 - `bin/docker/leader.Dockerfile`, `worker.Dockerfile`, entrypoints
+- `bin/docker/api.dockerfile` and its Makefile/CI references
 - `test/integration`
 - CLI command definitions
 - Local configuration/environment handling in source
@@ -1105,7 +1109,7 @@ Investigate the runnable local workflows. Produce a practical operations note wi
 - [ ] Docker-dependent integration setup, cleanup, and common failure diagnosis are covered.
 - [ ] State persistence and destructive cleanup warnings are explicit and do not expose secrets.
 - [ ] Command semantics and container internals link to their canonical notes rather than being repeated.
-- [ ] Any stale API Dockerfile or unavailable target is labeled and routed to known issues.
+- [ ] `bin/docker/api.dockerfile` and its build/CI references are checked against current source and cross-linked to HELIOS-268; stale or unavailable targets are labeled rather than presented as runnable.
 
 ### Verification
 
@@ -1173,7 +1177,7 @@ Consolidate findings captured incrementally during the subject investigations in
 
 ### Source investigation
 
-- Findings recorded by HELIOS-271 through HELIOS-293
+- Findings recorded by HELIOS-270 through HELIOS-293
 - `docs/known-issues.md` and all legacy documents
 - Open and closed GitHub issues
 - Existing backlog batches
