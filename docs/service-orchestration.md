@@ -34,7 +34,8 @@ digest of the exact snapshot bytes. The leader treats a supplied snapshot as aut
 manifest on that path, so plan and apply cannot silently diverge or lose CLI overrides. Snapshot shape, revision,
 digest, and cluster identity are validated before planning: the snapshot's `ClusterName` must equal the leader's
 configured cluster name and its `ClusterID` must equal the deterministic ID for that name. Cross-cluster snapshots
-are rejected before planning or persistence. `handleApplyPlan` plans before persisting desired state. Legacy
+are rejected before planning or persistence. `handleApplyPlan` plans before persisting desired state. The CLI
+sends no `manifest_path` on this path, so a mixed-version leader cannot fall back to its local manifest. Legacy
 path-only callers remain supported, but are still subject to revision and cluster identity checks. `PlanUpdate` expands and validates provider resources before diffing, then uses `DesiredState.DiffTargets()` and `DesiredState.DependencyMap()` to feed `graph.Diff`. `ApplyPlan` uses `DesiredState.ToHServices()` to bridge back to `NodeFromService` for execution:
 
 | Op | What ApplyPlan does |

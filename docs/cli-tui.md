@@ -50,7 +50,7 @@ Internally, infrastructure commands share a pipeline: `loadManifest` → `cluste
 
 **`convergence`**: Sends `ConvergenceRequest` to the leader grain. The leader reads desired state and resource state from Consul KV, runs `model.ComputeConvergence`, and returns the report. The CLI renders cluster-level status (converged/drifted/incomplete/unknown), resource summary counts, and a per-resource table with status, provider, health, provider ID, and flags (stale). Observations older than 5 minutes are flagged as stale. Gracefully handles missing desired state, missing resource state, and partial provider failures (unknown observations).
 
-**`apply`**: Evaluates the manifest once, sends `PlanUpdateRequest` with the serialized desired-state snapshot plus revision/SHA-256 binding, prints the plan, then sends the same snapshot in `ApplyPlanRequest`. Requires a running cluster — fails if Consul is unreachable or the leader grain is not responding. A non-empty `PlanUpdateResponse.error`, revision mismatch, or digest mismatch returns non-zero and does not send apply. “No changes detected” is printed only when the plan succeeded and contains no mutating actions. After apply, the CLI validates `OperationResponse.desired_revision` / `snapshot_sha256` when the leader returns them, so success is reported only if the leader applied the reviewed snapshot; responses from older leaders without these fields remain accepted for backward compatibility.
+**`apply`**: Evaluates the manifest once, sends `PlanUpdateRequest` with the serialized desired-state snapshot plus revision/SHA-256 binding, prints the plan, then sends the same snapshot in `ApplyPlanRequest`. Requires a running cluster — fails if Consul is unreachable or the leader grain is not responding. A non-empty `PlanUpdateResponse.error`, revision mismatch, or digest mismatch returns non-zero and does not send apply. “No changes detected” is printed only when the plan succeeded and contains no mutating actions. After apply, the CLI requires `OperationResponse.desired_revision` / `snapshot_sha256` to match the reviewed snapshot, so success is reported only if the leader confirms the binding. Older leaders that omit these fields fail closed: `manifest_path` is omitted from snapshot-bound plan/apply requests, so a mixed-version leader cannot silently apply its own manifest and report legacy success.
 
 Helper functions:
 - `requireConsul()` — connects to Consul and returns an error if unavailable (used by `apply` and `status`)
@@ -58,7 +58,7 @@ Helper functions:
 - `leaderRequest(client, clusterName, msg)` — sends a message to the leader grain with a 10s timeout
 - `desiredSnapshot` / `snapshotDigest` — serialize the evaluated desired state and compute the SHA-256 binding used by both plan and apply
 - `validatePlanResponse(plan, revision, digest)` — rejects explicit plan errors and revision/digest mismatches before any success or no-op output
-- `validateApplyResponse(result, revision, digest)` — verifies the leader's echoed applied revision/digest when present; legacy responses with neither field are accepted
+- `validateApplyResponse(result, revision, digest)` — requires the leader's echoed applied revision/digest to match; legacy responses without binding fields are rejected
 - `requireConsulForApply` / `newApplyClient` — narrow test seams for CLI failure-path and snapshot-binding tests
 
 ### `up` — Ephemeral Bootstrap Flow

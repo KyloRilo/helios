@@ -1016,21 +1016,16 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	}
 	defer client.Shutdown()
 
-	absPath, err := filepath.Abs(args[0])
-	if err != nil {
-		return err
-	}
-
 	// Bind planning and apply to one immutable snapshot. The leader must not
 	// re-read the manifest: doing so loses CLI variable overrides and can apply
-	// a different configuration than the one just reviewed.
+	// a different configuration than the one just reviewed. Requests omit
+	// manifest_path so an older leader cannot fall back to its local manifest.
 	desiredState := model.NewDesiredState(*desired)
 	snapshot, err := desiredSnapshot(desiredState)
 	if err != nil {
 		return err
 	}
 	planReq := &pb.PlanUpdateRequest{
-		ManifestPath:    absPath,
 		DesiredState:    snapshot,
 		DesiredRevision: desiredState.Revision,
 		SnapshotSha256:  snapshotDigest(snapshot),
@@ -1069,7 +1064,6 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 
 	fmt.Printf("\nApplying changes to cluster %q...\n", desired.Name)
 	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{
-		ManifestPath:    absPath,
 		DesiredState:    snapshot,
 		DesiredRevision: desiredState.Revision,
 		SnapshotSha256:  snapshotDigest(snapshot),
@@ -1130,13 +1124,11 @@ func validateApplyResponse(result *pb.OperationResponse, expectedRevision, expec
 	if result == nil {
 		return fmt.Errorf("apply failed: empty response from leader")
 	}
-	// Older leaders only return success/error. Preserve compatibility with
-	// them by treating a response without any binding fields as legacy.
-	if result.DesiredRevision == "" && result.SnapshotSha256 == "" {
-		return nil
-	}
+	// An older leader does not understand snapshot binding and may have applied
+	// its local manifest instead. Fail closed rather than report success for the
+	// reviewed snapshot.
 	if result.DesiredRevision == "" {
-		return fmt.Errorf("apply failed: leader did not return an applied desired revision")
+		return fmt.Errorf("apply failed: leader did not confirm the applied desired revision")
 	}
 	if expectedRevision != "" && result.DesiredRevision != expectedRevision {
 		return fmt.Errorf("apply revision mismatch: requested %q, leader applied %q", expectedRevision, result.DesiredRevision)

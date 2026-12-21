@@ -300,7 +300,11 @@ cluster "prod" {
 				SnapshotSha256:  req.SnapshotSha256,
 			}
 		},
-		onApply: func(req *pb.ApplyPlanRequest) { applyReq = req },
+		onApply: func(req *pb.ApplyPlanRequest) {
+			applyReq = req
+			base.apply.DesiredRevision = req.DesiredRevision
+			base.apply.SnapshotSha256 = req.SnapshotSha256
+		},
 	}
 	withFakeApply(t, client)
 
@@ -316,6 +320,11 @@ cluster "prod" {
 	if planReq.DesiredRevision != applyReq.DesiredRevision || planReq.SnapshotSha256 != applyReq.SnapshotSha256 {
 		t.Fatalf("plan/apply binding differs: %q/%q vs %q/%q",
 			planReq.DesiredRevision, planReq.SnapshotSha256, applyReq.DesiredRevision, applyReq.SnapshotSha256)
+	}
+	// An older leader ignores snapshot fields and falls back to ManifestPath.
+	// Keep it empty so mixed-version plan/apply fails closed instead.
+	if planReq.ManifestPath != "" || applyReq.ManifestPath != "" {
+		t.Fatalf("snapshot-bound requests must not carry a manifest fallback: %q / %q", planReq.ManifestPath, applyReq.ManifestPath)
 	}
 	if string(planReq.DesiredState) != string(applyReq.DesiredState) {
 		t.Fatal("apply did not reuse the exact planned snapshot")
@@ -374,8 +383,9 @@ func TestValidateApplyResponse(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "legacy leader without binding fields",
-			resp: &pb.OperationResponse{Success: true},
+			name:    "legacy leader without binding fields",
+			resp:    &pb.OperationResponse{Success: true},
+			wantErr: "leader did not confirm the applied desired revision",
 		},
 		{
 			name: "matching applied snapshot",
@@ -409,7 +419,7 @@ func TestValidateApplyResponse(t *testing.T) {
 				Success:        true,
 				SnapshotSha256: digest,
 			},
-			wantErr: "did not return an applied desired revision",
+			wantErr: "leader did not confirm the applied desired revision",
 		},
 		{
 			name: "missing applied digest",
@@ -434,6 +444,44 @@ func TestValidateApplyResponse(t *testing.T) {
 				t.Fatalf("expected %q error, got %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestApplyCLIFailsWhenLeaderOmitsSnapshotBinding(t *testing.T) {
+	manifest := filepath.Join(t.TempDir(), "cluster.hcl")
+	if err := os.WriteFile(manifest, []byte(`cluster "prod" {
+  service "api" {
+    image = "nginx:latest"
+  }
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// An older leader ignores snapshot fields and reports legacy success after
+	// applying its own manifest. The CLI must not report that as success.
+	base := &fakeApplyClient{apply: &pb.OperationResponse{Success: true}}
+	client := &recordingApplyClient{
+		fake: base,
+		onPlan: func(req *pb.PlanUpdateRequest) {
+			base.plan = &pb.PlanUpdateResponse{
+				HasChanges:      true,
+				Summary:         "create 1, update 0, replace 0, delete 0, noop 0, unknown 0",
+				DesiredRevision: req.DesiredRevision,
+				SnapshotSha256:  req.SnapshotSha256,
+			}
+		},
+	}
+	withFakeApply(t, client)
+
+	output, err := captureStdout(t, func() error {
+		return runApply([]string{manifest}, nil, nil)
+	})
+	if err == nil || !strings.Contains(err.Error(), "leader did not confirm the applied desired revision") {
+		t.Fatalf("expected unconfirmed snapshot error, got %v", err)
+	}
+	if strings.Contains(output, "updated successfully") {
+		t.Fatalf("must not report success without snapshot confirmation:\n%s", output)
 	}
 }
 
