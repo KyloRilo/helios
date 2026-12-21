@@ -1,0 +1,383 @@
+package raft
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"sync"
+	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model"
+)
+
+func TestDurable_SubmitOperationPersistsAcceptedBeforeMutation(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+
+	resp := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op}))
+	submitted, ok := resp.(SubmitOperationResult)
+	if !ok {
+		t.Fatalf("expected SubmitOperationResult, got %T: %v", resp, resp)
+	}
+	if submitted.Existing {
+		t.Fatal("new submission must not be marked existing")
+	}
+	if submitted.Operation.Status != model.OpAccepted {
+		t.Fatalf("status = %s, want accepted", submitted.Operation.Status)
+	}
+	if submitted.Operation.FencingToken == 0 {
+		t.Fatal("submit must allocate a fencing token")
+	}
+	if submitted.Operation.AcceptedAt == nil {
+		t.Fatal("accepted operation must record AcceptedAt")
+	}
+
+	stored := fsm.GetOperation(op.ID)
+	if stored == nil || stored.Status != model.OpAccepted {
+		t.Fatalf("operation was not persisted as accepted: %#v", stored)
+	}
+	active := fsm.GetActiveOp("prod")
+	if active == nil || active.OperationID != op.ID || active.FencingToken != submitted.Operation.FencingToken {
+		t.Fatalf("active op = %#v, want %s/%d", active, op.ID, submitted.Operation.FencingToken)
+	}
+	for _, task := range stored.Tasks {
+		if task.FencingToken != submitted.Operation.FencingToken {
+			t.Fatalf("task %s fencing token = %d, want %d", task.ID, task.FencingToken, submitted.Operation.FencingToken)
+		}
+	}
+}
+
+func TestDurable_SubmitOperationDuplicateReturnsOriginal(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+	cmd := makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})
+
+	first := mustApply(t, fsm, cmd).(SubmitOperationResult)
+	second := mustApply(t, fsm, cmd).(SubmitOperationResult)
+
+	if !second.Existing {
+		t.Fatal("duplicate submission must be marked existing")
+	}
+	if second.Operation.ID != first.Operation.ID {
+		t.Fatalf("duplicate returned %s, want original %s", second.Operation.ID, first.Operation.ID)
+	}
+	if second.Operation.FencingToken != first.Operation.FencingToken {
+		t.Fatalf("duplicate token = %d, want %d", second.Operation.FencingToken, first.Operation.FencingToken)
+	}
+	if len(fsm.ListOperations("prod")) != 1 {
+		t.Fatalf("duplicate created an extra operation: %d", len(fsm.ListOperations("prod")))
+	}
+}
+
+func TestDurable_SubmitOperationIdempotencyConflict(t *testing.T) {
+	fsm := NewOperationFSM()
+	first := model.NewOperationWithKey("prod", model.OpTypeApply, "rev1", "shared-key")
+	first.AddTasks(model.NewTask("", "web", "create"))
+	mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *first}))
+
+	conflicting := model.NewOperationWithKey("prod", model.OpTypeApply, "rev2", "shared-key")
+	conflicting.AddTasks(model.NewTask("", "db", "create"))
+	resp := applyCmd(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *conflicting}))
+
+	if !errors.Is(respAsError(resp), ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict, got %v", resp)
+	}
+	if fsm.GetOperation(conflicting.ID) != nil {
+		t.Fatal("conflicting operation must not be persisted")
+	}
+}
+
+func TestDurable_SubmitOperationRejectsSecondClusterMutation(t *testing.T) {
+	fsm := NewOperationFSM()
+	first := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *first}))
+
+	second := model.NewOperation("prod", model.OpTypeDestroy, "rev2")
+	resp := applyCmd(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *second}))
+	if !errors.Is(respAsError(resp), ErrClusterBusy) {
+		t.Fatalf("expected ErrClusterBusy, got %v", resp)
+	}
+	if fsm.GetOperation(second.ID) != nil {
+		t.Fatal("rejected operation must not be persisted")
+	}
+	active := fsm.GetActiveOp("prod")
+	if active == nil || active.OperationID != first.ID {
+		t.Fatalf("active ownership changed after rejection: %#v", active)
+	}
+}
+
+func TestDurable_SubmitOperationAllowsIndependentClusters(t *testing.T) {
+	fsm := NewOperationFSM()
+	prod := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	staging := model.NewOperation("staging", model.OpTypeApply, "rev1")
+
+	prodResult := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *prod})).(SubmitOperationResult)
+	stagingResult := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *staging})).(SubmitOperationResult)
+
+	if prodResult.Existing || stagingResult.Existing {
+		t.Fatal("independent cluster submissions must both be accepted")
+	}
+	if prodResult.Operation.FencingToken != 1 || stagingResult.Operation.FencingToken != 1 {
+		t.Fatalf("fencing generations must be per-cluster: prod=%d staging=%d",
+			prodResult.Operation.FencingToken, stagingResult.Operation.FencingToken)
+	}
+}
+
+func TestDurable_FencedUpdatesRejectLegacyUnfencedWriter(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+
+	resp := applyCmd(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID,
+		Status:      model.OpRunning,
+	}))
+	if !errors.Is(respAsError(resp), ErrStaleFencingToken) {
+		t.Fatalf("expected ErrStaleFencingToken for unfenced write, got %v", resp)
+	}
+
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		ClusterName:  "prod",
+		OperationID:  op.ID,
+		FencingToken: token,
+		Status:       model.OpRunning,
+	}))
+	if got := fsm.GetOperation(op.ID); got.Status != model.OpRunning {
+		t.Fatalf("fenced update did not apply: %s", got.Status)
+	}
+}
+
+func TestDurable_FencedTaskUpdatesRejectOldGeneration(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	op.AddTasks(model.NewTask("", "web", "create"))
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+	taskID := submitted.Operation.Tasks[0].ID
+
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token,
+	}))
+
+	resp := applyCmd(t, fsm, makeCmd(t, CmdUpdateTask, UpdateTaskPayload{
+		ClusterName:  "prod",
+		OperationID:  op.ID,
+		FencingToken: token - 1,
+		TaskID:       taskID,
+		Status:       model.TaskDispatched,
+	}))
+	if !errors.Is(respAsError(resp), ErrStaleFencingToken) {
+		t.Fatalf("expected ErrStaleFencingToken, got %v", resp)
+	}
+
+	mustApply(t, fsm, makeCmd(t, CmdUpdateTask, UpdateTaskPayload{
+		ClusterName:  "prod",
+		OperationID:  op.ID,
+		FencingToken: token,
+		TaskID:       taskID,
+		Status:       model.TaskDispatched,
+	}))
+	if got := fsm.GetOperation(op.ID).TaskByID(taskID); got.Status != model.TaskDispatched {
+		t.Fatalf("task status = %s, want dispatched", got.Status)
+	}
+}
+
+func TestDurable_CompleteOperationClearsOwnershipWithMatchingLease(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})).(SubmitOperationResult)
+	lease := StartOperationPayload{ClusterName: "prod", OperationID: op.ID, FencingToken: submitted.Operation.FencingToken}
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, lease))
+
+	mustApply(t, fsm, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName:  lease.ClusterName,
+		OperationID:  lease.OperationID,
+		FencingToken: lease.FencingToken,
+		Status:       model.OpSucceeded,
+	}))
+
+	if got := fsm.GetOperation(op.ID); got.Status != model.OpSucceeded {
+		t.Fatalf("status = %s, want succeeded", got.Status)
+	}
+	if active := fsm.GetActiveOp("prod"); active != nil {
+		t.Fatalf("terminal completion must clear active ownership: %#v", active)
+	}
+}
+
+func TestDurable_CompleteOperationWrongLeaseLeavesStateUntouched(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token,
+	}))
+
+	resp := applyCmd(t, fsm, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName:  "prod",
+		OperationID:  op.ID,
+		FencingToken: token + 1,
+		Status:       model.OpSucceeded,
+	}))
+	if resp == nil {
+		t.Fatal("expected stale lease completion to fail")
+	}
+	if got := fsm.GetOperation(op.ID); got.Status != model.OpRunning {
+		t.Fatalf("operation changed on rejected completion: %s", got.Status)
+	}
+	if active := fsm.GetActiveOp("prod"); active == nil || active.FencingToken != token {
+		t.Fatalf("active ownership changed on rejected completion: %#v", active)
+	}
+}
+
+func TestDurable_AcquireOperationAllocatesMonotonicGeneration(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+
+	first := mustApply(t, fsm, makeCmd(t, CmdAcquireOperation, AcquireOperationPayload{
+		ClusterName: "prod", OperationID: op.ID,
+	})).(OperationLeaseResult)
+	if first.FencingToken == 0 {
+		t.Fatal("acquire must allocate a token")
+	}
+
+	again := mustApply(t, fsm, makeCmd(t, CmdAcquireOperation, AcquireOperationPayload{
+		ClusterName: "prod", OperationID: op.ID,
+	})).(OperationLeaseResult)
+	if again.FencingToken != first.FencingToken {
+		t.Fatalf("idempotent acquire changed token: %d -> %d", first.FencingToken, again.FencingToken)
+	}
+
+	mustApply(t, fsm, makeCmd(t, CmdClearActiveOp, ClearActiveOpPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: first.FencingToken,
+	}))
+	next := mustApply(t, fsm, makeCmd(t, CmdAcquireOperation, AcquireOperationPayload{
+		ClusterName: "prod", OperationID: op.ID,
+	})).(OperationLeaseResult)
+	if next.FencingToken <= first.FencingToken {
+		t.Fatalf("re-acquire token = %d, want > %d", next.FencingToken, first.FencingToken)
+	}
+}
+
+func TestDurable_FencingGenerationSurvivesSnapshotRestore(t *testing.T) {
+	fsm := NewOperationFSM()
+	first := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *first})).(SubmitOperationResult)
+	oldToken := submitted.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: first.ID, FencingToken: oldToken,
+	}))
+	mustApply(t, fsm, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName: "prod", OperationID: first.ID, FencingToken: oldToken, Status: model.OpSucceeded,
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+
+	restored := NewOperationFSM()
+	if err := restored.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	second := model.NewOperation("prod", model.OpTypeApply, "rev2")
+	next := mustApply(t, restored, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *second})).(SubmitOperationResult)
+	if next.Operation.FencingToken <= oldToken {
+		t.Fatalf("token after restore = %d, want > %d", next.Operation.FencingToken, oldToken)
+	}
+}
+
+func TestDurable_ConcurrentSubmitSameIdempotencyKey(t *testing.T) {
+	fsm := NewOperationFSM()
+	base := model.NewOperationWithKey("prod", model.OpTypeApply, "rev1", "same-request")
+	base.AddTasks(model.NewTask("", "web", "create"))
+
+	const callers = 16
+	var wg sync.WaitGroup
+	results := make([]SubmitOperationResult, callers)
+	errs := make([]error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			op := *base
+			op.ID = model.NewOperation("prod", model.OpTypeApply, "rev1").ID
+			resp := applyCmd(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: op}))
+			if err := respAsError(resp); err != nil {
+				errs[idx] = err
+				return
+			}
+			results[idx] = resp.(SubmitOperationResult)
+		}(i)
+	}
+	wg.Wait()
+
+	var originalID string
+	for i := range results {
+		if errs[i] != nil {
+			t.Fatalf("caller %d: %v", i, errs[i])
+		}
+		if i == 0 {
+			originalID = results[i].Operation.ID
+			continue
+		}
+		if results[i].Operation.ID != originalID {
+			t.Fatalf("caller %d got operation %s, want %s", i, results[i].Operation.ID, originalID)
+		}
+	}
+	if len(fsm.ListOperations("prod")) != 1 {
+		t.Fatalf("concurrent duplicate submissions persisted %d operations", len(fsm.ListOperations("prod")))
+	}
+}
+
+func TestDurable_ConcurrentDifferentSubmissionsSerialize(t *testing.T) {
+	fsm := NewOperationFSM()
+	const callers = 16
+
+	var wg sync.WaitGroup
+	successes := make(chan SubmitOperationResult, callers)
+	busy := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			op := model.NewOperation("prod", model.OpTypeApply, "rev-"+string(rune('a'+idx)))
+			resp := applyCmd(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op}))
+			if err := respAsError(resp); err != nil {
+				busy <- err
+				return
+			}
+			successes <- resp.(SubmitOperationResult)
+		}(i)
+	}
+	wg.Wait()
+	close(successes)
+	close(busy)
+
+	if len(successes) != 1 {
+		t.Fatalf("successful submissions = %d, want exactly 1", len(successes))
+	}
+	for err := range busy {
+		if !errors.Is(err, ErrClusterBusy) {
+			t.Fatalf("expected ErrClusterBusy, got %v", err)
+		}
+	}
+}
+
+func respAsError(resp interface{}) error {
+	if resp == nil {
+		return nil
+	}
+	err, _ := resp.(error)
+	return err
+}
