@@ -289,7 +289,8 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 	}
 
 	log.Printf("health-monitor: node %s failed all %d restart attempts: %v", rs.ID.Key(), maxRetries, lastErr)
-	rs.Transition(model.ResStatusFailed)
+	transitionResource(rs, model.ResStatusFailed)
+	rs.SetProviderID("")
 	if err := hm.core.persistResourceState(); err != nil {
 		return errors.Join(lastErr, err)
 	}

@@ -24,6 +24,7 @@ type testProvider struct {
 	networkCreated map[string]bool
 	waitExitCode   int64
 	waitErr        error
+	createErr      error
 }
 
 func newTestProvider() *testProvider {
@@ -31,6 +32,13 @@ func newTestProvider() *testProvider {
 		FakeProvider:   infra.NewFakeProvider("docker"),
 		networkCreated: make(map[string]bool),
 	}
+}
+
+func (tp *testProvider) Create(ctx context.Context, node *compute.Node) (string, error) {
+	if tp.createErr != nil {
+		return "", tp.createErr
+	}
+	return tp.FakeProvider.Create(ctx, node)
 }
 
 func (tp *testProvider) CreateNetwork(_ context.Context, name string) error {
@@ -969,6 +977,24 @@ func TestCoreTeardownNoOpStillDeletesDurableState(t *testing.T) {
 	}
 }
 
+func TestCoreTeardownRemovesNetworkWhenStatePersistenceFails(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	store.resourceErr = errors.New("consul unavailable")
+
+	err := svc.TeardownCluster(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "consul unavailable") {
+		t.Fatalf("expected state persistence failure, got %v", err)
+	}
+	if tp.networkCreated["helios-test-cluster"] {
+		t.Fatal("cluster network was not removed after teardown persistence failure")
+	}
+}
+
 func TestHealthMonitorPersistsCompleteResourceState(t *testing.T) {
 	tp := newTestProvider()
 	store := &recordingStateStore{}
@@ -993,5 +1019,40 @@ func TestHealthMonitorPersistsCompleteResourceState(t *testing.T) {
 	api := latest.ResourceByName("api")
 	if api == nil || api.ProviderID == "" {
 		t.Fatalf("api missing from persisted recovery state: %#v", latest.Resources)
+	}
+}
+
+func TestHealthMonitorFailedRecoveryPersistsFailedStatus(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	for i := range svc.conf.Services {
+		svc.conf.Services[i].Restart = "always"
+	}
+	svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"api": true}})
+	tp.createErr = errors.New("create failed")
+	store.resources = nil
+
+	hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+	if err := hm.check(context.Background()); err == nil {
+		t.Fatal("expected health recovery to fail")
+	}
+
+	if len(store.resources) == 0 {
+		t.Fatal("expected failed recovery to persist resource state")
+	}
+	latest := store.resources[len(store.resources)-1]
+	api := latest.ResourceByName("api")
+	if api == nil {
+		t.Fatalf("api missing from persisted failed state: %#v", latest.Resources)
+	}
+	if api.Status != model.ResStatusFailed {
+		t.Fatalf("api status = %q, want %q", api.Status, model.ResStatusFailed)
+	}
+	if api.ProviderID != "" {
+		t.Fatalf("api provider ID = %q, want cleared", api.ProviderID)
 	}
 }

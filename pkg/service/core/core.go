@@ -577,10 +577,11 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	// Deregister all from service discovery first
 	cs.deregisterAllNodes()
 
+	var teardownErr error
 	plan := cs.planner.DestroyPlan(cs.state)
 	if plan.HasChanges() {
 		execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeDestroy)
-		persistErr := cs.persistState()
+		teardownErr = cs.persistState()
 
 		if execResult.HasFailures() {
 			failed := make(map[string]string)
@@ -589,16 +590,15 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 					failed[ar.ResourceName] = ar.Error
 				}
 			}
-			return errors.Join(fmt.Errorf("Failed to destroy the following nodes => %s", failed), persistErr)
+			teardownErr = errors.Join(fmt.Errorf("Failed to destroy the following nodes => %s", failed), teardownErr)
 		}
-		if persistErr != nil {
-			return persistErr
-		}
+	}
 
-		networkName := "helios-" + cs.conf.Name
-		if nm, ok := cs.networkManager(); ok {
-			_ = nm.RemoveNetwork(ctx, networkName)
-		}
+	// Remove the network even when destroy was a no-op or persistence failed.
+	// Both are retried on the next teardown call.
+	networkName := "helios-" + cs.conf.Name
+	if nm, ok := cs.networkManager(); ok {
+		_ = nm.RemoveNetwork(ctx, networkName)
 	}
 
 	// The cluster no longer exists: remove its durable state even when the
@@ -612,7 +612,7 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	if cs.desiredStore != nil {
 		cleanupErr = errors.Join(cleanupErr, cs.desiredStore.DeleteDesiredState(cs.state.ClusterName))
 	}
-	return cleanupErr
+	return errors.Join(teardownErr, cleanupErr)
 }
 
 // PlanUpdate generates an infra plan by comparing the new desired state against

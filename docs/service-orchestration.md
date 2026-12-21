@@ -25,7 +25,7 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 | `StopCluster` | Reverse | Stops nodes in reverse dependency order |
 | `TeardownCluster` | Reverse | Removes nodes in reverse dependency order, then removes the network |
 
-**Durable state:** Core accepts optional `model.DesiredStateStore` and `model.ResourceStateStore` (or a combined `StateStore`) through `CoreArgs`. CLI and leader composition roots wire the production `ConsulStateStore` whenever Consul is available. Apply persists the desired snapshot before provider mutation; create and apply persist the resulting desired state. Create, apply, start, stop, wait-for-exit, health recovery, and teardown persist resource state before returning. Failed lifecycle operations still save the state captured before returning the error. Teardown persists final resource state and then removes durable resource/desired state, including the no-op/retry path. Key layout, transaction boundaries, and retention behavior are documented once in [Consul KV State Store](clustering.md#consul-kv-state-store).
+**Durable state:** Core accepts optional `model.DesiredStateStore` and `model.ResourceStateStore` (or a combined `StateStore`) through `CoreArgs`. CLI and leader composition roots wire the production `ConsulStateStore` whenever Consul is available. Apply persists the desired snapshot before provider mutation; create and apply persist the resulting desired state. Create, apply, start, stop, wait-for-exit, health recovery, and teardown persist resource state before returning. Failed lifecycle operations still save the state captured before returning the error. Teardown persists final resource state and then removes durable resource/desired state, including the no-op/retry path. Network removal and durable cleanup still run when earlier teardown steps or persistence fail, so a retry can complete them. Key layout, transaction boundaries, and retention behavior are documented once in [Consul KV State Store](clustering.md#consul-kv-state-store).
 
 **Graph generation:** `GenGraph` converts `[]HService` into `[]*compute.Node` via the `NodeFromService` helper (exported, which uses functional options), builds a DAG topology from `depends_on`, and wraps it in a `ClusterGraph`.
 
@@ -85,7 +85,7 @@ If unhealthy:
 4. Retry loop (up to 3 attempts): rebuild a replacement from the service config (`NodeFromService`), create, start, and register. On partial failure (e.g. create succeeds but start fails), clean up the partial container before retrying.
 5. Update the original resource's provider ID and status.
 6. Persist the complete resource state through Core's production resource store and the new node state via `StatePersister` (if configured), so a leader restart loads correct provider IDs. Persistence failures are returned from the check/restart path.
-7. On total failure (all retries exhausted), set the resource status to `Failed` and persist it.
+7. On total failure (all retries exhausted), move the resource through valid lifecycle states to `Failed`, clear its stale provider ID, and persist it.
 
 **Circuit breaker:** `ResetRestarts(name)` clears the restart record for a node after manual intervention.
 
