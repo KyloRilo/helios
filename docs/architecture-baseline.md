@@ -83,9 +83,9 @@ When the CLI sends an `ApplyPlanRequest`:
 
 1. **Leader receives** the message via `Receive()` → `handleApplyPlan()`.
 2. **requireLeader()** checks `raft.State() == raft.Leader`. Rejects if not leader.
-3. **Acquire write lock** (`l.mtx.Lock()`).
-4. **Read manifest** from the filesystem path provided in the request.
-5. **Compute plan** via `CoreService.PlanUpdate()` — builds a `DiffTarget` list, runs `graph.Diff()`.
+3. **Validate the caller's snapshot** — the CLI evaluates the manifest once and sends the serialized `DesiredState`, desired revision, and SHA-256 snapshot digest. The same values are sent to `PlanUpdateRequest`, so plan and apply share one immutable snapshot and CLI variable overrides are preserved. Legacy requests without a snapshot still read `manifest_path`. The snapshot's cluster name and deterministic cluster ID must match the receiving leader's configured cluster; a snapshot for another cluster is rejected before planning or persistence.
+4. **Plan before persisting** — validate snapshot structure/revision/digest/cluster identity, expand and provider-validate the desired resources, then compute the plan. Validation or planning failures return `OperationResponse.error` without writing desired state.
+5. **Acquire write lock** (`l.mtx.Lock()`) in `PlanUpdate`/`ApplyPlan`; persist the validated desired state.
 6. **Apply plan** via `CoreService.ApplyPlan()` — iterates plan levels in topological order:
    - `OpCreate` → create container, start it, register with Consul.
    - `OpUpdate` → deregister old, stop old, remove old, create new, start new, register new. (Destroy-and-recreate; no in-place update.)
@@ -93,6 +93,8 @@ When the CLI sends an `ApplyPlanRequest`:
    - `OpNoop` → skip.
 7. **Rebuild graph** from the desired config, merge node IDs and statuses from the applied nodes.
 8. **Release lock**, respond to CLI.
+
+Planning failures are returned in `PlanUpdateResponse.error` (not `summary`); the CLI exits non-zero and only prints “No changes” after a successful plan with no mutating actions. `PlanUpdateResponse.snapshot_sha256` is empty when no snapshot bytes were supplied (legacy manifest-only plan), and echoes the digest only for caller-supplied snapshots.
 
 ### 2.5 Teardown flow
 
@@ -113,11 +115,13 @@ The CLI `down` command:
 |---|---|
 | **Storage** | Two BoltDB files per node: `logs.dat` (Raft log store) and `stable.dat` (term, vote). Plus file-based snapshots (retain 3). |
 | **What is replicated** | Election metadata (term, vote, cluster config) **plus operation records and per-cluster active-operation ownership** (HELIOS-020/021/023). |
-| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `update_operation`, `update_task`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes all operations and active-op assignments. |
+| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `update_operation`, `update_task`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes all operations and active-op assignments. Create rejects invalid operation/task state and duplicate operation IDs; active-op commands reject empty cluster/operation IDs. |
 | **What is NOT replicated** | Cluster infrastructure state (node IDs, container status), observed state, health data — these remain in Consul KV or in-memory. |
 | **Fencing** | `set_active_op` enforces monotonically increasing fencing tokens per cluster. A stale token is rejected by the FSM. `RaftService.LastIndex()` provides a monotonic base for token generation. |
 | **Per-cluster serialization** | Only one active operation per cluster can exist in the FSM. `set_active_op` replaces only with a higher fencing token. `clear_active_op` requires matching operation ID and token. |
-| **Read queries** | `GetOperation`, `ListOperations`, `NonTerminalOperations`, `GetActiveOp`, `CurrentFencingToken` — served from FSM in-memory state (not through Raft log). |
+| **Read queries** | `GetOperation`, `ListOperations`, `NonTerminalOperations`, `GetActiveOp`, `CurrentFencingToken` — served from FSM in-memory state (not through Raft log). Operation results and snapshots deep-copy tasks and pointer timestamps so callers cannot mutate FSM state. |
+| **Snapshot/restore safety** | `Snapshot()` clones operations under the FSM read lock and releases it before persistence, so `Persist` writes an immutable point-in-time copy without blocking mutations. `Restore` rejects unsupported schema versions, malformed JSON, inconsistent operation/task IDs and statuses, and duplicate idempotency keys, then swaps state atomically only after full validation. |
+| **Operation history retention** | **Currently unbounded.** All operations and idempotency entries are retained indefinitely in memory and included in every Raft snapshot. Monitor memory/snapshot growth; retention/compaction is not yet implemented. |
 
 ### 3.2 Consul KV
 
@@ -295,9 +299,9 @@ The in-memory graph is authoritative during operation, but Consul KV is what sur
 - Only the HealthMonitor writes individual node updates to Consul KV (and only on restart events).
 - A leader crash after apply but before the next health monitor tick loses all apply state from KV.
 
-### 7.5 Manifest read from filesystem at request time
+### 7.5 Manifest snapshot binding
 
-`handleApplyPlan()` reads the manifest from a filesystem path provided in the request message. If the file changes between plan and apply, the apply uses a different config than the plan showed. There is no content hash or revision binding.
+`handleApplyPlan()` still supports a filesystem path for legacy callers, but the production CLI path sends a serialized `DesiredState` snapshot in both plan and apply requests. The desired revision and a SHA-256 digest of the exact snapshot bytes bind the two requests together, so a file changing between plan and apply cannot alter the applied config and CLI variable overrides are not lost. The leader validates the snapshot before planning/persisting, but this is not yet a server-side plan cache: apply recomputes the plan against current resource state using the bound snapshot. `PlanUpdateResponse.snapshot_sha256` is empty for legacy manifest-only requests (no snapshot bytes were supplied); it is populated only when the caller sent a snapshot. Successful `OperationResponse` values echo the applied `desired_revision` and `snapshot_sha256`, and the CLI requires both to match. Snapshot-bound requests omit `manifest_path`, so an older leader cannot fall back to its local manifest and return an unconfirmed legacy success; responses without the binding fields fail closed.
 
 ### 7.6 Health monitor assumes healthy on query failure
 

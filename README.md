@@ -9,7 +9,7 @@ Define your environment using HCL. Helios evaluates your configuration, resolves
 
 The broader vision is to make distributed systems easier to build and operate without requiring developers to independently assemble and maintain an ecosystem of infrastructure and operational tooling.
 
-> **Project status:** Active development. The Docker provider, HCL configuration engine, dependency-aware execution, cluster lifecycle management, and foundational telemetry integrations are implemented. The broader observability experience and additional infrastructure providers are evolving.
+> **Project status:** Active development. The Docker provider, HCL configuration engine, dependency-aware execution, cluster lifecycle management, and foundational telemetry integrations are implemented. An opt-in AWS provider is implemented for explicitly configured application registries. The broader observability experience and additional infrastructure providers are evolving.
 
 ---
 
@@ -145,7 +145,7 @@ It is responsible for deployment execution, service management, and recovery.
 
 Provider implementations abstract infrastructure-specific operations behind a common interface.
 
-Docker is the current functional provider. Additional providers are planned.
+Docker is the default provider and is registered by `provider.NewDefaultRegistry`. The standalone AWS provider is implemented for VPC, subnet, security-group, route-table, EC2, EBS, network-interface, and IAM resources, but it is opt-in: applications must explicitly configure `aws.Config`, call `aws.New`, and register it in an application-built registry. GCP is planned, not implemented.
 
 ### Observability
 
@@ -211,13 +211,13 @@ See the [HCL Configuration Reference](docs/hcl-config.md) for the complete schem
 
 Helios separates infrastructure definitions from provider-specific execution.
 
-| Provider | Status |
-|---|---|
-| Docker | Functional |
-| AWS | Stub / planned |
-| GCP | Planned |
+| Provider | Implemented | Default-enabled | Opt-in | Planned |
+|---|---|---|---|---|
+| Docker | Yes: `infra.Provider`, build, wait, network, translation, and container lifecycle | Yes: `NewDefaultRegistry` and `NewDefaultExpanderRegistry` | No | No |
+| AWS | Yes: standalone `infra.Provider` and `Translator` for 9 infrastructure resource types, plus `AWSExpander` | No | Yes: configure `aws.Config`, call `aws.New`, and register the provider and expander | No |
+| GCP | No | No | No | Yes; no implementation or registration |
 
-Docker is the primary development and execution environment.
+Docker is the primary development and execution environment and requires an accessible Docker daemon.
 
 The provider abstraction is intended to evolve beyond container lifecycle management toward broader infrastructure provisioning capabilities.
 
