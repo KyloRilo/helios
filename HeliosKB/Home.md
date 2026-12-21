@@ -31,14 +31,14 @@ Helios is a Go proof-of-concept for orchestrating container and compute workload
 
 This is an index of the main areas, not a list of every file in the vault. The subject titles below are **planned** destinations and are linked only when their assigned stories create them. Source boundaries, story dependencies, and legacy dispositions live in the [Migration Map](Migration%20Map.md) and [documentation backlog](../docs/backlog/2026-12-20-obsidian-documentation.md).
 
-### `knowledge/`
+### `HeliosKB/`
 
-The vault root holds the navigation, architecture, and consolidated issue index.
+The vault root holds navigation, architecture, and the consolidated issue index.
 
-- **System Architecture and Manifest Boundaries** — package direction, system flows, and the split between internal infrastructure and user-workload manifests.
+- [System Architecture](System%20Architecture.md) — package direction, system flows, and the split between internal infrastructure and user-workload manifests.
 - **Known Issues and Tracking References** — the single revalidated index of implementation gaps, deferred work, and source/backlog links.
 
-### `knowledge/modules/`
+### `HeliosKB/modules/`
 
 Implementation-oriented notes for the major subsystems.
 
@@ -56,7 +56,7 @@ Implementation-oriented notes for the major subsystems.
 - **CLI and Entrypoints** — commands, flags, CLI composition, leader/worker startup, and execution modes.
 - **Terminal UI** — Bubble Tea screens, model/update flow, controls, live data, and mock-driven limitations.
 
-### `knowledge/concepts/`
+### `HeliosKB/concepts/`
 
 Cross-cutting rules that several modules need to reference without duplicating.
 
@@ -65,27 +65,27 @@ Cross-cutting rules that several modules need to reference without duplicating.
 - **Operations and Fencing** — operation/task states, idempotency, ownership generations, retries, and worker fencing.
 - **Health Checks and Recovery** — healthcheck translation, monitoring, restart decisions, observation failures, and recovery behavior.
 
-### `knowledge/reference/`
+### `HeliosKB/reference/`
 
 Concise lookup material rather than architectural narrative.
 
 - **HCL Schema** — blocks, fields, defaults, examples, and manifest-scope differences.
 - **Consul KV** — current keys, state semantics, consistency, CAS, sessions, migration, and guarantees.
 
-### `knowledge/operations/`
+### `HeliosKB/operations/`
 
 Task-oriented workflows for developers and operators.
 
 - **Build Test and CI** — Makefile targets, test categories, toolchain, generated code, and CI workflows.
 - **Local Cluster Operations** — prerequisites, sample manifests, command recipes, topology, state paths, and cleanup.
 
-### `knowledge/decisions/`
+### `HeliosKB/decisions/`
 
 Historical decision records with links to the current implementation.
 
 - **ADR-001 Raft Scope and State Ownership** — the original Raft scope options, decision, and consequences.
 
-### `knowledge/assets/`
+### `HeliosKB/assets/`
 
 Maintained diagrams and other supporting material only. Assets are not copied automatically from legacy docs and must have a current purpose.
 
