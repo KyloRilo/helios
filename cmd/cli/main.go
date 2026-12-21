@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -507,9 +506,9 @@ func teardownCluster(ctx context.Context, cs core.CoreService) error {
 	return nil
 }
 
-func persistStateAfterTeardown(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) error {
+func saveStateAfterTeardownFailure(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) error {
 	if err := saveState(store, state, nodes); err != nil {
-		return fmt.Errorf("persisting state after teardown: %w", err)
+		return fmt.Errorf("saving partial teardown state for retry: %w", err)
 	}
 	return nil
 }
@@ -519,7 +518,10 @@ func teardownClusterState(ctx context.Context, cs core.CoreService, store model.
 	if teardownError == nil {
 		return nil
 	}
-	return errors.Join(teardownError, persistStateAfterTeardown(store, state, cs.GetNodes()))
+	if saveErr := saveStateAfterTeardownFailure(store, state, cs.GetNodes()); saveErr != nil {
+		return fmt.Errorf("%w; %v", teardownError, saveErr)
+	}
+	return fmt.Errorf("%w; partial teardown state saved for retry", teardownError)
 }
 
 func resourceStatusFromNode(status compute.Status) model.ResourceStatus {

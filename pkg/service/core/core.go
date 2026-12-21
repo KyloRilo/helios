@@ -594,11 +594,17 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 		}
 	}
 
-	// Remove the network even when destroy was a no-op or persistence failed.
-	// Both are retried on the next teardown call.
+	var networkErr error
 	networkName := "helios-" + cs.conf.Name
 	if nm, ok := cs.networkManager(); ok {
-		_ = nm.RemoveNetwork(ctx, networkName)
+		if err := nm.RemoveNetwork(ctx, networkName); err != nil {
+			networkErr = fmt.Errorf("removing network %q: %w", networkName, err)
+		}
+	}
+	if cleanupErr := errors.Join(teardownErr, networkErr); cleanupErr != nil {
+		// Preserve durable state so a later teardown can retry the failed
+		// resource or network cleanup.
+		return cleanupErr
 	}
 
 	// The cluster no longer exists: remove its durable state even when the
@@ -612,7 +618,7 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	if cs.desiredStore != nil {
 		cleanupErr = errors.Join(cleanupErr, cs.desiredStore.DeleteDesiredState(cs.state.ClusterName))
 	}
-	return errors.Join(teardownErr, cleanupErr)
+	return cleanupErr
 }
 
 // PlanUpdate generates an infra plan by comparing the new desired state against

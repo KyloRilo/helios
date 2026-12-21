@@ -25,6 +25,7 @@ type testProvider struct {
 	waitExitCode   int64
 	waitErr        error
 	createErr      error
+	removeNetErr   error
 }
 
 func newTestProvider() *testProvider {
@@ -47,6 +48,9 @@ func (tp *testProvider) CreateNetwork(_ context.Context, name string) error {
 }
 
 func (tp *testProvider) RemoveNetwork(_ context.Context, name string) error {
+	if tp.removeNetErr != nil {
+		return tp.removeNetErr
+	}
 	delete(tp.networkCreated, name)
 	return nil
 }
@@ -992,6 +996,34 @@ func TestCoreTeardownRemovesNetworkWhenStatePersistenceFails(t *testing.T) {
 	}
 	if tp.networkCreated["helios-test-cluster"] {
 		t.Fatal("cluster network was not removed after teardown persistence failure")
+	}
+}
+
+func TestCoreTeardownNetworkFailurePreservesDurableStateForRetry(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	tp.removeNetErr = errors.New("network still in use")
+	store.deletedDesired = nil
+	store.deletedResource = nil
+
+	err := svc.TeardownCluster(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "network still in use") {
+		t.Fatalf("expected network removal failure, got %v", err)
+	}
+	if len(store.deletedResource) != 0 || len(store.deletedDesired) != 0 {
+		t.Fatalf("durable state deleted after failed cleanup: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
+	}
+
+	tp.removeNetErr = nil
+	if err := svc.TeardownCluster(context.Background()); err != nil {
+		t.Fatalf("TeardownCluster retry: %v", err)
+	}
+	if len(store.deletedResource) != 1 || len(store.deletedDesired) != 1 {
+		t.Fatalf("retry did not clean durable state: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
 	}
 }
 
