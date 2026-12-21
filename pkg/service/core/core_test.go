@@ -25,6 +25,7 @@ type testProvider struct {
 	waitExitCode   int64
 	waitErr        error
 	createErr      error
+	removeErr      error
 	removeNetErr   error
 }
 
@@ -40,6 +41,13 @@ func (tp *testProvider) Create(ctx context.Context, node *compute.Node) (string,
 		return "", tp.createErr
 	}
 	return tp.FakeProvider.Create(ctx, node)
+}
+
+func (tp *testProvider) Remove(ctx context.Context, node *compute.Node) error {
+	if tp.removeErr != nil {
+		return tp.removeErr
+	}
+	return tp.FakeProvider.Remove(ctx, node)
 }
 
 func (tp *testProvider) CreateNetwork(_ context.Context, name string) error {
@@ -1114,5 +1122,42 @@ func TestHealthMonitorFailedRecoveryPersistsFailedStatus(t *testing.T) {
 	}
 	if api.ProviderID != "" {
 		t.Fatalf("api provider ID = %q, want cleared", api.ProviderID)
+	}
+}
+
+func TestHealthMonitorFailedRecoveryPreservesIDWhenRemovalFails(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	for i := range svc.conf.Services {
+		svc.conf.Services[i].Restart = "always"
+	}
+	svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"api": true}})
+	oldID := svc.ResourceState().ResourceByName("api").ProviderID
+	tp.removeErr = errors.New("remove failed")
+	tp.createErr = errors.New("create failed")
+	store.resources = nil
+
+	hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+	if err := hm.check(context.Background()); err == nil {
+		t.Fatal("expected health recovery to fail")
+	}
+
+	if len(store.resources) == 0 {
+		t.Fatal("expected failed recovery to persist resource state")
+	}
+	latest := store.resources[len(store.resources)-1]
+	api := latest.ResourceByName("api")
+	if api == nil {
+		t.Fatalf("api missing from persisted failed state: %#v", latest.Resources)
+	}
+	if api.Status != model.ResStatusFailed {
+		t.Fatalf("api status = %q, want %q", api.Status, model.ResStatusFailed)
+	}
+	if api.ProviderID != oldID {
+		t.Fatalf("api provider ID = %q, want preserved %q", api.ProviderID, oldID)
 	}
 }

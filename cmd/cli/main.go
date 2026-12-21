@@ -651,12 +651,13 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	if err := cs.StopCluster(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "warning during stop: %s\n", err)
 	}
-	saveState(store, state, cs.GetNodes())
+	if err := saveState(store, state, cs.GetNodes()); err != nil {
+		return fmt.Errorf("saving state after stop: %w", err)
+	}
 
 	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
-	if err := cs.TeardownCluster(ctx); err != nil {
-		saveState(store, state, cs.GetNodes())
-		return fmt.Errorf("tearing down cluster: %w", err)
+	if err := teardownClusterState(ctx, cs, store, state); err != nil {
+		return err
 	}
 
 	if err := store.Remove(cluster.Name); err != nil {

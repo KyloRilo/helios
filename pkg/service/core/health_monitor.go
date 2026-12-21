@@ -231,8 +231,9 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 	}
 
 	oldNode.Status = compute.Down
-	if err := hm.core.controller.Remove(ctx, oldNode); err != nil {
-		log.Printf("health-monitor: remove %s failed: %v", rs.ID.Name, err)
+	oldRemoveErr := hm.core.controller.Remove(ctx, oldNode)
+	if oldRemoveErr != nil {
+		log.Printf("health-monitor: remove %s failed: %v", rs.ID.Name, oldRemoveErr)
 	}
 
 	svc := hm.findService(rs.ID.Key())
@@ -289,8 +290,12 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 	}
 
 	log.Printf("health-monitor: node %s failed all %d restart attempts: %v", rs.ID.Key(), maxRetries, lastErr)
+	if oldRemoveErr != nil {
+		lastErr = errors.Join(lastErr, fmt.Errorf("removing old container: %w", oldRemoveErr))
+	} else {
+		rs.SetProviderID("")
+	}
 	transitionResource(rs, model.ResStatusFailed)
-	rs.SetProviderID("")
 	if err := hm.core.persistResourceState(); err != nil {
 		return errors.Join(lastErr, err)
 	}

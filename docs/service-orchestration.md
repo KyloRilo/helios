@@ -42,7 +42,7 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 
 After applying, `ApplyPlan` rebuilds the cluster graph from the desired state's services and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config (`HCluster`) is derived from the desired state for backward compatibility with `findService` and service registration.
 
-**CLI integration:** `helios apply <manifest>` loads the desired manifest, sends the evaluated snapshot for plan, prints the plan, then sends the same snapshot to apply. Planning errors (`PlanUpdateResponse.error`), revision mismatches, and snapshot digest mismatches return non-zero before any apply request; “No changes” is printed only for a successful plan with no mutating actions. The leader persists the desired snapshot after plan validation and before provider mutation, and Core flushes resource state after execution. State-store failures are returned to the caller instead of being logged and ignored.
+**CLI integration:** `helios apply <manifest>` loads the desired manifest, sends the evaluated snapshot for plan, prints the plan, then sends the same snapshot to apply. Planning errors (`PlanUpdateResponse.error`), revision mismatches, and snapshot digest mismatches return non-zero before any apply request; “No changes” is printed only for a successful plan with no mutating actions. The leader persists the desired snapshot after plan validation and before provider mutation, and Core flushes resource state after execution. State-store failures are returned to the caller instead of being logged and ignored. Partial-teardown saves in `down` also return errors so operators know when retry state could not be updated.
 
 **Service registration:** CoreService defines a `ServiceRegistrar` interface with `RegisterService(ServiceRegistration)` and `DeregisterService(serviceID)` methods using its own domain types (`ServiceRegistration`, `ServiceHealthcheck`). When a registrar is set via `SetRegistrar`, lifecycle operations automatically register/deregister nodes with the service discovery layer:
 
@@ -85,7 +85,7 @@ If unhealthy:
 4. Retry loop (up to 3 attempts): rebuild a replacement from the service config (`NodeFromService`), create, start, and register. On partial failure (e.g. create succeeds but start fails), clean up the partial container before retrying.
 5. Update the original resource's provider ID and status.
 6. Persist the complete resource state through Core's production resource store and the new node state via `StatePersister` (if configured), so a leader restart loads correct provider IDs. Persistence failures are returned from the check/restart path.
-7. On total failure (all retries exhausted), move the resource through valid lifecycle states to `Failed`, clear its stale provider ID, and persist it.
+7. On total failure (all retries exhausted), move the resource through valid lifecycle states to `Failed` and persist it. Clear the old provider ID only if the old container was removed successfully; otherwise preserve it so the failed resource still identifies the potentially orphaned container for later cleanup.
 
 **Circuit breaker:** `ResetRestarts(name)` clears the restart record for a node after manual intervention.
 

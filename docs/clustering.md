@@ -68,6 +68,7 @@ helios/clusters/{cluster}/resources/items/{key}    → individual ResourceState 
 - **Retention:** Pruning orders by Consul `CreateIndex`, always retains the active revision, and rejects retention below 1. `DefaultDesiredStateRetention = 10`.
 - **Resource state:** `SaveResourceState` stores the complete cluster state with create-only CAS for new keys and bounded read/CAS retries for updates. `SaveSingleResourceState` provides per-resource CAS concurrency.
 - **Reads:** State reads use Consul's default consistency (leader-forwarded). Bootstrap lock inspection is the exception and requires a consistent read.
+- **Retry policy:** Both `putBytes` (legacy state) and the desired-snapshot/resource-state writers use bounded read/CAS retries (`maxCASRetries = 8`) with short linear backoff capped at 10ms. Exhausting the budget returns an error; callers surface it and preserve the prior state rather than silently dropping updates. `TestStateStoreBoundedCASRetries` covers this path.
 
 The `StateStore` (lower-level KV wrapper) is package-private — external code accesses it only through `ConsulController.StateStore()`. This section is the canonical key schema and persistence-semantics reference; other docs should link here rather than duplicate it.
 
