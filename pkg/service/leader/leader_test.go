@@ -5,6 +5,7 @@ import (
 
 	pb "github.com/KyloRilo/helios/pkg/api/proto"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/service/core"
@@ -246,6 +247,43 @@ func TestHandleConvergence_NilConsul(t *testing.T) {
 	resp := l.handleConvergence(&pb.ConvergenceRequest{ClusterName: "test"})
 	if resp.Error == "" {
 		t.Error("expected error with nil consul")
+	}
+}
+
+func TestCreateBootstrapWorkerPreservesDependencies(t *testing.T) {
+	reg := infra.NewRegistry()
+	if err := reg.Register(infra.NewFakeProvider("docker")); err != nil {
+		t.Fatalf("register fake provider: %v", err)
+	}
+	l, err := NewLeader(t.Context(), LeaderArgs{
+		Stub: true,
+		CoreArgs: core.CoreArgs{
+			Conf:     genClusterConfig(),
+			Registry: reg,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLeader: %v", err)
+	}
+	worker := model.HService{
+		Name:      "helios-worker-1",
+		Image:     "helios:local",
+		DependsOn: []string{"helios-1", "consul-1"},
+	}
+
+	created, err := l.createBootstrapWorker(t.Context(), worker, "helios-test", t.TempDir(), "helios:local")
+	if err != nil {
+		t.Fatalf("createBootstrapWorker: %v", err)
+	}
+
+	want := []string{"helios-1", "consul-1"}
+	if len(created.DependsOn) != len(want) {
+		t.Fatalf("created worker dependencies = %v, want %v", created.DependsOn, want)
+	}
+	for i := range want {
+		if created.DependsOn[i] != want[i] {
+			t.Fatalf("created worker dependencies = %v, want %v", created.DependsOn, want)
+		}
 	}
 }
 

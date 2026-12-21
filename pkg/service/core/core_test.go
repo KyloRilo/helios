@@ -706,11 +706,15 @@ type recordingStateStore struct {
 	desiredErr      error
 	resourceErr     error
 	deleteErr       error
+	onSaveDesired   func()
 }
 
 func (s *recordingStateStore) SaveDesiredState(state *model.DesiredState) error {
 	if s.desiredErr != nil {
 		return s.desiredErr
+	}
+	if s.onSaveDesired != nil {
+		s.onSaveDesired()
 	}
 	clone := *state
 	clone.Resources = append([]model.DesiredResource(nil), state.Resources...)
@@ -818,6 +822,11 @@ func TestCoreApplyPersistsResourceState(t *testing.T) {
 			{Name: "web", Image: "nginx", DependsOn: []string{"api"}},
 		},
 	})
+	store.onSaveDesired = func() {
+		if tp.Generation("web") != 0 {
+			t.Error("desired state was saved after provider creation began")
+		}
+	}
 	plan, err := svc.PlanUpdate(desired)
 	if err != nil {
 		t.Fatal(err)
@@ -835,6 +844,40 @@ func TestCoreApplyPersistsResourceState(t *testing.T) {
 	}
 	if len(store.desired) < 2 {
 		t.Fatal("expected apply to persist the desired snapshot")
+	}
+	if got := store.desired[len(store.desired)-1].Revision; got != desired.Revision {
+		t.Fatalf("persisted desired revision = %q, want %q", got, desired.Revision)
+	}
+}
+
+func TestCoreApplyPersistFailurePreventsExecution(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	store.desiredErr = errors.New("consul unavailable")
+
+	desired := desiredFromCluster(&model.HCluster{
+		Name: "test-cluster",
+		Services: []model.HService{
+			{Name: "db", Image: "postgres"},
+			{Name: "api", Image: "myapp:latest", DependsOn: []string{"db"}},
+			{Name: "web", Image: "nginx", DependsOn: []string{"api"}},
+		},
+	})
+	plan, err := svc.PlanUpdate(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = svc.ApplyPlan(context.Background(), plan, desired)
+	if err == nil || !strings.Contains(err.Error(), "consul unavailable") {
+		t.Fatalf("expected desired-state persistence error, got %v", err)
+	}
+	if got := tp.Generation("web"); got != 0 {
+		t.Fatalf("provider created web after desired-state persistence failed: generation %d", got)
 	}
 }
 

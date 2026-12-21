@@ -185,7 +185,7 @@ Runs every 30 seconds on the Raft leader only (`health_monitor.go`).
 
 ### 4.2 What recovery does not cover
 
-- **Interrupted operations.** If the leader crashes mid-apply, there is no mechanism to detect or resume partial state. Core persists resource state when an operation returns, so completed apply/destroy results and failed-resource state survive, but a crash can still lose progress within an in-flight operation.
+- **Interrupted operations.** If the leader crashes mid-apply, there is no mechanism to detect or resume partial state. Apply persists the requested desired revision before provider mutation, so convergence sees the in-flight intent and the revision survives a leader crash. Core also persists resource state when an operation returns, so completed apply/destroy results and failed-resource state survive, but a crash can still lose progress within an in-flight operation.
 - **Leader recovery.** A new leader does not load state from Consul KV on startup. The `ConsulStateStore.Load()` path exists but is only used by the CLI `down` command.
 - **Worker orphaning.** Workers execute builds independently. If the leader crashes after dispatching a build but before receiving the response, the build completes with no consumer for the result.
 
@@ -280,7 +280,7 @@ Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 
 ### 7.4 State durability and remaining divergence
 
-Create, apply, start, stop, wait-for-exit, health recovery, and teardown now persist resource state when they return, and create/apply persist desired state. A leader crash no longer loses all completed apply state. The remaining gaps are that normal leaders do not yet hydrate Core state before serving requests (HELIOS-221), reconcile only runs as a one-shot create pass (HELIOS-222), and in-flight operations interrupted mid-action still require recovery (HELIOS-210/212).
+Create, apply, start, stop, wait-for-exit, health recovery, and teardown now persist resource state when they return; create/apply persist desired state before provider mutation. A leader crash no longer loses the requested apply revision or completed apply state. The remaining gaps are that normal leaders do not yet hydrate Core state before serving requests (HELIOS-221), reconcile only runs as a one-shot create pass (HELIOS-222), and in-flight operations interrupted mid-action still require recovery (HELIOS-210/212).
 
 ### 7.5 Manifest read from filesystem at request time
 

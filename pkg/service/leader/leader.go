@@ -331,14 +331,15 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 	}
 	desired := model.NewDesiredState(manifest.Clusters[0])
 
+	if err := l.persistDesiredState(desired); err != nil {
+		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
+	}
+
 	plan, err := l.PlanUpdate(desired)
 	if err != nil {
 		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("computing plan: %v", err)}
 	}
 	if !plan.HasChanges() {
-		if err := l.persistDesiredState(desired); err != nil {
-			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
-		}
 		return &pb.OperationResponse{Success: true}
 	}
 
@@ -859,17 +860,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 
 	if len(workers) > 0 {
 		for i := range workers {
-			workers[i].DependsOn = nil
-			workers[i].Build = nil
-			workers[i].Image = heliosImage
-			resolveVolumePaths(&workers[i], hostDir)
-			if hostDir != "" {
-				if workers[i].Volumes == nil {
-					workers[i].Volumes = make(map[string]string)
-				}
-				workers[i].Volumes[hostDir] = "/helios/project"
-			}
-			created, err := l.core.CreateAndStartNode(ctx, workers[i], networkName)
+			created, err := l.createBootstrapWorker(ctx, workers[i], networkName, hostDir, heliosImage)
 			if err != nil {
 				return fmt.Errorf("bootstrap: worker %s: %w", workers[i].Name, err)
 			}
@@ -887,6 +878,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 
 	// Phase 5: Create all leaders using the shared helios image.
 	for i := range leaders {
+		leader := leaders[i]
 		leaders[i].DependsOn = nil
 		leaders[i].Build = nil
 		leaders[i].Image = heliosImage
@@ -895,6 +887,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("bootstrap: leader %s: %w", leaders[i].Name, err)
 		}
+		created.DependsOn = append([]string(nil), leader.DependsOn...)
 		createdNodes = append(createdNodes, created)
 		log.Printf("bootstrap: started %s", leaders[i].Name)
 	}
@@ -930,6 +923,30 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	l.clusterCtrl.Shutdown()
 	log.Printf("bootstrap: complete — cluster %s is running, ephemeral leader exiting", clstr.Name)
 	return nil
+}
+
+// createBootstrapWorker starts a worker with dependency edges cleared for
+// bootstrap ordering, then restores the original dependencies on the node
+// persisted for subsequent lifecycle operations.
+func (l *LeaderService) createBootstrapWorker(ctx context.Context, worker model.HService, networkName, hostDir, image string) (*compute.Node, error) {
+	dependsOn := append([]string(nil), worker.DependsOn...)
+	worker.DependsOn = nil
+	worker.Build = nil
+	worker.Image = image
+	resolveVolumePaths(&worker, hostDir)
+	if hostDir != "" {
+		if worker.Volumes == nil {
+			worker.Volumes = make(map[string]string)
+		}
+		worker.Volumes[hostDir] = "/helios/project"
+	}
+
+	created, err := l.core.CreateAndStartNode(ctx, worker, networkName)
+	if err != nil {
+		return nil, err
+	}
+	created.DependsOn = dependsOn
+	return created, nil
 }
 
 // bootstrapResourceState builds the initial resource snapshot from the nodes

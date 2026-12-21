@@ -645,10 +645,16 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 		Services: desired.ToHServices(),
 	}
 
+	// Persist desired intent before any provider mutation so convergence sees
+	// the requested revision and a leader crash cannot lose it.
+	if err := cs.persistDesiredState(); err != nil {
+		return err
+	}
+
 	// Ensure every desired resource is tracked before execution so the
 	// executor can persist provider IDs and operation metadata.
 	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
-	persistErr := cs.persistState()
+	persistErr := cs.persistResourceState()
 
 	// Register successfully created resources
 	cs.registerAllActiveNodes()

@@ -25,7 +25,7 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 | `StopCluster` | Reverse | Stops nodes in reverse dependency order |
 | `TeardownCluster` | Reverse | Removes nodes in reverse dependency order, then removes the network |
 
-**Durable state:** Core accepts optional `model.DesiredStateStore` and `model.ResourceStateStore` (or a combined `StateStore`) through `CoreArgs`. CLI and leader composition roots wire the production `ConsulStateStore` whenever Consul is available. Create, apply, start, stop, wait-for-exit, health recovery, and teardown persist resource state; create/apply also persist the desired snapshot. Failed lifecycle operations still save the state captured before returning the error. Teardown persists final resource state and then removes durable resource/desired state, including the no-op/retry path. Key layout, transaction boundaries, and retention behavior are documented once in [Consul KV State Store](clustering.md#consul-kv-state-store).
+**Durable state:** Core accepts optional `model.DesiredStateStore` and `model.ResourceStateStore` (or a combined `StateStore`) through `CoreArgs`. CLI and leader composition roots wire the production `ConsulStateStore` whenever Consul is available. Create and apply persist the desired snapshot before provider mutation; create, apply, start, stop, wait-for-exit, health recovery, and teardown persist resource state before returning. Failed lifecycle operations still save the state captured before returning the error. Teardown persists final resource state and then removes durable resource/desired state, including the no-op/retry path. Key layout, transaction boundaries, and retention behavior are documented once in [Consul KV State Store](clustering.md#consul-kv-state-store).
 
 **Graph generation:** `GenGraph` converts `[]HService` into `[]*compute.Node` via the `NodeFromService` helper (exported, which uses functional options), builds a DAG topology from `depends_on`, and wraps it in a `ClusterGraph`.
 
@@ -42,7 +42,7 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 
 After applying, `ApplyPlan` rebuilds the cluster graph from the desired state's services and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config (`HCluster`) is derived from the desired state for backward compatibility with `findService` and service registration.
 
-**CLI integration:** `helios apply <manifest>` loads the desired manifest, diffs against the persisted state, prints the plan, then applies it. The leader persists the desired snapshot before planning and Core persists desired/resource state after apply. State-store failures are returned to the caller instead of being logged and ignored.
+**CLI integration:** `helios apply <manifest>` loads the desired manifest, diffs against the persisted state, prints the plan, then applies it. The leader persists the desired snapshot before planning, Core persists the desired intent again before provider mutation, and Core flushes resource state after execution. State-store failures are returned to the caller instead of being logged and ignored.
 
 **Service registration:** CoreService defines a `ServiceRegistrar` interface with `RegisterService(ServiceRegistration)` and `DeregisterService(serviceID)` methods using its own domain types (`ServiceRegistration`, `ServiceHealthcheck`). When a registrar is set via `SetRegistrar`, lifecycle operations automatically register/deregister nodes with the service discovery layer:
 
@@ -122,8 +122,8 @@ The composition point for a leader node. Embeds `CoreService` and gates all clus
 5. **Wait for Consul** health (polls `/v1/status/leader` with 2s interval, 120s timeout)
 6. **Init Consul** via `NewConsulControllerWithAddr`, set token from env or Vault. **Set registrar** on CoreService so subsequent `CreateAndStartNode` calls register with Consul. **Retroactively register infra nodes** created before Consul was available. **Acquire bootstrap lock** via `SetBootstrapLock` — signals to real leaders that bootstrap is in progress. **Set Connect intentions** via `ensureIntentions(consulCtrl, clusterName)` — helios can reach out, external services cannot reach helios.
 7. **Init Proto.Actor** cluster so the ephemeral leader can coordinate with the worker
-8. **Create worker** from the shared `helios:local` image (no build needed), mount project directory, wait for it to join the actor cluster
-9. **Create all leaders** from the shared `helios:local` image (build blocks cleared, image set directly)
+8. **Create worker** from the shared `helios:local` image (no build needed), mount project directory, wait for it to join the actor cluster. Startup clears dependency edges only on the launched worker; persisted worker nodes retain their original `depends_on` metadata for teardown ordering.
+9. **Create all leaders** from the shared `helios:local` image (build blocks cleared, image set directly). Persisted leader nodes likewise retain their original dependency metadata.
 10. **Migrate state** from `FileStateStore` → `ConsulStateStore` via `MigrateState`, save the final legacy cluster/node metadata, desired snapshot, and complete resource state, and only then release the bootstrap lock. Migration and persistence errors abort bootstrap instead of being logged and ignored.
 11. **Release bootstrap lock** via `ReleaseBootstrapLock`, shutdown actor cluster, return
 
