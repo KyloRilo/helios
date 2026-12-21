@@ -29,34 +29,65 @@ Helios is a Go proof-of-concept for orchestrating container and compute workload
 
 ## Canonical subject map
 
-The “target note” column is the **planned** destination, not a claim that the note exists yet. Notes are created by their assigned story and linked from this page only when they exist. Source paths in backticks are investigation anchors, not file links.
+This is an index of the main areas, not a list of every file in the vault. The subject titles below are **planned** destinations and are linked only when their assigned stories create them. Source boundaries, story dependencies, and legacy dispositions live in the [Migration Map](Migration%20Map.md) and [documentation backlog](../docs/backlog/2026-12-20-obsidian-documentation.md).
 
-| Subject | Target note | Source boundary | Story |
-|---|---|---|---|
-| System architecture and manifest scopes | `knowledge/System Architecture.md` | `pkg/model`, `pkg/controller`, `pkg/infra`, `pkg/provider`, `pkg/service`, `cmd`, `bin/helios/*.hcl` | HELIOS-271 |
-| Domain model and resource state | `knowledge/modules/Domain Model.md` | `pkg/model` desired, observed, resource, convergence, revision, compute, and error types | HELIOS-272 |
-| HCL schema | `knowledge/reference/HCL Schema.md` | `pkg/model/config.go`, configuration tests, `bin/helios/*.hcl` | HELIOS-273 |
-| HCL evaluation and loading | `knowledge/modules/Configuration and HCL Evaluation.md` | `pkg/model/eval`, configuration parsing and CLI loading paths | HELIOS-274 |
-| Graph management and legacy diffs | `knowledge/modules/Graph and Planning.md` | `pkg/model/graph`, graph inspection and CLI graph/plan call sites | HELIOS-275 |
-| Constructs and resource identity | `knowledge/concepts/Constructs and Resource Identity.md` | `pkg/infra/construct.go`, `cluster.go`, `reference.go`, `expand.go`, compute identity | HELIOS-276 |
-| State ownership and consistency | `knowledge/concepts/State Ownership and Consistency.md` | Model state, Consul, Raft, Vault, leader/core services, Docker/local state | HELIOS-277 |
-| Operations and fencing | `knowledge/concepts/Operations and Fencing.md` | Operation model, Raft FSM, operation executor, recovery, retry, worker guard | HELIOS-278 |
-| Infrastructure runtime | `knowledge/modules/Infrastructure Runtime.md` | `pkg/infra` contracts, registry, controller, builder, construction, expansion, translation | HELIOS-279 |
-| Infrastructure planning and execution | `knowledge/modules/Planning and Execution.md` | `pkg/infra/planner.go`, `executor.go`, `operation_executor.go` | HELIOS-280 |
-| Reconciliation, drift, and recovery | `knowledge/modules/Reconciliation and Recovery.md` | Observer, drift, reconciler, recovery, retry, metrics, logger, worker guard | HELIOS-281 |
-| Legacy compute and storage controllers | `knowledge/modules/Compute and Storage Controllers.md` | `pkg/controller/compute`, `pkg/controller/storage` | HELIOS-282 |
-| Provider system and composition | `knowledge/modules/Provider System.md` | `pkg/infra` provider contracts plus `pkg/provider` Docker/AWS adapters and registry | HELIOS-283 |
-| Service orchestration | `knowledge/modules/Service Orchestration.md` | `pkg/service/core`, `leader`, `worker` and service entrypoints | HELIOS-284 |
-| Health checks and recovery | `knowledge/concepts/Health Checks and Recovery.md` | HCL healthchecks, Docker translation, Consul registration, health monitor | HELIOS-285 |
-| Cluster coordination | `knowledge/modules/Cluster Coordination.md` | Proto.Actor, Consul lifecycle, Raft service/FSM, Vault and container topology | HELIOS-286 |
-| Consul KV state and guarantees | `knowledge/reference/Consul KV.md` | Consul state store, migration, service registration and KV tests | HELIOS-287 |
-| API and actor messaging | `knowledge/modules/API and Messaging.md` | `pkg/api/proto/helios.proto`, actor grains, service message call sites | HELIOS-288 |
-| CLI and binary entrypoints | `knowledge/modules/CLI and Entrypoints.md` | `cmd/cli`, `cmd/leader`, `cmd/worker` and provider composition roots | HELIOS-289 |
-| Terminal UI | `knowledge/modules/Terminal UI.md` | `cmd/ui` model, views, styles, mock data and launch path | HELIOS-290 |
-| Build, test, and CI | `knowledge/operations/Build Test and CI.md` | Makefile, scripts, Go toolchain, workflows, setup action and tests | HELIOS-291 |
-| Local cluster operations | `knowledge/operations/Local Cluster Operations.md` | Sample manifests, Dockerfiles/entrypoints, CLI workflows, integration tests | HELIOS-292 |
-| Raft scope decision | `knowledge/decisions/ADR-001 Raft Scope and State Ownership.md` | Legacy Raft ADR plus current Raft/state context | HELIOS-293 |
-| Known issues and tracking | `knowledge/Known Issues.md` | Findings from subject investigations, current source, GitHub Issues and backlog references | HELIOS-294 |
+### `knowledge/`
+
+The vault root holds the navigation, architecture, and consolidated issue index.
+
+- **System Architecture and Manifest Boundaries** — package direction, system flows, and the split between internal infrastructure and user-workload manifests.
+- **Known Issues and Tracking References** — the single revalidated index of implementation gaps, deferred work, and source/backlog links.
+
+### `knowledge/modules/`
+
+Implementation-oriented notes for the major subsystems.
+
+- **Domain Model** — desired, observed, resource, convergence, revision, compute, and error types.
+- **Configuration and HCL Evaluation** — evaluation order, variables, locals, functions, dynamic blocks, and configuration loading.
+- **Graph and Planning** — graph topology, dependency ordering, serialization, inspection, and legacy plan diffs.
+- **Infrastructure Runtime** — provider contracts, registries, controllers, builders, construction, expansion, and translation.
+- **Planning and Execution** — infrastructure plan actions, lifecycle execution, operation execution, and concurrency.
+- **Reconciliation and Recovery** — observation, drift, report/correction behavior, retry, recovery, and runtime signals.
+- **Compute and Storage Controllers** — the legacy controller delegation chain, Docker implementation, cloud shims, and storage status.
+- **Provider System and Composition** — provider capabilities, Docker/AWS support, registration, translation, expansion, and credentials.
+- **Service Orchestration** — Core, leader, and worker responsibilities, bootstrap, lifecycle, and build delegation.
+- **Cluster Coordination** — Proto.Actor, Consul lifecycle, Raft services/FSM, Vault, and coordination topology.
+- **API and Messaging** — protobuf message groups, actor grain contracts, and request/response flows.
+- **CLI and Entrypoints** — commands, flags, CLI composition, leader/worker startup, and execution modes.
+- **Terminal UI** — Bubble Tea screens, model/update flow, controls, live data, and mock-driven limitations.
+
+### `knowledge/concepts/`
+
+Cross-cutting rules that several modules need to reference without duplicating.
+
+- **Constructs and Resource Identity** — scope, canonical keys, references, outputs, expansion, and lifecycle categories.
+- **State Ownership and Consistency** — the canonical map of durable and in-memory state, consistency boundaries, and failure windows.
+- **Operations and Fencing** — operation/task states, idempotency, ownership generations, retries, and worker fencing.
+- **Health Checks and Recovery** — healthcheck translation, monitoring, restart decisions, observation failures, and recovery behavior.
+
+### `knowledge/reference/`
+
+Concise lookup material rather than architectural narrative.
+
+- **HCL Schema** — blocks, fields, defaults, examples, and manifest-scope differences.
+- **Consul KV** — current keys, state semantics, consistency, CAS, sessions, migration, and guarantees.
+
+### `knowledge/operations/`
+
+Task-oriented workflows for developers and operators.
+
+- **Build Test and CI** — Makefile targets, test categories, toolchain, generated code, and CI workflows.
+- **Local Cluster Operations** — prerequisites, sample manifests, command recipes, topology, state paths, and cleanup.
+
+### `knowledge/decisions/`
+
+Historical decision records with links to the current implementation.
+
+- **ADR-001 Raft Scope and State Ownership** — the original Raft scope options, decision, and consequences.
+
+### `knowledge/assets/`
+
+Maintained diagrams and other supporting material only. Assets are not copied automatically from legacy docs and must have a current purpose.
 
 ## Documentation charter
 
