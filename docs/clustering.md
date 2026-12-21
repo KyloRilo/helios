@@ -29,6 +29,7 @@ Capabilities exposed:
 - `EnsureIntention(src, dst, action)` — upserts a Connect service intention (allow/deny)
 - `AcquireBootstrapLock(ctx, cluster, owner)` — atomically acquires `helios/bootstrap/{cluster}/lock` using a Consul session with a 15-second TTL, 1-second lock-delay, and renewal while the owner is alive
 - `InspectBootstrapLock(cluster)` — distinguishes free, held, expired/released, malformed legacy, and Consul query-failure states
+- `ErrBootstrapLockLost` — cancellation cause used when the session-backed lease is lost; bootstrap persistence paths check it before writing
 - `BootstrapLockLease.Release()` — releases only the caller's owned session; repeated releases are safe
 - `SetBootstrapLock(cluster)` / `ReleaseBootstrapLock(cluster)` — compatibility wrappers retaining the lock on the controller until explicit release
 - `IsBootstrapLocked(cluster)` — reports whether the lock has a live session, returning errors for malformed legacy keys

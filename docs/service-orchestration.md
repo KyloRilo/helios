@@ -129,8 +129,8 @@ The composition point for a leader node. Embeds `CoreService` and gates all clus
 7. **Init Proto.Actor** cluster so the ephemeral leader can coordinate with the worker
 8. **Create worker** from the shared `helios:local` image (no build needed), mount project directory, wait for it to join the actor cluster
 9. **Create all leaders** from the shared `helios:local` image (build blocks cleared, image set directly)
-10. **Migrate state** from `FileStateStore` → `ConsulStateStore` via `MigrateState`
-11. **Release the owned bootstrap lock lease** via `BootstrapLockLease.Release`, shutdown actor cluster, return. A deferred release covers failure exits, and a lost lease cancels in-progress work.
+10. **Migrate state** from `FileStateStore` → `ConsulStateStore` via `MigrateStateContext`. The final local state is saved first, then each destination write runs in a Consul transaction that checks the bootstrap lock's session before mutating the key. Cancellation and session fencing stop stale owners from writing further keys; the final cluster/node state spans multiple keys and is not one atomic transaction.
+11. **Release the owned bootstrap lock lease** via `BootstrapLockLease.Release`, shutdown actor cluster, return. A deferred release covers failure exits. A lost lease cancels in-progress work, and fenced Consul writes reject a stale session; already-written keys are not rolled back.
 
 After `Bootstrap()` returns, the ephemeral leader process exits. The real leaders, which have been polling the bootstrap lock via `WaitAndOrganize`, detect the release and proceed to Raft self-organization (see below).
 
@@ -183,4 +183,4 @@ Health monitor tests cover 9 scenarios in `core/core_test.go`: basic unhealthy r
 - `Receive` on CoreService uses a value receiver, but its current body only logs actor startup; Core is not registered as an actor kind, so no state mutation is currently lost. Revisit only if Core becomes actor-managed.
 - No shared cluster lifecycle interface between CoreService and LeaderService (the common actor surface is only `ActorService`).
 - `ApplyPlan` uses recreate strategy only — rolling updates tracked as an explicit deferral.
-- If the ephemeral bootstrap leader crashes mid-bootstrap, its Consul session expires and the bootstrap lock is released automatically after the 15-second TTL plus lock-delay.
+- If the ephemeral bootstrap leader crashes mid-bootstrap, its Consul session expires and the bootstrap lock is released automatically after the 15-second TTL plus lock-delay. If the session is lost after real leaders have started, the bootstrap context cancels further work and session-fenced Consul transactions reject writes from the stale owner; the cluster state writes are not atomic across all keys.

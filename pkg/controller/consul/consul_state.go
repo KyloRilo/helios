@@ -1,6 +1,7 @@
 package consul
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/hashicorp/consul/api"
 )
 
+var _ model.StateStore = (*ConsulStateStore)(nil)
+var _ model.ContextStateStore = (*ConsulStateStore)(nil)
 var _ model.DesiredStateStore = (*ConsulStateStore)(nil)
 var _ model.ResourceStateStore = (*ConsulStateStore)(nil)
 
@@ -18,27 +21,78 @@ type ConsulStateStore struct {
 }
 
 func newConsulStateStore(client *api.Client) *ConsulStateStore {
-	return &ConsulStateStore{store: NewStateStore(client)}
+	return newConsulStateStoreWithFence(client, "", "")
+}
+
+func newConsulStateStoreWithFence(client *api.Client, cluster, session string) *ConsulStateStore {
+	store := NewStateStore(client)
+	if session == "" {
+		return &ConsulStateStore{store: store}
+	}
+	store = store.withFence(&stateWriteFence{
+		lockKey: bootstrapLockKey(cluster),
+		session: session,
+	})
+	return &ConsulStateStore{store: store}
+}
+
+// StateStoreForBootstrapLease returns a store whose writes only succeed while
+// the supplied bootstrap lease still owns its Consul session. A missing lease
+// or session is rejected rather than silently producing an unfenced store.
+func (c *ConsulController) StateStoreForBootstrapLease(cluster string, lease *BootstrapLockLease) (*ConsulStateStore, error) {
+	if c == nil || c.client == nil {
+		return nil, fmt.Errorf("consul client is not initialized")
+	}
+	if lease == nil {
+		return nil, fmt.Errorf("bootstrap lock lease is required for fenced state writes")
+	}
+	session := lease.SessionID()
+	if session == "" {
+		return nil, fmt.Errorf("bootstrap lock lease has no session for fenced state writes")
+	}
+	return newConsulStateStoreWithFence(c.client, cluster, session), nil
 }
 
 func (c *ConsulStateStore) Save(state *model.ClusterState) error {
+	return c.saveContext(context.Background(), state)
+}
+
+// SaveContext persists the cluster metadata and each node only while ctx is
+// still valid. Because the state spans multiple KV keys, this is not an
+// all-or-nothing Consul transaction; cancellation stops subsequent writes
+// rather than rolling back earlier ones.
+func (c *ConsulStateStore) SaveContext(ctx context.Context, state *model.ClusterState) error {
+	return c.saveContext(ctx, state)
+}
+
+func (c *ConsulStateStore) saveContext(ctx context.Context, state *model.ClusterState) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+
 	meta := &ClusterMeta{
 		Cluster:  state.Cluster,
 		Network:  state.Network,
 		Manifest: state.Manifest,
 	}
-	if err := c.store.SaveClusterMeta(meta); err != nil {
+	if err := c.store.SaveClusterMetaContext(ctx, meta); err != nil {
 		return err
 	}
 
 	for _, n := range state.Nodes {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
 		ns := &NodeState{
 			Name:      n.Name,
 			Id:        n.Id,
 			Status:    string(n.Status),
 			DependsOn: n.DependsOn,
 		}
-		if err := c.store.SaveNodeState(state.Cluster, ns); err != nil {
+		if err := c.store.SaveNodeStateContext(ctx, state.Cluster, ns); err != nil {
 			return err
 		}
 	}
@@ -77,6 +131,10 @@ func (c *ConsulStateStore) Load(clusterName string) (*model.ClusterState, error)
 
 func (c *ConsulStateStore) Remove(clusterName string) error {
 	return c.store.DeleteCluster(clusterName)
+}
+
+func (c *ConsulStateStore) RemoveContext(ctx context.Context, clusterName string) error {
+	return c.store.DeleteClusterContext(ctx, clusterName)
 }
 
 func (c *ConsulStateStore) Exists(clusterName string) (bool, error) {

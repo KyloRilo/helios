@@ -10,6 +10,8 @@ import (
 	"github.com/hashicorp/consul/api"
 )
 
+var ErrBootstrapLockLost = errors.New("bootstrap lock ownership lost")
+
 const (
 	// BootstrapLockSessionTTL is the Consul session TTL backing the bootstrap
 	// lock. The session is renewed while the owner is healthy; if the owner
@@ -66,10 +68,44 @@ type bootstrapLockKV interface {
 	Get(key string, q *api.QueryOptions) (*api.KVPair, *api.QueryMeta, error)
 }
 
+type bootstrapSession interface {
+	ID() string
+	Stop()
+}
+
+type managedBootstrapSession struct {
+	id       string
+	done     chan struct{}
+	stopOnce sync.Once
+}
+
+func (s *managedBootstrapSession) ID() string {
+	return s.id
+}
+
+func (s *managedBootstrapSession) Stop() {
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		close(s.done)
+	})
+}
+
 type bootstrapLockManager struct {
 	kv             bootstrapLockKV
 	newLock        func(*api.LockOptions) (bootstrapLock, error)
+	newSession     func(cluster string) (bootstrapSession, error)
 	acquireTimeout time.Duration
+}
+
+func bootstrapSessionEntry(cluster string) *api.SessionEntry {
+	return &api.SessionEntry{
+		Name:      "helios-bootstrap-" + cluster,
+		TTL:       BootstrapLockSessionTTL.String(),
+		Behavior:  api.SessionBehaviorRelease,
+		LockDelay: BootstrapLockSessionLockDelay,
+	}
 }
 
 func newBootstrapLockManager(client *api.Client) *bootstrapLockManager {
@@ -77,6 +113,16 @@ func newBootstrapLockManager(client *api.Client) *bootstrapLockManager {
 		kv: client.KV(),
 		newLock: func(opts *api.LockOptions) (bootstrapLock, error) {
 			return client.LockOpts(opts)
+		},
+		newSession: func(cluster string) (bootstrapSession, error) {
+			entry := bootstrapSessionEntry(cluster)
+			id, _, err := client.Session().Create(entry, nil)
+			if err != nil {
+				return nil, err
+			}
+			done := make(chan struct{})
+			go client.Session().RenewPeriodic(entry.TTL, id, &api.WriteOptions{}, done)
+			return &managedBootstrapSession{id: id, done: done}, nil
 		},
 		acquireTimeout: bootstrapLockAcquireTimeout,
 	}
@@ -123,22 +169,22 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	session, err := m.newSession(cluster)
+	if err != nil {
+		return nil, fmt.Errorf("creating bootstrap lock session: %w", err)
+	}
+
 	key := bootstrapLockKey(cluster)
 	lock, err := m.newLock(&api.LockOptions{
-		Key:        key,
-		Value:      []byte(owner),
-		SessionTTL: BootstrapLockSessionTTL.String(),
-		SessionOpts: &api.SessionEntry{
-			Name:      "helios-bootstrap-" + cluster,
-			TTL:       BootstrapLockSessionTTL.String(),
-			Behavior:  api.SessionBehaviorRelease,
-			LockDelay: BootstrapLockSessionLockDelay,
-		},
+		Key:              key,
+		Value:            []byte(owner),
+		Session:          session.ID(),
 		MonitorRetries:   3,
 		MonitorRetryTime: 2 * time.Second,
 		LockWaitTime:     bootstrapLockWaitTime,
 	})
 	if err != nil {
+		session.Stop()
 		return nil, fmt.Errorf("creating bootstrap lock: %w", err)
 	}
 
@@ -157,24 +203,32 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 	lost, err := lock.Lock(stop)
 	close(done)
 	if err != nil {
+		session.Stop()
 		return nil, fmt.Errorf("acquiring bootstrap lock: %w", err)
 	}
 	if lost == nil {
+		session.Stop()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("acquiring bootstrap lock: %w", ctxErr)
 		}
 		return nil, fmt.Errorf("acquiring bootstrap lock: lock is held by another owner")
 	}
 
-	return &BootstrapLockLease{lock: lock, lost: lost, owner: owner}, nil
+	return &BootstrapLockLease{
+		lock:    lock,
+		lost:    lost,
+		owner:   owner,
+		session: session,
+	}, nil
 }
 
 // BootstrapLockLease is an owned, session-backed bootstrap lock. Only the
 // process that acquired the lease can release it.
 type BootstrapLockLease struct {
-	lock  bootstrapLock
-	lost  <-chan struct{}
-	owner string
+	lock    bootstrapLock
+	lost    <-chan struct{}
+	owner   string
+	session bootstrapSession
 
 	releaseOnce sync.Once
 	releaseErr  error
@@ -196,6 +250,15 @@ func (l *BootstrapLockLease) Lost() <-chan struct{} {
 	return l.lost
 }
 
+// SessionID identifies the Consul session that owns this lease. State writes
+// fence themselves against this session so stale owners fail atomically.
+func (l *BootstrapLockLease) SessionID() string {
+	if l == nil || l.session == nil {
+		return ""
+	}
+	return l.session.ID()
+}
+
 // Release relinquishes the lock using its owned session. A lease not acquired
 // by this process cannot be released. Repeated releases are safe.
 func (l *BootstrapLockLease) Release() error {
@@ -205,6 +268,9 @@ func (l *BootstrapLockLease) Release() error {
 	l.releaseOnce.Do(func() {
 		if err := l.lock.Unlock(); err != nil && !errors.Is(err, api.ErrLockNotHeld) {
 			l.releaseErr = fmt.Errorf("releasing bootstrap lock: %w", err)
+		}
+		if l.session != nil {
+			l.session.Stop()
 		}
 	})
 	return l.releaseErr

@@ -60,9 +60,28 @@ func (l *fakeBootstrapLock) Unlock() error {
 	return nil
 }
 
+type fakeBootstrapSession struct {
+	id       string
+	stopOnce sync.Once
+	stopped  bool
+}
+
+func (s *fakeBootstrapSession) ID() string {
+	return s.id
+}
+
+func (s *fakeBootstrapSession) Stop() {
+	s.stopOnce.Do(func() {
+		s.stopped = true
+	})
+}
+
 func newBootstrapTestManager(kv bootstrapLockKV, factory func(*api.LockOptions) (bootstrapLock, error)) *bootstrapLockManager {
 	return &bootstrapLockManager{
-		kv:             kv,
+		kv: kv,
+		newSession: func(string) (bootstrapSession, error) {
+			return &fakeBootstrapSession{id: "session-a"}, nil
+		},
 		newLock:        factory,
 		acquireTimeout: 20 * time.Millisecond,
 	}
@@ -134,23 +153,48 @@ func TestAcquireBootstrapLockUsesSessionTTL(t *testing.T) {
 	if opts.Value == nil || string(opts.Value) != "owner-a" {
 		t.Fatalf("value = %q", opts.Value)
 	}
-	if opts.SessionOpts == nil {
-		t.Fatal("expected explicit session options")
-	}
-	if opts.SessionOpts.TTL != BootstrapLockSessionTTL.String() {
-		t.Fatalf("session TTL = %q", opts.SessionOpts.TTL)
-	}
-	if opts.SessionOpts.Name != "helios-bootstrap-prod" {
-		t.Fatalf("session name = %q", opts.SessionOpts.Name)
-	}
-	if opts.SessionOpts.Behavior != api.SessionBehaviorRelease {
-		t.Fatalf("session behavior = %q", opts.SessionOpts.Behavior)
-	}
-	if opts.SessionOpts.LockDelay != BootstrapLockSessionLockDelay {
-		t.Fatalf("lock delay = %s", opts.SessionOpts.LockDelay)
+	if opts.Session != "session-a" {
+		t.Fatalf("lock session = %q, want session-a", opts.Session)
 	}
 	if lease.Lost() != lost {
 		t.Fatal("lease did not retain lock ownership channel")
+	}
+	if lease.SessionID() != "session-a" {
+		t.Fatalf("lease session = %q, want session-a", lease.SessionID())
+	}
+}
+
+func TestBootstrapSessionEntry(t *testing.T) {
+	entry := bootstrapSessionEntry("prod")
+	if entry.TTL != BootstrapLockSessionTTL.String() {
+		t.Fatalf("session TTL = %q", entry.TTL)
+	}
+	if entry.Name != "helios-bootstrap-prod" {
+		t.Fatalf("session name = %q", entry.Name)
+	}
+	if entry.Behavior != api.SessionBehaviorRelease {
+		t.Fatalf("session behavior = %q", entry.Behavior)
+	}
+	if entry.LockDelay != BootstrapLockSessionLockDelay {
+		t.Fatalf("lock delay = %s", entry.LockDelay)
+	}
+}
+
+func TestAcquireBootstrapLockStopsSessionOnFailure(t *testing.T) {
+	lock := &fakeBootstrapLock{err: errors.New("lock unavailable")}
+	session := &fakeBootstrapSession{id: "session-a"}
+	manager := newBootstrapTestManager(&fakeBootstrapKV{}, func(*api.LockOptions) (bootstrapLock, error) {
+		return lock, nil
+	})
+	manager.newSession = func(string) (bootstrapSession, error) {
+		return session, nil
+	}
+
+	if _, err := manager.acquire(context.Background(), "prod", "owner-a"); err == nil {
+		t.Fatal("expected acquisition error")
+	}
+	if !session.stopped {
+		t.Fatal("session was not stopped after failed acquisition")
 	}
 }
 
