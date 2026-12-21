@@ -1005,6 +1005,16 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	}
 	log.Printf("bootstrap: lock acquired")
 
+	lockReleased := false
+	defer func() {
+		if lockReleased {
+			return
+		}
+		if err := consulCtrl.ReleaseBootstrapLock(clstr.Name); err != nil {
+			log.Printf("bootstrap: releasing lock after failure: %v", err)
+		}
+	}()
+
 	clusterName := l.conf.ClusterName
 	if clusterName == "" {
 		clusterName = "helios"
@@ -1092,6 +1102,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	if err := consulCtrl.ReleaseBootstrapLock(clstr.Name); err != nil {
 		return fmt.Errorf("bootstrap: releasing lock: %w", err)
 	}
+	lockReleased = true
 	log.Printf("bootstrap: lock released")
 
 	l.clusterCtrl.Shutdown()
