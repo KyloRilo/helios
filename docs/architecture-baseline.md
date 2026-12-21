@@ -56,7 +56,7 @@ When a cluster is first created (`HELIOS_BOOTSTRAP=true` or manifest path provid
 
 1. **Phase 1 — Infrastructure.** Parse and validate HCL manifest. Classify services into infra (consul, vault, otel — image-based), workers (Dockerfile + "worker" in name), and leaders (Dockerfile + "leader" in name). Create and start infra containers in topological order.
 
-2. **Phase 2 — Consul init.** Wait for Consul to become healthy. Initialize ConsulController. Acquire the `helios/bootstrap/<cluster>/lock` key as an atomic, session-backed Consul lock with a 15-second TTL and 1-second lock-delay. A crash stops session renewal, so Consul expires the session and releases the lock without manual KV cleanup.
+2. **Phase 2 — Consul init.** Wait for Consul to become healthy. Initialize ConsulController. Acquire the `helios/bootstrap/<cluster>/lock` key as an atomic, session-backed Consul lock with a 15-second TTL and 1-second lock-delay. Transient session-create and lock-acquisition failures retry up to 3 attempts with bounded 250ms/500ms backoff; permanent failures and context cancellation fail immediately. A crash stops session renewal, so Consul expires the session and releases the lock without manual KV cleanup.
 
 3. **Phase 3 — Actor cluster.** Initialize Proto.Actor cluster, join as member.
 
@@ -136,7 +136,7 @@ The CLI `down` command:
 
 **CAS usage:** `CASKey()` uses `ModifyIndex: 0` (create-if-not-exists) for the Raft bootstrap race. The session-backed bootstrap lock uses Consul's atomic lock acquire/release operations rather than an unconditional `Put`.
 
-**Sessions/locks:** The bootstrap lock uses a Consul session with a 15-second TTL, automatic renewal, `release` behavior, and a 1-second lock-delay. The KV value records the owner for diagnostics, while only the owning session may release the lock. Losing the session cancels the bootstrap context. Bootstrap state writes are also fenced by that exact session: each Consul transaction checks the lock key's session before mutating one state key, so a stale owner cannot write after a new owner acquires the lock. Cancellation and session checks stop subsequent key writes but do not roll back already-written keys.
+**Sessions/locks:** The bootstrap lock uses a Consul session with a 15-second TTL, automatic renewal, `release` behavior, and a 1-second lock-delay. The KV value records the owner for diagnostics, while only the owning session may release the lock. Renewal termination closes the lease's `Lost` channel and cancels the bootstrap context before the next mutation; explicit local release does not count as lease loss. Bootstrap state writes are also fenced by that exact session: each Consul transaction checks the lock key's session before mutating one state key, so a stale owner cannot write after a new owner acquires the lock. Cancellation and session checks stop subsequent key writes but do not roll back already-written keys.
 
 ### 3.3 In-memory state (Leader process)
 
@@ -290,7 +290,7 @@ Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 
 ### 7.3 Bootstrap lock ownership and recovery
 
-The bootstrap lock is an atomic Consul session lock. `AcquireBootstrapLock` uses a 15-second TTL, session renewal, `release` behavior, and a 1-second lock-delay. A crashed leader stops renewing its session; Consul then invalidates it and releases the lock automatically. `InspectBootstrapLock` distinguishes held, expired/released, malformed legacy ownership, and Consul query failures. Only the owning lease can release the lock, and repeated releases are safe. If the session is lost after real leaders exist, cancellation stops subsequent work and each fenced state write atomically verifies the lease session before mutating a key; already-written keys are not rolled back. Tracked by HELIOS-262.
+The bootstrap lock is an atomic Consul session lock. `AcquireBootstrapLock` uses a 15-second TTL, session renewal, `release` behavior, and a 1-second lock-delay. Session creation and lock acquisition are retried up to 3 attempts with bounded backoff for transient Consul errors; permanent errors and cancellation fail immediately. A crashed leader stops renewing its session; Consul then invalidates it and releases the lock automatically. Renewal termination also closes `BootstrapLockLease.Lost()`, so the owning process stops mutating; explicit local release does not report lease loss. `InspectBootstrapLock` distinguishes held, expired/released, malformed legacy ownership, and Consul query failures. Only the owning lease can release the lock, and repeated releases are safe. If the session is lost after real leaders exist, cancellation stops subsequent work and each fenced state write atomically verifies the lease session before mutating a key; already-written keys are not rolled back. Tracked by HELIOS-262.
 
 ### 7.4 State divergence between memory and Consul KV
 

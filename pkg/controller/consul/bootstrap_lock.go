@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/consul/api"
@@ -25,6 +28,9 @@ const (
 
 	bootstrapLockAcquireTimeout = 30 * time.Second
 	bootstrapLockWaitTime       = time.Second
+	bootstrapLockRetryAttempts  = 3
+	bootstrapLockRetryBaseDelay = 250 * time.Millisecond
+	bootstrapLockRetryMaxDelay  = 2 * time.Second
 )
 
 // BootstrapLockStatus describes the state of the bootstrap lock.
@@ -71,24 +77,45 @@ type bootstrapLockKV interface {
 type bootstrapSession interface {
 	ID() string
 	Stop()
+	Lost() <-chan struct{}
 }
 
 type managedBootstrapSession struct {
 	id       string
 	done     chan struct{}
+	lost     chan struct{}
+	stopped  atomic.Bool
 	stopOnce sync.Once
+	lostOnce sync.Once
 }
 
 func (s *managedBootstrapSession) ID() string {
 	return s.id
 }
 
+func (s *managedBootstrapSession) Lost() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.lost
+}
+
 func (s *managedBootstrapSession) Stop() {
 	if s == nil {
 		return
 	}
+	s.stopped.Store(true)
 	s.stopOnce.Do(func() {
 		close(s.done)
+	})
+}
+
+func (s *managedBootstrapSession) markLost() {
+	if s.stopped.Load() {
+		return
+	}
+	s.lostOnce.Do(func() {
+		close(s.lost)
 	})
 }
 
@@ -97,6 +124,11 @@ type bootstrapLockManager struct {
 	newLock        func(*api.LockOptions) (bootstrapLock, error)
 	newSession     func(cluster string) (bootstrapSession, error)
 	acquireTimeout time.Duration
+	retryAttempts  int
+	retryBaseDelay time.Duration
+	retryMaxDelay  time.Duration
+	sleep          func(context.Context, time.Duration) error
+	logf           func(string, ...interface{})
 }
 
 func bootstrapSessionEntry(cluster string) *api.SessionEntry {
@@ -120,12 +152,89 @@ func newBootstrapLockManager(client *api.Client) *bootstrapLockManager {
 			if err != nil {
 				return nil, err
 			}
-			done := make(chan struct{})
-			go client.Session().RenewPeriodic(entry.TTL, id, &api.WriteOptions{}, done)
-			return &managedBootstrapSession{id: id, done: done}, nil
+			session := &managedBootstrapSession{
+				id:   id,
+				done: make(chan struct{}),
+				lost: make(chan struct{}),
+			}
+			go func() {
+				defer session.markLost()
+				err := client.Session().RenewPeriodic(entry.TTL, id, &api.WriteOptions{}, session.done)
+				if err != nil && !errors.Is(err, context.Canceled) {
+					log.Printf("bootstrap: consul session %s renewal stopped: %v", id, err)
+				}
+			}()
+			return session, nil
 		},
 		acquireTimeout: bootstrapLockAcquireTimeout,
+		retryAttempts:  bootstrapLockRetryAttempts,
+		retryBaseDelay: bootstrapLockRetryBaseDelay,
+		retryMaxDelay:  bootstrapLockRetryMaxDelay,
+		sleep:          sleepContext,
+		logf:           log.Printf,
 	}
+}
+
+func sleepContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (m *bootstrapLockManager) logger() func(string, ...interface{}) {
+	if m.logf != nil {
+		return m.logf
+	}
+	return log.Printf
+}
+
+func (m *bootstrapLockManager) wait(ctx context.Context, attempt int) error {
+	if m.sleep != nil {
+		return m.sleep(ctx, m.retryDelay(attempt))
+	}
+	return sleepContext(ctx, m.retryDelay(attempt))
+}
+
+func (m *bootstrapLockManager) retryDelay(attempt int) time.Duration {
+	base := m.retryBaseDelay
+	if base <= 0 {
+		base = bootstrapLockRetryBaseDelay
+	}
+	maxDelay := m.retryMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = bootstrapLockRetryMaxDelay
+	}
+	delay := base
+	for i := 0; i < attempt; i++ {
+		delay *= 2
+		if delay >= maxDelay {
+			return maxDelay
+		}
+	}
+	return delay
+}
+
+func transientConsulError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if api.IsRetryableError(err) {
+		return true
+	}
+	var statusErr api.StatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.Code == 429 || statusErr.Code >= 500
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary())
 }
 
 func (m *bootstrapLockManager) inspect(cluster string) (BootstrapLockState, error) {
@@ -169,11 +278,48 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	session, err := m.newSession(cluster)
-	if err != nil {
-		return nil, fmt.Errorf("creating bootstrap lock session: %w", err)
+	attempts := m.retryAttempts
+	if attempts <= 0 {
+		attempts = bootstrapLockRetryAttempts
 	}
 
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("acquiring bootstrap lock: %w", err)
+		}
+
+		session, err := m.newSession(cluster)
+		if err != nil {
+			lastErr = fmt.Errorf("creating bootstrap lock session: %w", err)
+			if !transientConsulError(err) || attempt == attempts-1 {
+				return nil, lastErr
+			}
+			m.logger()("bootstrap: retrying session creation after transient error (attempt %d/%d): %v", attempt+1, attempts, err)
+			if waitErr := m.wait(ctx, attempt); waitErr != nil {
+				return nil, fmt.Errorf("acquiring bootstrap lock: %w", waitErr)
+			}
+			continue
+		}
+
+		lease, err := m.acquireWithSession(ctx, cluster, owner, session)
+		if err == nil {
+			return lease, nil
+		}
+		lastErr = err
+		session.Stop()
+		if !transientConsulError(err) || attempt == attempts-1 {
+			return nil, err
+		}
+		m.logger()("bootstrap: retrying lock acquisition after transient error (attempt %d/%d): %v", attempt+1, attempts, err)
+		if waitErr := m.wait(ctx, attempt); waitErr != nil {
+			return nil, fmt.Errorf("acquiring bootstrap lock: %w", waitErr)
+		}
+	}
+	return nil, lastErr
+}
+
+func (m *bootstrapLockManager) acquireWithSession(ctx context.Context, cluster, owner string, session bootstrapSession) (*BootstrapLockLease, error) {
 	key := bootstrapLockKey(cluster)
 	lock, err := m.newLock(&api.LockOptions{
 		Key:              key,
@@ -184,7 +330,6 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 		LockWaitTime:     bootstrapLockWaitTime,
 	})
 	if err != nil {
-		session.Stop()
 		return nil, fmt.Errorf("creating bootstrap lock: %w", err)
 	}
 
@@ -203,11 +348,9 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 	lost, err := lock.Lock(stop)
 	close(done)
 	if err != nil {
-		session.Stop()
 		return nil, fmt.Errorf("acquiring bootstrap lock: %w", err)
 	}
 	if lost == nil {
-		session.Stop()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("acquiring bootstrap lock: %w", ctxErr)
 		}
@@ -216,10 +359,26 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 
 	return &BootstrapLockLease{
 		lock:    lock,
-		lost:    lost,
+		lost:    combineLostChannels(lost, session.Lost()),
 		owner:   owner,
 		session: session,
 	}, nil
+}
+
+func combineLostChannels(primary, secondary <-chan struct{}) <-chan struct{} {
+	if secondary == nil {
+		return primary
+	}
+	combined := make(chan struct{})
+	go func() {
+		select {
+		case <-primary:
+			close(combined)
+		case <-secondary:
+			close(combined)
+		}
+	}()
+	return combined
 }
 
 // BootstrapLockLease is an owned, session-backed bootstrap lock. Only the

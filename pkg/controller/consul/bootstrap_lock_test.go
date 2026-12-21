@@ -62,12 +62,17 @@ func (l *fakeBootstrapLock) Unlock() error {
 
 type fakeBootstrapSession struct {
 	id       string
+	lost     chan struct{}
 	stopOnce sync.Once
 	stopped  bool
 }
 
 func (s *fakeBootstrapSession) ID() string {
 	return s.id
+}
+
+func (s *fakeBootstrapSession) Lost() <-chan struct{} {
+	return s.lost
 }
 
 func (s *fakeBootstrapSession) Stop() {
@@ -195,6 +200,171 @@ func TestAcquireBootstrapLockStopsSessionOnFailure(t *testing.T) {
 	}
 	if !session.stopped {
 		t.Fatal("session was not stopped after failed acquisition")
+	}
+}
+
+func TestAcquireBootstrapLockRetriesTransientSessionCreation(t *testing.T) {
+	transient := api.StatusError{Code: 500, Body: "temporary"}
+	manager := newBootstrapTestManager(&fakeBootstrapKV{}, func(*api.LockOptions) (bootstrapLock, error) {
+		return &fakeBootstrapLock{lost: make(chan struct{})}, nil
+	})
+
+	var sessions int
+	manager.newSession = func(string) (bootstrapSession, error) {
+		sessions++
+		if sessions < 3 {
+			return nil, transient
+		}
+		return &fakeBootstrapSession{id: "session-a", lost: make(chan struct{})}, nil
+	}
+	var delays []time.Duration
+	manager.sleep = func(_ context.Context, delay time.Duration) error {
+		delays = append(delays, delay)
+		return nil
+	}
+
+	lease, err := manager.acquire(context.Background(), "prod", "owner-a")
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if lease == nil || lease.SessionID() != "session-a" {
+		t.Fatalf("lease = %#v", lease)
+	}
+	if sessions != 3 {
+		t.Fatalf("session attempts = %d, want 3", sessions)
+	}
+	if len(delays) != 2 || delays[0] != 250*time.Millisecond || delays[1] != 500*time.Millisecond {
+		t.Fatalf("retry delays = %v, want [250ms 500ms]", delays)
+	}
+}
+
+func TestAcquireBootstrapLockRetriesTransientLockFailure(t *testing.T) {
+	transient := api.StatusError{Code: 503, Body: "no leader"}
+	var lockAttempts int
+	manager := newBootstrapTestManager(&fakeBootstrapKV{}, func(*api.LockOptions) (bootstrapLock, error) {
+		lockAttempts++
+		if lockAttempts < 2 {
+			return &fakeBootstrapLock{err: transient}, nil
+		}
+		return &fakeBootstrapLock{lost: make(chan struct{})}, nil
+	})
+
+	var sessions []*fakeBootstrapSession
+	manager.newSession = func(string) (bootstrapSession, error) {
+		session := &fakeBootstrapSession{id: "session-a", lost: make(chan struct{})}
+		sessions = append(sessions, session)
+		return session, nil
+	}
+	manager.sleep = func(context.Context, time.Duration) error { return nil }
+
+	lease, err := manager.acquire(context.Background(), "prod", "owner-a")
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if lease == nil || lockAttempts != 2 {
+		t.Fatalf("lease=%#v lock attempts=%d", lease, lockAttempts)
+	}
+	if len(sessions) != 2 || !sessions[0].stopped {
+		t.Fatalf("failed session was not stopped: %#v", sessions)
+	}
+	if sessions[1].stopped {
+		t.Fatal("successful session was stopped")
+	}
+}
+
+func TestAcquireBootstrapLockDoesNotRetryPermanentError(t *testing.T) {
+	manager := newBootstrapTestManager(&fakeBootstrapKV{}, nil)
+	attempts := 0
+	manager.newSession = func(string) (bootstrapSession, error) {
+		attempts++
+		return nil, errors.New("permission denied")
+	}
+	sleeps := 0
+	manager.sleep = func(context.Context, time.Duration) error {
+		sleeps++
+		return nil
+	}
+
+	if _, err := manager.acquire(context.Background(), "prod", "owner-a"); err == nil {
+		t.Fatal("expected permanent error")
+	}
+	if attempts != 1 || sleeps != 0 {
+		t.Fatalf("attempts=%d sleeps=%d, want 1/0", attempts, sleeps)
+	}
+}
+
+func TestAcquireBootstrapLockStopsRetryingAfterLimit(t *testing.T) {
+	transient := api.StatusError{Code: 500, Body: "temporary"}
+	manager := newBootstrapTestManager(&fakeBootstrapKV{}, nil)
+	attempts := 0
+	manager.newSession = func(string) (bootstrapSession, error) {
+		attempts++
+		return nil, transient
+	}
+	sleeps := 0
+	manager.sleep = func(context.Context, time.Duration) error {
+		sleeps++
+		return nil
+	}
+
+	if _, err := manager.acquire(context.Background(), "prod", "owner-a"); err == nil {
+		t.Fatal("expected retry exhaustion")
+	}
+	if attempts != bootstrapLockRetryAttempts || sleeps != bootstrapLockRetryAttempts-1 {
+		t.Fatalf("attempts=%d sleeps=%d", attempts, sleeps)
+	}
+}
+
+func TestBootstrapSessionLossOnRenewalTermination(t *testing.T) {
+	session := &managedBootstrapSession{
+		id:   "session-a",
+		done: make(chan struct{}),
+		lost: make(chan struct{}),
+	}
+	session.markLost()
+
+	select {
+	case <-session.Lost():
+	default:
+		t.Fatal("renewal termination did not close the loss channel")
+	}
+}
+
+func TestBootstrapSessionExplicitStopIsNotLeaseLoss(t *testing.T) {
+	session := &managedBootstrapSession{
+		id:   "session-a",
+		done: make(chan struct{}),
+		lost: make(chan struct{}),
+	}
+	session.Stop()
+	session.markLost()
+
+	select {
+	case <-session.Lost():
+		t.Fatal("explicit release must not report lease loss")
+	default:
+	}
+}
+
+func TestBootstrapLeaseLostFromSessionRenewal(t *testing.T) {
+	sessionLost := make(chan struct{})
+	session := &fakeBootstrapSession{id: "session-a", lost: sessionLost}
+	manager := newBootstrapTestManager(&fakeBootstrapKV{}, func(*api.LockOptions) (bootstrapLock, error) {
+		return &fakeBootstrapLock{lost: make(chan struct{})}, nil
+	})
+	manager.newSession = func(string) (bootstrapSession, error) {
+		return session, nil
+	}
+
+	lease, err := manager.acquire(context.Background(), "prod", "owner-a")
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	close(sessionLost)
+	select {
+	case <-lease.Lost():
+	case <-time.After(time.Second):
+		t.Fatal("session renewal loss did not propagate to lease")
 	}
 }
 
