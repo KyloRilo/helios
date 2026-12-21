@@ -506,26 +506,15 @@ func teardownCluster(ctx context.Context, cs core.CoreService) error {
 	return nil
 }
 
-func saveStateAfterTeardownFailure(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) error {
-	if err := saveState(store, state, nodes); err != nil {
-		return fmt.Errorf("saving partial teardown state for retry: %w", err)
-	}
-	return nil
-}
-
 func teardownClusterState(ctx context.Context, cs core.CoreService, store model.StateStore, state *model.ClusterState) error {
 	teardownError := teardownCluster(ctx, cs)
 	if teardownError == nil {
 		return nil
 	}
-	if saveErr := saveStateAfterTeardownFailure(store, state, cs.GetNodes()); saveErr != nil {
-		return fmt.Errorf("%w; %v", teardownError, saveErr)
+	if saveErr := saveState(store, state, cs.GetNodes()); saveErr != nil {
+		return fmt.Errorf("%w; saving partial teardown state for retry: %v", teardownError, saveErr)
 	}
 	return fmt.Errorf("%w; partial teardown state saved for retry", teardownError)
-}
-
-func resourceStatusFromNode(status compute.Status) model.ResourceStatus {
-	return model.ResourceStatusFromNodeStatus(status)
 }
 
 func cleanObjectTmpDir() {
@@ -649,7 +638,7 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 			Provider:     "docker",
 			ProviderID:   node.Id,
 			ResourceType: node.EffectiveType(),
-			Status:       resourceStatusFromNode(node.Status),
+			Status:       model.ResourceStatusFromNodeStatus(node.Status),
 			Managed:      true,
 			DependsOn:    node.DependsOn,
 		})

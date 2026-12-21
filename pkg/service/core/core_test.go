@@ -210,6 +210,34 @@ func TestTeardownClusterRemoveFails(t *testing.T) {
 	}
 }
 
+func TestCoreTeardownDestroyFailurePreservesDurableStateForRetry(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	tp.AddResource(&infra.FakeResource{Name: "api", RemoveErr: errors.New("remove failed")})
+	store.deletedDesired = nil
+	store.deletedResource = nil
+
+	err := svc.TeardownCluster(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "remove failed") {
+		t.Fatalf("expected destroy failure, got %v", err)
+	}
+	if len(store.deletedResource) != 0 || len(store.deletedDesired) != 0 {
+		t.Fatalf("durable state deleted after failed destroy: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
+	}
+
+	tp.AddResource(&infra.FakeResource{Name: "api"})
+	if err := svc.TeardownCluster(context.Background()); err != nil {
+		t.Fatalf("TeardownCluster retry: %v", err)
+	}
+	if len(store.deletedResource) != 1 || len(store.deletedDesired) != 1 {
+		t.Fatalf("retry did not clean durable state: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
+	}
+}
+
 func desiredFromCluster(c *model.HCluster) *model.DesiredState {
 	return model.NewDesiredState(*c)
 }
