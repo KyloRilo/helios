@@ -280,7 +280,7 @@ Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 
 ### 7.4 State durability and remaining divergence
 
-Create, apply, start, stop, wait-for-exit, health recovery, and teardown now persist resource state when they return; create/apply persist desired state before provider mutation. A leader crash no longer loses the requested apply revision or completed apply state. The remaining gaps are that normal leaders do not yet hydrate Core state before serving requests (HELIOS-221), reconcile only runs as a one-shot create pass (HELIOS-222), and in-flight operations interrupted mid-action still require recovery (HELIOS-210/212).
+Create, apply, start, stop, wait-for-exit, health recovery, and teardown now persist resource state when they return; apply also persists the requested desired state before provider mutation. A leader crash no longer loses the requested apply revision or completed apply state. The remaining gaps are that normal leaders do not yet hydrate Core state before serving requests (HELIOS-221), reconcile only runs as a one-shot create pass (HELIOS-222), and in-flight operations interrupted mid-action still require recovery (HELIOS-210/212).
 
 ### 7.5 Manifest read from filesystem at request time
 
