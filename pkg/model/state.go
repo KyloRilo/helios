@@ -75,9 +75,10 @@ func MigrateState(clusterName string, src, dst StateStore) error {
 	if err := dst.Save(state); err != nil {
 		return fmt.Errorf("saving to destination: %w", err)
 	}
-	if err := src.Remove(clusterName); err != nil {
-		return fmt.Errorf("removing source state: %w", err)
-	}
+	// The destination now has the authoritative copy. Source cleanup is
+	// best-effort so a local file removal failure cannot strand bootstrap
+	// after infrastructure has already been created.
+	_ = src.Remove(clusterName)
 	return nil
 }
 

@@ -67,7 +67,7 @@ func TestTeardownClusterStateJoinsTeardownAndSaveFailures(t *testing.T) {
 	state := &model.ClusterState{Cluster: "prod"}
 	store := &failingStateStore{err: errors.New("disk full")}
 
-	err := teardownClusterState(context.Background(), cs, store, state)
+	err := teardownAndPersistClusterState(context.Background(), cs, store, state)
 	if err == nil {
 		t.Fatal("expected teardown and persistence failures")
 	}
@@ -113,7 +113,7 @@ func TestTeardownClusterStateSuccessfulTeardownSkipsStateSave(t *testing.T) {
 	state := &model.ClusterState{Cluster: "prod"}
 	store := &failingStateStore{err: errors.New("save must not be called")}
 
-	if err := teardownClusterState(context.Background(), cs, store, state); err != nil {
+	if err := teardownAndPersistClusterState(context.Background(), cs, store, state); err != nil {
 		t.Fatalf("expected teardown to succeed, got %v", err)
 	}
 	if len(state.Nodes) != 0 {

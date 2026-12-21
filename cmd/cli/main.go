@@ -506,7 +506,7 @@ func teardownCluster(ctx context.Context, cs core.CoreService) error {
 	return nil
 }
 
-func teardownClusterState(ctx context.Context, cs core.CoreService, store model.StateStore, state *model.ClusterState) error {
+func teardownAndPersistClusterState(ctx context.Context, cs core.CoreService, store model.StateStore, state *model.ClusterState) error {
 	teardownError := teardownCluster(ctx, cs)
 	if teardownError == nil {
 		return nil
@@ -656,7 +656,7 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	}
 
 	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
-	if err := teardownClusterState(ctx, cs, store, state); err != nil {
+	if err := teardownAndPersistClusterState(ctx, cs, store, state); err != nil {
 		return err
 	}
 
