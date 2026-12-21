@@ -26,7 +26,7 @@ Invalid transitions return `errors.InvalidNodeStatus`. Any shim error sets the n
 
 ## Factory
 
-`NewComputeController(ctx, ControllerArgs)` selects a backend: test stub → AWS (if creds provided) → Docker (default). Returns `CompImpl{CtrlShim: ctrl}`.
+`NewComputeController(ctx, ControllerArgs)` selects a legacy compute backend: test stub → AWS shim (if `AwsCreds` is supplied) → Docker (default). It returns `CompImpl{CtrlShim: ctrl}`. This factory does not construct the standalone `pkg/provider/aws` provider; generalized provider composition uses the `pkg/provider` registry described below.
 
 ## Backends
 
@@ -47,9 +47,9 @@ Invalid transitions return `errors.InvalidNodeStatus`. Any shim error sets the n
 
 **Wait for exit:** `waitForExit` uses Docker's `ContainerWait` API with `WaitConditionNotRunning` to block until a container exits, returning the exit status code. Used by the CLI's `helios up` to wait for the ephemeral bootstrap leader to finish creating infrastructure.
 
-**AWS** (`aws.go`) — stub only. `AwsCtrl` exists with an `AwsCreds` struct. Network methods are no-op stubs. Other shim methods are unimplemented — will panic at runtime if selected.
+**Legacy AWS compute shim** (`aws.go`) — `AwsCtrl` exists with an `AwsCreds` struct, but network methods are no-op stubs and other shim methods are unimplemented. It can panic at runtime if selected. This is distinct from the implemented standalone AWS provider in `pkg/provider/aws/`, which is the supported AWS resource-provider path.
 
-**GCP** (`gcp.go`) — empty file, package declaration only.
+**GCP** (`gcp.go`) — empty file, package declaration only. No standalone GCP provider is implemented or registered.
 
 ## Test Patterns
 
@@ -82,6 +82,115 @@ The `pkg/infra/` package provides the generalized evolution of the `CtrlShim`/`C
 - **`Metrics`** (`infra/metrics.go`) — OTel-based instrumentation for reconciliation and operation lifecycle. Uses the global meter/tracer providers (set up by `actor/otel.go`). Instruments: `helios.operation.count` (counter by type/outcome), `helios.operation.duration_seconds` (histogram), `helios.operation.active` (gauge), `helios.operation.queued` (gauge), `helios.reconcile.count` (counter), `helios.reconcile.duration_seconds` (histogram), `helios.reconcile.errors` (counter). Trace spans: `operation.execute` (per operation with cluster/type/id/revision attributes), `task.execute` (per task with id/resource/action). Nil-safe: all methods are no-ops on a nil receiver for code paths without metrics configured. Wired into `Reconciler` via `WithMetrics()` option, and into `OperationExecutor` via `NewOperationExecutorWithMetrics()`. `OpLogger` (`infra/logger.go`) provides structured log lines with stable identifiers (operation ID, cluster name, revision, task ID) for all lifecycle events. No secrets or sensitive config values are emitted — only IDs, types, statuses, and durations.
 
 - **`InfraGraph`** (`infra/graph_inspect.go`) — inspection and visualization of expanded resource graphs. `BuildInfraGraph(DesiredState)` constructs a graph with topological levels, `ByType()`/`ByScope()` for grouping. `RenderText()` produces human-readable output with level numbers, resource types, provider names, scopes, and dependency edges. `RenderDOT()` produces Graphviz DOT output with resource-type-colored nodes. CLI integration: `helios graph --infra <manifest>` shows the expanded infrastructure graph, `--dot` for Graphviz output. No provisioning is performed — purely structural analysis of the desired-state resource graph.
+
+## Provider Composition
+
+### Provider support and registration
+
+`provider.NewDefaultRegistry(ctx)` is intentionally Docker-only. It calls `docker.New(ctx)`, which initializes the Docker compute controller, and registers the Docker provider for `container` resources. Both production CLI and leader composition roots use this default registry through `provider.RegistryFactory`; failure to initialize Docker stops startup before Core or leader services are constructed.
+
+`provider.NewDefaultExpanderRegistry()` is also Docker-only. An application that enables AWS must build its own registry, register `aws.NewAWSExpander()` explicitly, and pass both registries to Core. The CLI's `helios graph --infra` path registers the AWS expander for graph rendering even though it does not make AWS part of the production default registry.
+
+| Provider | Implemented | Default-enabled | Opt-in | Planned |
+|---|---|---|---|---|
+| Docker (`pkg/provider/docker`) | Yes: `infra.Provider`, `Builder`, `Waiter`, `NetworkManager`, `Translator` | Yes: `NewDefaultRegistry` and `NewDefaultExpanderRegistry` | No | No |
+| AWS (`pkg/provider/aws`) | Yes: standalone `infra.Provider` and `Translator`, plus `AWSExpander` | No | Yes: construct with `aws.New(ctx, aws.Config{...})` and register it with `NewRegistry` or `infra.Registry.Register` | No |
+| GCP | No | No | No | Yes; no implementation |
+| Legacy AWS compute shim (`pkg/controller/compute/aws.go`) | No; stub only | No | No | Superseded for resource-provider use by `pkg/provider/aws` |
+
+The provider name in an HCL service selects an expander, while the provider registry resolves an expanded resource type to a provider. With the default registries, an `aws`-tagged service has no expander unless the application also registered `AWSExpander`: `ExpandServices` passes such a service through unchanged. Its resource type then defaults to `container`, so it resolves to Docker rather than failing AWS provider validation. An application that wants AWS execution must register the AWS expander and provider; if it registers `AWSExpander` but omits the AWS provider, the expanded AWS resource types fail registry resolution. Provider lookup never falls back from AWS to Docker for an AWS resource type.
+
+### Compiled Docker + AWS example
+
+The complete compile-checked and test-exercised source is `pkg/provider/composition_example_test.go`. The example checks every provider-initialization and registration error before constructing Core, planning, execution, or reconciliation services. It builds a Docker client from the local environment, explicitly configures AWS, validates and translates both Docker and AWS resources, and then constructs the infra services from the populated registry.
+
+```go
+dockerProvider, err := docker.New(ctx)
+if err != nil {
+    return fmt.Errorf("initialize Docker provider: %w", err)
+}
+
+awsConfig := aws.Config{
+    Region:          "us-east-1",
+    AccessKeyID:     os.Getenv("AWS_ACCESS_KEY_ID"),
+    SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY"),
+    SessionToken:    os.Getenv("AWS_SESSION_TOKEN"),
+    EndpointURL:     os.Getenv("HELIOS_AWS_ENDPOINT_URL"),
+}
+awsProvider, err := aws.New(ctx, awsConfig)
+if err != nil {
+    return fmt.Errorf("initialize AWS provider: %w", err)
+}
+
+registry, err := provider.NewRegistry(dockerProvider, awsProvider)
+if err != nil {
+    return fmt.Errorf("register providers: %w", err)
+}
+
+expanders := provider.NewDefaultExpanderRegistry()
+if err := expanders.Register(aws.NewAWSExpander()); err != nil {
+    return fmt.Errorf("register AWS expander: %w", err)
+}
+
+desired := &model.DesiredState{
+    ClusterName: "example",
+    Resources: []model.DesiredResource{
+        {
+            ID:       model.ResourceID{Cluster: "example", Name: "web"},
+            Provider: "docker",
+            Service:  model.ServiceSpec{Image: "nginx:alpine"},
+        },
+        {
+            ID:       model.ResourceID{Cluster: "example", Name: "api"},
+            Provider: "aws",
+            Service:  model.ServiceSpec{Image: "ami-12345678"},
+        },
+    },
+}
+
+expanded, err := infra.ExpandServices(desired, expanders)
+if err != nil {
+    return fmt.Errorf("expand services: %w", err)
+}
+
+controller := infra.NewResourceController(registry)
+for _, resource := range expanded.Resources {
+    if err := controller.ValidateResource(resource); err != nil {
+        return fmt.Errorf("validate %s: %w", resource.ID.Name, err)
+    }
+}
+if _, err := controller.TranslateAll(expanded); err != nil {
+    return fmt.Errorf("translate desired state: %w", err)
+}
+
+planner := infra.NewInfraPlanner(infra.WithTranslator(controller))
+executor := infra.NewPlanExecutor(controller)
+observer := infra.NewClusterObserver(controller)
+operationExecutor := infra.NewOperationExecutor(executor)
+reconciler := infra.NewReconciler(
+    observer,
+    planner,
+    operationExecutor,
+    infra.WithReconcilePolicy(infra.PolicyReportOnly),
+    infra.WithExpanders(expanders),
+)
+coreSvc := core.NewCoreService(ctx, core.CoreArgs{
+    Registry:  registry,
+    Expanders: expanders,
+})
+```
+
+### AWS credentials, region, and endpoints
+
+`aws.Config` accepts `Region`, `AccessKeyID`, `SecretAccessKey`, `SessionToken`, `EndpointURL`, and `InsecureSkipVerify`. Region defaults to `us-east-1` when omitted. The credential behavior is:
+
+- Leave `AccessKeyID` empty to use the AWS SDK v2 default credential chain (environment, shared configuration, web identity, or instance/task role, depending on the runtime). In this case `SecretAccessKey` and `SessionToken` are ignored, even if set; the provider does not install static credentials or report an error.
+- Set `AccessKeyID` and `SecretAccessKey` together to use static credentials. `SessionToken` is optional and intended for temporary credentials. When `AccessKeyID` is non-empty, all three values are forwarded to the SDK's static credentials provider as-is.
+- Partial credentials are not validated and can silently select an unintended mode: `AccessKeyID` without `SecretAccessKey` uses static credentials with an empty secret, while `SecretAccessKey` or `SessionToken` without `AccessKeyID` is ignored and the default credential chain remains active. Set both static fields explicitly, and check that `AWS_ACCESS_KEY_ID` is actually populated when credentials appear to be ignored.
+
+Do not place credentials in manifests, documentation, source, state, or logs—pass them through environment or workload identity. The example reads environment variables directly; `HELIOS_AWS_ENDPOINT_URL` is an example-specific variable, not a name interpreted by the provider.
+
+`EndpointURL` overrides the AWS service endpoint. `aws.EmulatorConfig()` supplies a local emulator configuration (`https://127.0.0.1:9297`, region `us-east-1`, test credentials, and `InsecureSkipVerify`). `InsecureSkipVerify` is only for emulator/self-signed-certificate testing and must not be used against AWS.
 
 ## Known Issues
 

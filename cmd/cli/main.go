@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -471,15 +473,11 @@ func newCoreService(cluster *model.HCluster, cc *consul.ConsulController) (core.
 	if err != nil {
 		return core.CoreService{}, err
 	}
-	args := core.CoreArgs{
+	cs := core.NewCoreService(ctx, core.CoreArgs{
 		Conf:      cluster,
 		Registry:  registry,
 		Expanders: provider.NewDefaultExpanderRegistry(),
-	}
-	if cc != nil {
-		args.StateStore = cc.StateStore()
-	}
-	cs := core.NewCoreService(ctx, args)
+	})
 	if cc != nil {
 		cs.SetRegistrar(&cliRegistrar{ctrl: cc})
 	}
@@ -497,21 +495,31 @@ func initStateStore(cc *consul.ConsulController) model.StateStore {
 func saveState(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) error {
 	state.UpdateNodes(nodes)
 	if err := store.Save(state); err != nil {
-		return fmt.Errorf("saving state: %w", err)
+		return fmt.Errorf("saving cluster state: %w", err)
+	}
+	return nil
+}
+
+func teardownCluster(ctx context.Context, cs core.CoreService) error {
+	if err := cs.TeardownCluster(ctx); err != nil {
+		return fmt.Errorf("tearing down cluster: %w", err)
+	}
+	return nil
+}
+
+func persistStateAfterTeardown(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) error {
+	if err := saveState(store, state, nodes); err != nil {
+		return fmt.Errorf("persisting state after teardown: %w", err)
 	}
 	return nil
 }
 
 func teardownClusterState(ctx context.Context, cs core.CoreService, store model.StateStore, state *model.ClusterState) error {
-	teardownErr := cs.TeardownCluster(ctx)
-	if teardownErr == nil {
+	teardownError := teardownCluster(ctx, cs)
+	if teardownError == nil {
 		return nil
 	}
-	saveErr := saveState(store, state, cs.GetNodes())
-	if saveErr != nil {
-		saveErr = fmt.Errorf("persisting state after teardown: %w", saveErr)
-	}
-	return errors.Join(fmt.Errorf("tearing down cluster: %w", teardownErr), saveErr)
+	return errors.Join(teardownError, persistStateAfterTeardown(store, state, cs.GetNodes()))
 }
 
 func resourceStatusFromNode(status compute.Status) model.ResourceStatus {
@@ -652,18 +660,16 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	if err := cs.StopCluster(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "warning during stop: %s\n", err)
 	}
-	if err := saveState(store, state, cs.GetNodes()); err != nil {
-		return err
-	}
+	saveState(store, state, cs.GetNodes())
 
 	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
-	teardownErr := teardownClusterState(ctx, cs, store, state)
-	if teardownErr != nil {
-		return teardownErr
+	if err := cs.TeardownCluster(ctx); err != nil {
+		saveState(store, state, cs.GetNodes())
+		return fmt.Errorf("tearing down cluster: %w", err)
 	}
 
 	if err := store.Remove(cluster.Name); err != nil {
-		return fmt.Errorf("removing state for %q: %w", cluster.Name, err)
+		fmt.Fprintf(os.Stderr, "warning: failed to remove state: %s\n", err)
 	}
 
 	cleanObjectTmpDir()
@@ -691,7 +697,23 @@ func initClusterClient(cc *consul.ConsulController, clusterName string) (*actorC
 	return client, nil
 }
 
-func leaderRequest(client *actorCtrl.ActorSysController, clusterName string, msg interface{}) (interface{}, error) {
+type requestClient interface {
+	Request(identity, kind string, msg interface{}, opts ...cluster.GrainCallOption) (interface{}, error)
+}
+
+type applyClient interface {
+	requestClient
+	Shutdown()
+}
+
+var (
+	requireConsulForApply = requireConsul
+	newApplyClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
+		return initClusterClient(cc, clusterName)
+	}
+)
+
+func leaderRequest(client requestClient, clusterName string, msg interface{}) (interface{}, error) {
 	return client.Request(clusterName, "Leader", msg, cluster.WithTimeout(10*time.Second))
 }
 
@@ -992,30 +1014,43 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		return err
 	}
 
-	cc, err := requireConsul()
+	cc, err := requireConsulForApply()
 	if err != nil {
 		return err
 	}
 
-	client, err := initClusterClient(cc, desired.Name)
+	client, err := newApplyClient(cc, desired.Name)
 	if err != nil {
 		return err
 	}
 	defer client.Shutdown()
 
-	absPath, err := filepath.Abs(args[0])
+	// Bind planning and apply to one immutable snapshot. The leader must not
+	// re-read the manifest: doing so loses CLI variable overrides and can apply
+	// a different configuration than the one just reviewed. Requests omit
+	// manifest_path so an older leader cannot fall back to its local manifest.
+	desiredState := model.NewDesiredState(*desired)
+	snapshot, err := desiredSnapshot(desiredState)
 	if err != nil {
 		return err
 	}
+	planReq := &pb.PlanUpdateRequest{
+		DesiredState:    snapshot,
+		DesiredRevision: desiredState.Revision,
+		SnapshotSha256:  snapshotDigest(snapshot),
+	}
 
-	planResp, err := leaderRequest(client, desired.Name, &pb.PlanUpdateRequest{ManifestPath: absPath})
+	planResp, err := leaderRequest(client, desired.Name, planReq)
 	if err != nil {
 		return fmt.Errorf("requesting plan: %w", err)
 	}
 
-	plan, ok := planResp.(*pb.PlanUpdateResponse)
-	if !ok {
-		return fmt.Errorf("unexpected response type: %T", planResp)
+	plan, err := decodePlanResponse(planResp)
+	if err != nil {
+		return err
+	}
+	if err := validatePlanResponse(plan, desiredState.Revision, snapshotDigest(snapshot)); err != nil {
+		return err
 	}
 
 	if !plan.HasChanges {
@@ -1037,20 +1072,103 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	w.Flush()
 
 	fmt.Printf("\nApplying changes to cluster %q...\n", desired.Name)
-	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{ManifestPath: absPath})
+	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{
+		DesiredState:    snapshot,
+		DesiredRevision: desiredState.Revision,
+		SnapshotSha256:  snapshotDigest(snapshot),
+	})
 	if err != nil {
 		return fmt.Errorf("applying plan: %w", err)
 	}
 
-	result, ok := applyResp.(*pb.OperationResponse)
-	if !ok {
-		return fmt.Errorf("unexpected response type: %T", applyResp)
+	result, err := decodeApplyResponse(applyResp)
+	if err != nil {
+		return err
 	}
 
 	if !result.Success {
 		return fmt.Errorf("apply failed: %s", result.Error)
 	}
+	if err := validateApplyResponse(result, desiredState.Revision, snapshotDigest(snapshot)); err != nil {
+		return err
+	}
 
 	fmt.Printf("Cluster %q updated successfully\n", desired.Name)
+	return nil
+}
+
+func decodePlanResponse(resp interface{}) (*pb.PlanUpdateResponse, error) {
+	plan, ok := resp.(*pb.PlanUpdateResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp)
+	}
+	return plan, nil
+}
+
+func decodeApplyResponse(resp interface{}) (*pb.OperationResponse, error) {
+	result, ok := resp.(*pb.OperationResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp)
+	}
+	return result, nil
+}
+
+func desiredSnapshot(desired *model.DesiredState) ([]byte, error) {
+	if desired == nil {
+		return nil, fmt.Errorf("desired state is nil")
+	}
+	snapshot, err := desired.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("encoding desired state: %w", err)
+	}
+	return snapshot, nil
+}
+
+func snapshotDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func validateApplyResponse(result *pb.OperationResponse, expectedRevision, expectedDigest string) error {
+	if result == nil {
+		return fmt.Errorf("apply failed: empty response from leader")
+	}
+	// An older leader does not understand snapshot binding and may have applied
+	// its local manifest instead. Fail closed rather than report success for the
+	// reviewed snapshot.
+	if result.DesiredRevision == "" {
+		return fmt.Errorf("apply failed: leader did not confirm the applied desired revision")
+	}
+	if expectedRevision != "" && result.DesiredRevision != expectedRevision {
+		return fmt.Errorf("apply revision mismatch: requested %q, leader applied %q", expectedRevision, result.DesiredRevision)
+	}
+	if result.SnapshotSha256 == "" {
+		return fmt.Errorf("apply failed: leader did not return an applied snapshot digest")
+	}
+	if expectedDigest != "" && result.SnapshotSha256 != expectedDigest {
+		return fmt.Errorf("apply snapshot mismatch: requested %q, leader applied %q", expectedDigest, result.SnapshotSha256)
+	}
+	return nil
+}
+
+func validatePlanResponse(plan *pb.PlanUpdateResponse, expectedRevision, expectedDigest string) error {
+	if plan == nil {
+		return fmt.Errorf("planning failed: empty response from leader")
+	}
+	if plan.Error != "" {
+		return fmt.Errorf("planning failed: %s", plan.Error)
+	}
+	if plan.DesiredRevision == "" {
+		return fmt.Errorf("planning failed: leader did not return a desired revision")
+	}
+	if expectedRevision != "" && plan.DesiredRevision != expectedRevision {
+		return fmt.Errorf("planning revision mismatch: requested %q, leader planned %q", expectedRevision, plan.DesiredRevision)
+	}
+	if plan.SnapshotSha256 == "" {
+		return fmt.Errorf("planning failed: leader did not return a snapshot digest")
+	}
+	if expectedDigest != "" && plan.SnapshotSha256 != expectedDigest {
+		return fmt.Errorf("planning snapshot mismatch: requested %q, leader planned %q", expectedDigest, plan.SnapshotSha256)
+	}
 	return nil
 }

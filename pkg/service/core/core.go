@@ -618,6 +618,9 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 // PlanUpdate generates an infra plan by comparing the new desired state against
 // the current cluster resource state.
 func (cs *CoreService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPlan, error) {
+	if desired == nil {
+		return nil, fmt.Errorf("desired state is nil")
+	}
 	if cs.state == nil {
 		return nil, fmt.Errorf("no current state to diff against")
 	}
@@ -626,7 +629,33 @@ func (cs *CoreService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPlan
 	if err != nil {
 		return nil, fmt.Errorf("expanding desired state: %w", err)
 	}
+	if err := cs.validateDesiredProviders(expanded); err != nil {
+		return nil, err
+	}
 	return cs.planner.Plan(expanded, cs.state, nil), nil
+}
+
+// validateDesiredProviders gives planning the same fail-fast provider checks
+// that execution would apply, so unsupported/invalid resources are reported
+// before the CLI offers an apply.
+func (cs *CoreService) validateDesiredProviders(desired *model.DesiredState) error {
+	if cs.registry == nil || desired == nil {
+		return nil
+	}
+	for _, resource := range desired.Resources {
+		provider, err := cs.registry.ForType(resource.EffectiveType())
+		if err != nil {
+			return fmt.Errorf("validating resource %s: %w", resource.ID.Key(), err)
+		}
+		translator, ok := provider.(infra.Translator)
+		if !ok {
+			continue
+		}
+		if err := translator.ValidateResource(resource); err != nil {
+			return fmt.Errorf("validating resource %s with provider %q: %w", resource.ID.Key(), provider.Name(), err)
+		}
+	}
+	return nil
 }
 
 // ApplyPlan executes a previously generated plan and updates internal state.
