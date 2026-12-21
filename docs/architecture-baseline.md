@@ -125,24 +125,14 @@ The CLI `down` command:
 
 ### 3.2 Consul KV
 
-| Key pattern | Data | Writer | Reader |
-|---|---|---|---|
-| `helios/clusters/<cluster>/state` | `ClusterMeta` JSON: cluster name, network, manifest path | Bootstrap leader (state migration), CLI | CLI `down`, `ConsulStateStore.Load()` |
-| `helios/clusters/<cluster>/nodes/<name>` | `NodeState` JSON: name, container ID, status, depends_on | Bootstrap leader (state migration), HealthMonitor (on restart) | CLI `down`, `ConsulStateStore.Load()` |
-| `helios/bootstrap/<cluster>/lock` | Literal `"locked"` | Bootstrap leader (Phase 2) | Normal leaders polling `IsBootstrapLocked()` |
-| `helios/bootstrap/<cluster>/raft-bootstrapped` | NodeID of CAS winner | First leader to win the CAS race | Same CAS call (read-modify-write) |
-
-**Consistency mode:** All reads use Consul's default consistency (leader-forwarded). No explicit `QueryOptions` are set — `nil` is passed in every `Get`, `List`, and `Health().Service()` call.
-
-**CAS usage:** One CAS operation exists: `CASKey()` in `consul.go:123-133`, using `ModifyIndex: 0` (create-if-not-exists). Used exclusively for the Raft bootstrap race. All other writes are unconditional `Put` operations.
-
-**Sessions/locks:** Not used. The bootstrap lock is a plain KV key, not a Consul session-based lock.
+Consul owns the durable cluster/node, desired-state, and resource-state records. The canonical key schema, CAS/transaction rules, and retention behavior live in [Consul KV State Store](clustering.md#consul-kv-state-store). The `helios/bootstrap/<cluster>/raft-bootstrapped` key is the Raft election race guard and is separate from application state.
 
 ### 3.3 In-memory state (Leader process)
 
 | Component | State held | Persistence |
 |---|---|---|
-| `CoreService.graph` | `ClusterGraph` — node IDs, statuses, topology | Written to Consul KV only during bootstrap migration and HealthMonitor restarts. Not written during normal apply operations. |
+| `CoreService.state` | `ClusterResourceState` — provider IDs, statuses, desired revisions, observation/operation metadata | Persisted through Core's production resource store; see [CoreService durable state](service-orchestration.md#coreservice). |
+| `CoreService.desired` | Expanded desired state used for planning/execution | Persisted through Core's desired-state store; see [Consul KV State Store](clustering.md#consul-kv-state-store). |
 | `CoreService.conf` | The `HCluster` config (parsed HCL) | Never persisted. Re-read from filesystem on each request. |
 | `LeaderService.mtx` | `sync.RWMutex` guarding graph | Process-local only. |
 | `HealthMonitor.restartRecord` | Restart counts and backoff per node | Lost on restart. |
@@ -192,14 +182,14 @@ Runs every 30 seconds on the Raft leader only (`health_monitor.go`).
 3. Deregister from Consul → stop container → remove container.
 4. Create new container from service config (up to 3 creation attempts).
 5. Start new container → register with Consul.
-6. Update node ID and status in graph.
-7. If Consul persister is available, write updated node state to KV.
+6. Update resource provider ID and status.
+7. Persist the complete resource state through Core's production store and the legacy node state through the Consul persister (if configured). Persistence errors are returned from the health check.
 
 **Circuit breaker:** After 5 restarts for a node, the monitor stops retrying and logs the breach.
 
 ### 4.2 What recovery does not cover
 
-- **Interrupted operations.** If the leader crashes mid-apply, there is no mechanism to detect or resume partial state. Some containers may be created/started but the graph and Consul KV are not updated.
+- **Interrupted operations.** If the leader crashes mid-apply, there is no mechanism to detect or resume partial state. Apply persists the requested desired revision before provider mutation, so convergence sees the in-flight intent and the revision survives a leader crash. Core also persists resource state when an operation returns, so completed apply/destroy results and failed-resource state survive, but a crash can still lose progress within an in-flight operation.
 - **Leader recovery.** A new leader does not load state from Consul KV on startup. The `ConsulStateStore.Load()` path exists but is only used by the CLI `down` command.
 - **Worker orphaning.** Workers execute builds independently. If the leader crashes after dispatching a build but before receiving the response, the build completes with no consumer for the result.
 
@@ -292,12 +282,9 @@ Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 
 `SetBootstrapLock` writes a plain KV key. It is not a Consul session-based lock. If the bootstrap leader crashes before `ReleaseBootstrapLock()`, the key persists and all real leaders wait until the 300-second timeout expires. The lock also needs atomic/ownership-checked acquisition. Tracked by HELIOS-262.
 
-### 7.4 State divergence between memory and Consul KV
+### 7.4 State durability and remaining divergence
 
-The in-memory graph is authoritative during operation, but Consul KV is what survives restarts. These diverge because:
-- Normal apply operations update the graph but do not write to Consul KV.
-- Only the HealthMonitor writes individual node updates to Consul KV (and only on restart events).
-- A leader crash after apply but before the next health monitor tick loses all apply state from KV.
+Create, apply, start, stop, wait-for-exit, health recovery, and teardown now persist resource state when they return; apply also persists the requested desired state before provider mutation. A leader crash no longer loses the requested apply revision or completed apply state. The remaining gaps are that normal leaders do not yet hydrate Core state before serving requests (HELIOS-221), reconcile only runs as a one-shot create pass (HELIOS-222), and in-flight operations interrupted mid-action still require recovery (HELIOS-210/212).
 
 ### 7.5 Manifest snapshot binding
 
@@ -346,10 +333,9 @@ Workers respond to any request from any cluster member. They have no concept of 
 
 ### Not implemented
 
-- Wiring idempotency into the apply/teardown paths (FSM dedup exists but CoreService doesn't submit operations through it yet)
-- Observed state persistence (model exists per HELIOS-011; not yet stored in Consul or wired into reconciliation)
-- Desired state versioning or content hashing (DesiredState model, identity, and revision exist per HELIOS-002/010; not yet wired into operations or persistence)
+- Observed state persistence as a separately queryable Consul record (observation snapshots are embedded in resource state; not yet stored as an independent observation history or wired into a reconciliation loop)
 - Reconciliation loop (beyond the health monitor)
+- Normal leader hydration from persisted state before serving requests (HELIOS-221)
 - Leader recovery of interrupted operations
 - Wiring operation records into apply/teardown paths (FSM exists but CoreService only creates in-memory operations today)
 - Fencing token propagation to workers
@@ -434,27 +420,4 @@ Workers respond to any request from any cluster member. They have no concept of 
 
 ## 10. Consul KV schema reference
 
-```
-helios/
-├── clusters/
-│   └── <cluster-name>/
-│       ├── state                    # ClusterMeta JSON
-│       │                            #   { cluster, network, manifest }
-│       │                            #   Written: bootstrap migration, CLI
-│       │                            #   Read: CLI down, state reload
-│       └── nodes/
-│           └── <node-name>          # NodeState JSON
-│                                    #   { name, id, status, depends_on }
-│                                    #   Written: bootstrap migration,
-│                                    #            HealthMonitor restart
-│                                    #   Read: CLI down, state reload
-└── bootstrap/
-    └── <cluster-name>/
-        ├── lock                     # Literal "locked"
-        │                            #   Written: bootstrap Phase 2
-        │                            #   Deleted: bootstrap Phase 7
-        │                            #   Read: leaders polling
-        └── raft-bootstrapped        # NodeID of CAS winner
-                                     #   CAS-written: leader self-org
-                                     #   ModifyIndex: 0 (create-if-not-exists)
-```
+The canonical key layout, write semantics, and retention rules are maintained in [Consul KV State Store](clustering.md#consul-kv-state-store). This baseline intentionally does not duplicate them.

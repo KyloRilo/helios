@@ -23,15 +23,19 @@ func newConsulStateStore(client *api.Client) *ConsulStateStore {
 
 func (c *ConsulStateStore) Save(state *model.ClusterState) error {
 	meta := &ClusterMeta{
-		Cluster:  state.Cluster,
-		Network:  state.Network,
-		Manifest: state.Manifest,
+		ClusterID: state.ClusterID,
+		Revision:  state.Revision,
+		Cluster:   state.Cluster,
+		Network:   state.Network,
+		Manifest:  state.Manifest,
 	}
 	if err := c.store.SaveClusterMeta(meta); err != nil {
 		return err
 	}
 
+	keep := make(map[string]bool, len(state.Nodes))
 	for _, n := range state.Nodes {
+		keep[n.Name] = true
 		ns := &NodeState{
 			Name:      n.Name,
 			Id:        n.Id,
@@ -39,6 +43,19 @@ func (c *ConsulStateStore) Save(state *model.ClusterState) error {
 			DependsOn: n.DependsOn,
 		}
 		if err := c.store.SaveNodeState(state.Cluster, ns); err != nil {
+			return err
+		}
+	}
+
+	existing, err := c.store.LoadAllNodes(state.Cluster)
+	if err != nil {
+		return err
+	}
+	for _, n := range existing {
+		if keep[n.Name] {
+			continue
+		}
+		if err := c.store.DeleteNodeState(state.Cluster, n.Name); err != nil {
 			return err
 		}
 	}
@@ -68,10 +85,12 @@ func (c *ConsulStateStore) Load(clusterName string) (*model.ClusterState, error)
 	}
 
 	return &model.ClusterState{
-		Cluster:  meta.Cluster,
-		Network:  meta.Network,
-		Manifest: meta.Manifest,
-		Nodes:    nodes,
+		ClusterID: meta.ClusterID,
+		Revision:  meta.Revision,
+		Cluster:   meta.Cluster,
+		Network:   meta.Network,
+		Manifest:  meta.Manifest,
+		Nodes:     nodes,
 	}, nil
 }
 
@@ -103,10 +122,10 @@ func (c *ConsulStateStore) SaveDesiredState(state *model.DesiredState) error {
 	if err != nil {
 		return fmt.Errorf("marshaling desired state: %w", err)
 	}
-	if err := c.store.SaveDesiredRevision(state.ClusterName, state.Revision, data); err != nil {
-		return fmt.Errorf("saving desired revision: %w", err)
+	if err := c.store.SaveDesiredSnapshot(state.ClusterName, state.Revision, data); err != nil {
+		return fmt.Errorf("saving desired revision and current pointer: %w", err)
 	}
-	return c.store.SaveDesiredState(state.ClusterName, data)
+	return nil
 }
 
 func (c *ConsulStateStore) LoadDesiredState(clusterName string) (*model.DesiredState, error) {

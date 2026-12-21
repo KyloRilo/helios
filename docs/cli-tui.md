@@ -86,14 +86,9 @@ The ephemeral bootstrap leader handles all real infrastructure creation internal
 
 ### State Persistence
 
-State is persisted through the `model.StateStore` interface. The CLI's `initStateStore()` selects the backend:
+The CLI's `initStateStore()` selects the backend: **Consul KV** when reachable, otherwise the file-based fallback at `.helios/{cluster}.state.json` (gitignored). See [Consul KV State Store](clustering.md#consul-kv-state-store) for the persistence schema.
 
-- **Consul KV** (primary) — used when Consul is reachable
-- **File-based** (fallback) — writes JSON to `.helios/{cluster}.state.json` for local/offline development
-
-The bootstrap leader saves cluster state to Consul KV during bootstrap. `down` reads this state to reconstruct a `ClusterResourceState` with exact container IDs and injects it via `CoreService.SetResourceState()`, so it only targets resources the orchestrator created. After teardown the state is deleted.
-
-File-based state files are gitignored via `.helios` in `.gitignore`.
+`down` loads persisted state, reconstructs a `ClusterResourceState` with exact container IDs, and injects it via `CoreService.SetResourceState()` so teardown targets only orchestrated resources. If teardown fails, the CLI saves the reconstructed node state and returns both teardown and save failures together. Successful teardown does not recreate legacy node state; Core removes durable resource/desired state through its configured stores. File-based state files are gitignored via `.helios` in `.gitignore`.
 
 ---
 
