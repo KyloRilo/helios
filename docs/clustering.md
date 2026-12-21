@@ -54,16 +54,27 @@ Domain types for service registration that don't leak Consul API types across pa
 
 **`pkg/controller/consul/state_store.go`**, **`consul_state.go`**
 
-Implements `model.StateStore` using Consul KV for durable cluster/node state persistence. Key schema:
+Implements `model.StateStore`, `model.DesiredStateStore`, and `model.ResourceStateStore` using Consul KV for durable state persistence. Key schema:
 
 ```
-helios/clusters/{cluster}/state          → ClusterMeta (cluster name, network, manifest path)
-helios/clusters/{cluster}/nodes/{name}   → NodeState (name, container ID, status, dependencies)
+helios/clusters/{cluster}/state                    → ClusterMeta (cluster ID, revision, network, manifest path)
+helios/clusters/{cluster}/nodes/{name}             → NodeState (name, container ID, status, dependencies)
+helios/clusters/{cluster}/desired/current          → current DesiredState pointer
+helios/clusters/{cluster}/desired/revisions/{rev}  → immutable DesiredState snapshots
+helios/clusters/{cluster}/resources/state          → ClusterResourceState
+helios/clusters/{cluster}/resources/items/{key}    → individual ResourceState entries
 ```
 
-Each node is stored as a separate key to stay well under Consul's 512KB value limit and to enable per-node reads/writes. `ConsulStateStore` bridges between the KV layer types (`ClusterMeta`, `NodeState`) and the domain types (`model.ClusterState`, `model.NodeState`).
+### Write and retention semantics
 
-The `StateStore` (lower-level KV wrapper) is package-private — external code accesses it only through `ConsulController.StateStore()`.
+- **Legacy cluster/node state:** Each node is stored as a separate key to stay well under Consul's 512KB value limit and to enable per-node reads/writes. `ConsulStateStore` bridges between the KV layer types (`ClusterMeta`, `NodeState`) and the domain types (`model.ClusterState`, `model.NodeState`). New keys use create-only CAS (`ModifyIndex=0`); updates use bounded read/CAS retries. `Save` removes node keys that are absent from the supplied state and preserves cluster ID/revision metadata.
+- **Desired snapshots:** `SaveDesiredState` writes the immutable revision and current pointer in one transaction. An existing revision must contain identical content; its `ModifyIndex` is checked without rewriting it. `DeleteDesiredState` removes the current pointer and revision tree together.
+- **Retention:** Pruning orders by Consul `CreateIndex`, always retains the active revision, and rejects retention below 1. `DefaultDesiredStateRetention = 10`.
+- **Resource state:** `SaveResourceState` stores the complete cluster state with create-only CAS for new keys and bounded read/CAS retries for updates. `SaveSingleResourceState` provides per-resource CAS concurrency.
+- **Reads:** State reads use Consul's default consistency (leader-forwarded). Bootstrap lock inspection is the exception and requires a consistent read.
+- **Retry policy:** Both `putBytes` (legacy state) and the desired-snapshot/resource-state writers use bounded read/CAS retries (`maxCASRetries = 8`) with short linear backoff capped at 10ms. Exhausting the budget returns an error; callers surface it and preserve the prior state rather than silently dropping updates. `TestStateStoreBoundedCASRetries` covers this path.
+
+The `StateStore` (lower-level KV wrapper) is package-private — external code accesses it only through `ConsulController.StateStore()`. This section is the canonical key schema and persistence-semantics reference; other docs should link here rather than duplicate it.
 
 ## Raft Controller
 

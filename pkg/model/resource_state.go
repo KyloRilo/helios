@@ -11,6 +11,25 @@ import (
 // ResourceStatus tracks where a resource is in its lifecycle.
 type ResourceStatus string
 
+// ResourceStatusFromNodeStatus maps legacy compute-node status to the
+// resource-state lifecycle used by the persistence layer.
+func ResourceStatusFromNodeStatus(status compute.Status) ResourceStatus {
+	switch status {
+	case compute.Ready:
+		return ResStatusPending
+	case compute.Created:
+		return ResStatusCreating
+	case compute.Up, compute.Updating, compute.Down:
+		return ResStatusActive
+	case compute.Error:
+		return ResStatusFailed
+	case compute.Destroyed:
+		return ResStatusDestroyed
+	default:
+		return ResStatusUnknown
+	}
+}
+
 const (
 	ResStatusPending    ResourceStatus = "pending"
 	ResStatusCreating   ResourceStatus = "creating"
@@ -53,6 +72,11 @@ func IsValidResourceTransition(from, to ResourceStatus) bool {
 		}
 	}
 	return false
+}
+
+// ValidTransitionsFrom returns the lifecycle states reachable from status.
+func ValidTransitionsFrom(status ResourceStatus) []ResourceStatus {
+	return append([]ResourceStatus(nil), validResourceTransitions[status]...)
 }
 
 // OperationRef is a lightweight reference to an operation that last touched a resource.

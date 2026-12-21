@@ -55,8 +55,8 @@ type ContextStateStore interface {
 
 // MigrateStateContext checks cancellation before loading, after loading,
 // before source removal, and relies on the destination's ContextStateStore
-// implementation to stop between individual key writes. For non-context-aware
-// stores, cancellation cannot interrupt an in-flight Save.
+// implementation to stop between individual key writes. Source cleanup stays
+// best-effort so a local file removal failure cannot strand bootstrap.
 func MigrateStateContext(ctx context.Context, clusterName string, src, dst StateStore) error {
 	if ctx == nil {
 		ctx = context.Background()
