@@ -2,6 +2,7 @@ package raft
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,11 +18,15 @@ const fsmSchemaVersion = 1
 type CmdType string
 
 const (
-	CmdCreateOperation CmdType = "create_operation"
-	CmdUpdateOperation CmdType = "update_operation"
-	CmdUpdateTask      CmdType = "update_task"
-	CmdSetActiveOp     CmdType = "set_active_op"
-	CmdClearActiveOp   CmdType = "clear_active_op"
+	CmdCreateOperation   CmdType = "create_operation"
+	CmdSubmitOperation   CmdType = "submit_operation"
+	CmdAcquireOperation  CmdType = "acquire_operation"
+	CmdStartOperation    CmdType = "start_operation"
+	CmdUpdateOperation   CmdType = "update_operation"
+	CmdUpdateTask        CmdType = "update_task"
+	CmdCompleteOperation CmdType = "complete_operation"
+	CmdSetActiveOp       CmdType = "set_active_op"
+	CmdClearActiveOp     CmdType = "clear_active_op"
 )
 
 // Command is the envelope written to the Raft log.
@@ -34,18 +39,47 @@ type CreateOperationPayload struct {
 	Operation model.Operation `json:"operation"`
 }
 
+type SubmitOperationPayload struct {
+	Operation model.Operation `json:"operation"`
+}
+
+type OperationMutationPayload struct {
+	ClusterName  string `json:"cluster_name"`
+	OperationID  string `json:"operation_id"`
+	FencingToken uint64 `json:"fencing_token"`
+}
+
+type AcquireOperationPayload struct {
+	ClusterName string `json:"cluster_name"`
+	OperationID string `json:"operation_id"`
+}
+
+type StartOperationPayload = OperationMutationPayload
+
 type UpdateOperationPayload struct {
-	OperationID string         `json:"operation_id"`
-	Status      model.OpStatus `json:"status"`
-	Error       string         `json:"error,omitempty"`
+	ClusterName  string         `json:"cluster_name"`
+	OperationID  string         `json:"operation_id"`
+	FencingToken uint64         `json:"fencing_token,omitempty"`
+	Status       model.OpStatus `json:"status"`
+	Error        string         `json:"error,omitempty"`
 }
 
 type UpdateTaskPayload struct {
-	OperationID string           `json:"operation_id"`
-	TaskID      string           `json:"task_id"`
-	Status      model.TaskStatus `json:"status"`
-	Error       string           `json:"error,omitempty"`
-	ProviderID  string           `json:"provider_id,omitempty"`
+	ClusterName  string           `json:"cluster_name"`
+	OperationID  string           `json:"operation_id"`
+	FencingToken uint64           `json:"fencing_token,omitempty"`
+	TaskID       string           `json:"task_id"`
+	Status       model.TaskStatus `json:"status"`
+	Error        string           `json:"error,omitempty"`
+	ProviderID   string           `json:"provider_id,omitempty"`
+}
+
+type CompleteOperationPayload struct {
+	ClusterName  string         `json:"cluster_name"`
+	OperationID  string         `json:"operation_id"`
+	FencingToken uint64         `json:"fencing_token"`
+	Status       model.OpStatus `json:"status"`
+	Error        string         `json:"error,omitempty"`
 }
 
 type SetActiveOpPayload struct {
@@ -74,25 +108,53 @@ type CreateOperationResult struct {
 	Existing    bool   `json:"existing"`
 }
 
-// fsmSnapshot is the serializable state of the FSM.
+// OperationLeaseResult identifies the operation that currently owns a cluster.
+type OperationLeaseResult struct {
+	OperationID  string `json:"operation_id"`
+	ClusterName  string `json:"cluster_name"`
+	FencingToken uint64 `json:"fencing_token"`
+}
+
+// SubmitOperationResult is returned by CmdSubmitOperation. Existing is true
+// when an idempotency-key match returned the already-persisted operation.
+type SubmitOperationResult struct {
+	Operation model.Operation `json:"operation"`
+	Existing  bool            `json:"existing"`
+}
+
+var (
+	ErrOperationNotFound     = errors.New("operation not found")
+	ErrIdempotencyConflict   = errors.New("idempotency conflict")
+	ErrClusterBusy           = errors.New("cluster has an active operation")
+	ErrStaleFencingToken     = errors.New("stale fencing token")
+	ErrActiveOpMismatch      = errors.New("active operation mismatch")
+	ErrInvalidOperationLease = errors.New("invalid operation lease")
+)
+
+// fsmSnapshot is the serializable state of the FSM. ActiveLeases is keyed by
+// cluster name and retains the last allocated fencing generation even after
+// the active operation completes.
 type fsmSnapshot struct {
-	SchemaVersion int                        `json:"schema_version"`
-	Operations    map[string]model.Operation `json:"operations"`
-	ActiveOps     map[string]ActiveOp        `json:"active_ops"`
+	SchemaVersion int                             `json:"schema_version"`
+	Operations    map[string]model.Operation      `json:"operations"`
+	ActiveOps     map[string]ActiveOp             `json:"active_ops"`
+	ActiveLeases  map[string]OperationLeaseResult `json:"active_leases,omitempty"`
 }
 
 // OperationFSM stores operation records replicated through Raft.
 type OperationFSM struct {
 	mtx            sync.RWMutex
-	operations     map[string]*model.Operation // keyed by operation ID
-	activeOps      map[string]*ActiveOp        // keyed by cluster name
-	idempotencyIdx map[string]string           // idempotency key → operation ID
+	operations     map[string]*model.Operation     // keyed by operation ID
+	activeOps      map[string]*ActiveOp            // keyed by cluster name
+	activeLeases   map[string]OperationLeaseResult // keyed by cluster name
+	idempotencyIdx map[string]string               // idempotency key → operation ID
 }
 
 func NewOperationFSM() *OperationFSM {
 	return &OperationFSM{
 		operations:     make(map[string]*model.Operation),
 		activeOps:      make(map[string]*ActiveOp),
+		activeLeases:   make(map[string]OperationLeaseResult),
 		idempotencyIdx: make(map[string]string),
 	}
 }
@@ -110,10 +172,18 @@ func (f *OperationFSM) Apply(rlog *raft.Log) interface{} {
 	switch cmd.Type {
 	case CmdCreateOperation:
 		return f.applyCreateOperation(cmd.Payload)
+	case CmdSubmitOperation:
+		return f.applySubmitOperation(cmd.Payload)
+	case CmdAcquireOperation:
+		return f.applyAcquireOperation(cmd.Payload)
+	case CmdStartOperation:
+		return f.applyStartOperation(cmd.Payload)
 	case CmdUpdateOperation:
 		return f.applyUpdateOperation(cmd.Payload)
 	case CmdUpdateTask:
 		return f.applyUpdateTask(cmd.Payload)
+	case CmdCompleteOperation:
+		return f.applyCompleteOperation(cmd.Payload)
 	case CmdSetActiveOp:
 		return f.applySetActiveOp(cmd.Payload)
 	case CmdClearActiveOp:
@@ -121,6 +191,181 @@ func (f *OperationFSM) Apply(rlog *raft.Log) interface{} {
 	default:
 		return fmt.Errorf("unknown command type: %s", cmd.Type)
 	}
+}
+
+func (f *OperationFSM) applySubmitOperation(data json.RawMessage) interface{} {
+	var p SubmitOperationPayload
+	if err := json.Unmarshal(data, &p); err != nil {
+		return fmt.Errorf("unmarshal submit_operation: %w", err)
+	}
+	op := p.Operation.Clone()
+	if op == nil {
+		return fmt.Errorf("submit_operation: missing operation")
+	}
+	if err := validateOperationState(op); err != nil {
+		return fmt.Errorf("submit_operation: %w", err)
+	}
+	if op.IdempotencyKey != "" {
+		if existingID, ok := f.idempotencyIdx[op.IdempotencyKey]; ok {
+			existing := f.operations[existingID]
+			if existing != nil {
+				if existing.PayloadFingerprint() != op.PayloadFingerprint() {
+					return fmt.Errorf("%w: key %s already used by operation %s with different payload", ErrIdempotencyConflict, op.IdempotencyKey, existingID)
+				}
+				return SubmitOperationResult{Operation: *existing.Clone(), Existing: true}
+			}
+		}
+	}
+
+	if _, exists := f.operations[op.ID]; exists {
+		return fmt.Errorf("operation ID already exists: %s", op.ID)
+	}
+	if active := f.activeOps[op.ClusterName]; active != nil {
+		return fmt.Errorf("%w: %s is owned by operation %s", ErrClusterBusy, op.ClusterName, active.OperationID)
+	}
+
+	token := f.activeLeases[op.ClusterName].FencingToken + 1
+	op.FencingToken = token
+	if err := op.Transition(model.OpAccepted); err != nil {
+		return fmt.Errorf("submit_operation: %w", err)
+	}
+	for i := range op.Tasks {
+		op.Tasks[i].FencingToken = token
+	}
+
+	clone := op.Clone()
+	f.operations[clone.ID] = clone
+	if clone.IdempotencyKey != "" {
+		f.idempotencyIdx[clone.IdempotencyKey] = clone.ID
+	}
+	lease := OperationLeaseResult{
+		OperationID:  clone.ID,
+		ClusterName:  clone.ClusterName,
+		FencingToken: token,
+	}
+	f.activeLeases[clone.ClusterName] = lease
+	f.activeOps[clone.ClusterName] = &ActiveOp{
+		OperationID:  clone.ID,
+		FencingToken: token,
+	}
+	return SubmitOperationResult{Operation: *clone.Clone()}
+}
+
+func (f *OperationFSM) applyAcquireOperation(data json.RawMessage) interface{} {
+	var p AcquireOperationPayload
+	if err := json.Unmarshal(data, &p); err != nil {
+		return fmt.Errorf("unmarshal acquire_operation: %w", err)
+	}
+	if err := validateActiveOp(p.ClusterName, p.OperationID); err != nil {
+		return fmt.Errorf("acquire_operation: %w", err)
+	}
+	op := f.operations[p.OperationID]
+	if op == nil {
+		return fmt.Errorf("%w: %s", ErrOperationNotFound, p.OperationID)
+	}
+	if op.ClusterName != p.ClusterName {
+		return fmt.Errorf("%w: operation %s belongs to cluster %s", ErrInvalidOperationLease, op.ID, op.ClusterName)
+	}
+	if active := f.activeOps[p.ClusterName]; active != nil {
+		if active.OperationID == p.OperationID {
+			return f.activeLeases[p.ClusterName]
+		}
+		return fmt.Errorf("%w: %s is owned by operation %s", ErrClusterBusy, p.ClusterName, active.OperationID)
+	}
+
+	token := f.activeLeases[p.ClusterName].FencingToken + 1
+	op.FencingToken = token
+	for i := range op.Tasks {
+		op.Tasks[i].FencingToken = token
+	}
+	lease := OperationLeaseResult{
+		OperationID:  op.ID,
+		ClusterName:  p.ClusterName,
+		FencingToken: token,
+	}
+	f.activeLeases[p.ClusterName] = lease
+	f.activeOps[p.ClusterName] = &ActiveOp{OperationID: op.ID, FencingToken: token}
+	return lease
+}
+
+func (f *OperationFSM) applyStartOperation(data json.RawMessage) interface{} {
+	var p OperationMutationPayload
+	if err := json.Unmarshal(data, &p); err != nil {
+		return fmt.Errorf("unmarshal start_operation: %w", err)
+	}
+	op, err := f.operationForMutation(p.ClusterName, p.OperationID, p.FencingToken)
+	if err != nil {
+		return err
+	}
+	if op.Status == model.OpRunning {
+		return nil
+	}
+	if err := op.Transition(model.OpRunning); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (f *OperationFSM) applyCompleteOperation(data json.RawMessage) interface{} {
+	var p CompleteOperationPayload
+	if err := json.Unmarshal(data, &p); err != nil {
+		return fmt.Errorf("unmarshal complete_operation: %w", err)
+	}
+	op, err := f.operationForMutation(p.ClusterName, p.OperationID, p.FencingToken)
+	if err != nil {
+		return err
+	}
+	if op.Status == p.Status && p.Status.IsTerminal() {
+		return f.clearActiveLease(p.ClusterName, p.OperationID, p.FencingToken)
+	}
+	if err := op.Transition(p.Status); err != nil {
+		return err
+	}
+	if p.Error != "" {
+		op.SetError(p.Error)
+	}
+	if p.Status.IsTerminal() {
+		return f.clearActiveLease(p.ClusterName, p.OperationID, p.FencingToken)
+	}
+	return nil
+}
+
+func (f *OperationFSM) clearActiveLease(clusterName, operationID string, fencingToken uint64) error {
+	current := f.activeOps[clusterName]
+	if current == nil {
+		return nil
+	}
+	if current.OperationID != operationID || current.FencingToken != fencingToken {
+		return fmt.Errorf("%w: expected %s/%d, got %s/%d",
+			ErrActiveOpMismatch, operationID, fencingToken, current.OperationID, current.FencingToken)
+	}
+	delete(f.activeOps, clusterName)
+	return nil
+}
+
+func (f *OperationFSM) operationForMutation(clusterName, operationID string, fencingToken uint64) (*model.Operation, error) {
+	op := f.operations[operationID]
+	if op == nil {
+		return nil, fmt.Errorf("%w: %s", ErrOperationNotFound, operationID)
+	}
+	if op.ClusterName != clusterName {
+		return nil, fmt.Errorf("%w: operation %s belongs to cluster %s", ErrInvalidOperationLease, operationID, op.ClusterName)
+	}
+	if fencingToken == 0 {
+		return nil, fmt.Errorf("%w: mutation for operation %s requires a fencing token", ErrInvalidOperationLease, operationID)
+	}
+	active := f.activeOps[clusterName]
+	if active == nil {
+		return nil, fmt.Errorf("%w: cluster %s has no active operation", ErrStaleFencingToken, clusterName)
+	}
+	if active.OperationID != operationID || active.FencingToken != fencingToken {
+		return nil, fmt.Errorf("%w: expected %s/%d, got %s/%d",
+			ErrStaleFencingToken, operationID, fencingToken, active.OperationID, active.FencingToken)
+	}
+	if op.FencingToken != fencingToken {
+		return nil, fmt.Errorf("%w: operation %s has token %d", ErrStaleFencingToken, operationID, op.FencingToken)
+	}
+	return op, nil
 }
 
 func (f *OperationFSM) applyCreateOperation(data json.RawMessage) interface{} {
@@ -165,7 +410,17 @@ func (f *OperationFSM) applyUpdateOperation(data json.RawMessage) interface{} {
 	}
 	op, ok := f.operations[p.OperationID]
 	if !ok {
-		return fmt.Errorf("operation %s not found", p.OperationID)
+		return fmt.Errorf("%w: %s", ErrOperationNotFound, p.OperationID)
+	}
+	if op.FencingToken != 0 {
+		if p.FencingToken == 0 {
+			return fmt.Errorf("%w: operation %s requires a fencing token", ErrStaleFencingToken, op.ID)
+		}
+		var err error
+		op, err = f.operationForMutation(p.ClusterName, p.OperationID, p.FencingToken)
+		if err != nil {
+			return err
+		}
 	}
 	// Idempotent: duplicate status update on a terminal operation is a no-op.
 	if op.Status == p.Status && op.Status.IsTerminal() {
@@ -187,7 +442,17 @@ func (f *OperationFSM) applyUpdateTask(data json.RawMessage) interface{} {
 	}
 	op, ok := f.operations[p.OperationID]
 	if !ok {
-		return fmt.Errorf("operation %s not found", p.OperationID)
+		return fmt.Errorf("%w: %s", ErrOperationNotFound, p.OperationID)
+	}
+	if op.FencingToken != 0 {
+		if p.FencingToken == 0 {
+			return fmt.Errorf("%w: operation %s requires a fencing token", ErrStaleFencingToken, op.ID)
+		}
+		var err error
+		op, err = f.operationForMutation(p.ClusterName, p.OperationID, p.FencingToken)
+		if err != nil {
+			return err
+		}
 	}
 	task := op.TaskByID(p.TaskID)
 	if task == nil {
@@ -221,6 +486,14 @@ func (f *OperationFSM) applySetActiveOp(data json.RawMessage) interface{} {
 	if current != nil && current.FencingToken >= p.FencingToken {
 		return fmt.Errorf("stale fencing token: current %d >= proposed %d", current.FencingToken, p.FencingToken)
 	}
+	lease := f.activeLeases[p.ClusterName]
+	if lease.FencingToken > p.FencingToken {
+		return fmt.Errorf("stale fencing token: current %d >= proposed %d", lease.FencingToken, p.FencingToken)
+	}
+	lease.OperationID = p.OperationID
+	lease.ClusterName = p.ClusterName
+	lease.FencingToken = p.FencingToken
+	f.activeLeases[p.ClusterName] = lease
 	f.activeOps[p.ClusterName] = &ActiveOp{
 		OperationID:  p.OperationID,
 		FencingToken: p.FencingToken,
@@ -238,8 +511,8 @@ func (f *OperationFSM) applyClearActiveOp(data json.RawMessage) interface{} {
 		return nil
 	}
 	if current.FencingToken != p.FencingToken || current.OperationID != p.OperationID {
-		return fmt.Errorf("active op mismatch: expected %s/%d, got %s/%d",
-			p.OperationID, p.FencingToken, current.OperationID, current.FencingToken)
+		return fmt.Errorf("%w: expected %s/%d, got %s/%d",
+			ErrActiveOpMismatch, p.OperationID, p.FencingToken, current.OperationID, current.FencingToken)
 	}
 	delete(f.activeOps, p.ClusterName)
 	return nil
@@ -255,12 +528,16 @@ func (f *OperationFSM) Snapshot() (raft.FSMSnapshot, error) {
 		SchemaVersion: fsmSchemaVersion,
 		Operations:    make(map[string]model.Operation, len(f.operations)),
 		ActiveOps:     make(map[string]ActiveOp, len(f.activeOps)),
+		ActiveLeases:  make(map[string]OperationLeaseResult, len(f.activeLeases)),
 	}
 	for k, v := range f.operations {
 		snap.Operations[k] = *v.Clone()
 	}
 	for k, v := range f.activeOps {
 		snap.ActiveOps[k] = *v
+	}
+	for k, v := range f.activeLeases {
+		snap.ActiveLeases[k] = v
 	}
 	return snap, nil
 }
@@ -307,12 +584,42 @@ func (f *OperationFSM) Restore(r io.ReadCloser) error {
 		activeOps[clusterName] = &clone
 	}
 
+	activeLeases := make(map[string]OperationLeaseResult, len(snap.ActiveLeases))
+	for clusterName, lease := range snap.ActiveLeases {
+		if err := validateActiveOp(clusterName, lease.OperationID); err != nil {
+			return fmt.Errorf("OperationFSM.Restore: %w", err)
+		}
+		lease.ClusterName = clusterName
+		activeLeases[clusterName] = lease
+	}
+	for clusterName, active := range activeOps {
+		lease := activeLeases[clusterName]
+		if lease.FencingToken < active.FencingToken {
+			activeLeases[clusterName] = OperationLeaseResult{
+				OperationID:  active.OperationID,
+				ClusterName:  clusterName,
+				FencingToken: active.FencingToken,
+			}
+		}
+	}
+	for _, op := range operations {
+		lease := activeLeases[op.ClusterName]
+		if lease.FencingToken < op.FencingToken {
+			activeLeases[op.ClusterName] = OperationLeaseResult{
+				OperationID:  op.ID,
+				ClusterName:  op.ClusterName,
+				FencingToken: op.FencingToken,
+			}
+		}
+	}
+
 	f.mtx.Lock()
 	defer f.mtx.Unlock()
 
 	f.operations = operations
 	f.idempotencyIdx = idempotencyIdx
 	f.activeOps = activeOps
+	f.activeLeases = activeLeases
 	return nil
 }
 

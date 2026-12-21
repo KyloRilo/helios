@@ -122,7 +122,7 @@ These are independent clusters with no coordination between them. It is possible
 
 ### Operation records (HELIOS-020) — **SUPERSEDED: now in Raft FSM**
 
-Operation records are stored in the Raft FSM via `CmdCreateOperation` / `CmdUpdateOperation` / `CmdUpdateTask` commands. State machine transitions are enforced in the FSM apply path. The Consul KV mappings below are no longer planned:
+Operation records are stored in the Raft FSM via `CmdSubmitOperation` / `CmdCreateOperation` / `CmdUpdateOperation` / `CmdUpdateTask` commands. State machine transitions are enforced in the FSM apply path, and fenced mutations require the operation's active generation. The Consul KV mappings below are no longer planned:
 
 | ~~Requirement~~ | ~~Consul mechanism~~ | ~~Notes~~ |
 |---|---|---|
@@ -133,11 +133,11 @@ Operation records are stored in the Raft FSM via `CmdCreateOperation` / `CmdUpda
 
 ### Per-cluster operation serialization (HELIOS-021) — **SUPERSEDED: now in Raft FSM**
 
-Per-cluster serialization is enforced via `CmdSetActiveOp` / `CmdClearActiveOp` in the Raft FSM. The `ActiveOp` struct tracks which operation owns a cluster with a monotonically increasing fencing token. No Consul sessions or CAS-guarded keys are needed.
+Per-cluster serialization is enforced by the Raft FSM. `submit_operation` atomically persists a new operation and its active ownership or returns `ErrClusterBusy` without persisting an orphan; `CmdSetActiveOp` / `CmdClearActiveOp` remain exact-operation/token primitives for recovery. The `ActiveOp` struct tracks which operation owns a cluster with a monotonically increasing fencing token. No Consul sessions or CAS-guarded keys are needed.
 
 ### Coordinator fencing (HELIOS-023) — **SUPERSEDED: now in Raft FSM**
 
-Fencing tokens fall out naturally from the Raft FSM. `SetActiveOp` rejects any proposed fencing token ≤ the current token for that cluster. Tokens are derived from `raft.AppliedIndex()` (monotonically increasing). No separate Consul generation counter is needed.
+Fencing tokens are allocated inside the Raft FSM apply path by `submit_operation` and `acquire_operation`, with a per-cluster generation counter persisted in snapshots so tokens remain monotonic after ownership is cleared. `SetActiveOp` continues to reject any proposed token ≤ the active token for that cluster. No separate Consul generation counter or read-then-propose step is needed.
 
 ### Desired-state snapshots (HELIOS-013)
 
@@ -180,7 +180,7 @@ Fencing tokens fall out naturally from the Raft FSM. `SetActiveOp` rejects any p
 **Operations, per-cluster serialization, and fencing tokens are now in the Helios Raft FSM.** This was chosen over Consul KV because:
 
 - Operation acceptance and leadership are in the same consensus group — no cross-store atomicity problem.
-- Fencing tokens derive from `raft.AppliedIndex()`, naturally monotonic without a separate CAS counter.
+- Fencing tokens are allocated from per-cluster generation counters inside the Raft FSM apply path and survive snapshots, so no separate CAS counter or pre-proposal read is required.
 - Recovery is simplified: a new leader replays the FSM and knows exactly which operations were committed and which are in-flight.
 
 Consul KV remains authoritative for cluster infrastructure state (node metadata, service registration, bootstrap coordination). See Section 9 for the revised key schema.

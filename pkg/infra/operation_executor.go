@@ -22,6 +22,150 @@ func NewOperationExecutorWithMetrics(executor *PlanExecutor, m *Metrics) *Operat
 	return &OperationExecutor{executor: executor, metrics: m}
 }
 
+func operationForPlan(plan *InfraPlan, clusterState *model.ClusterResourceState, opType model.OpType) *model.Operation {
+	op := model.NewOperation(plan.ClusterName, opType, plan.DesiredRev)
+	for _, action := range plan.Actions {
+		if action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
+			continue
+		}
+		task := model.NewTask(op.ID, action.ResourceName, string(action.Op))
+		op.AddTasks(task)
+	}
+	return op
+}
+
+func ensurePlanResources(plan *InfraPlan, clusterState *model.ClusterResourceState) {
+	for _, action := range plan.Actions {
+		if action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
+			continue
+		}
+		ensureResourceForAction(clusterState, action, plan.DesiredRev)
+	}
+}
+
+func (oe *OperationExecutor) recordTaskResult(op *model.Operation, ar ActionResult) error {
+	task := op.TaskByResource(ar.ResourceName)
+	if task == nil {
+		return nil
+	}
+	if err := task.Transition(model.TaskDispatched); err != nil {
+		return err
+	}
+	if err := task.Transition(model.TaskRunning); err != nil {
+		return err
+	}
+	if ar.Success {
+		task.ProviderID = ar.ProviderID
+		return task.Transition(model.TaskSucceeded)
+	}
+	task.SetError(ar.Error)
+	return task.Transition(model.TaskFailed)
+}
+
+func (oe *OperationExecutor) completeOperation(op *model.Operation, result *ExecutionResult) error {
+	status := model.OpSucceeded
+	if result.Interrupted {
+		status = model.OpInterrupted
+	} else if result.HasFailures() {
+		op.Error = "one or more tasks failed"
+		status = model.OpFailed
+	}
+	return op.Transition(status)
+}
+
+// ExecuteDurable submits the operation to the coordinator before any provider
+// mutation, executes with the allocated fencing lease, and persists progress
+// and completion through the coordinator. Duplicate submissions return the
+// original operation without re-executing the plan.
+func (oe *OperationExecutor) ExecuteDurable(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	plan *InfraPlan,
+	clusterState *model.ClusterResourceState,
+	opType model.OpType,
+) (*ExecutionResult, *model.Operation, error) {
+	result := &ExecutionResult{ClusterName: plan.ClusterName}
+	if coordinator == nil {
+		return result, nil, ErrInvalidOperationLease
+	}
+
+	op := operationForPlan(plan, clusterState, opType)
+	submitted, err := coordinator.Submit(ctx, op)
+	if err != nil {
+		return result, nil, coordinatorError("submit operation", err)
+	}
+	if submitted == nil {
+		return result, nil, coordinatorError("submit operation", ErrInvalidOperationLease)
+	}
+	if submitted.Existing {
+		return result, submitted.Operation.Clone(), nil
+	}
+
+	op = submitted.Operation.Clone()
+	if err := coordinator.Start(ctx, submitted.Lease); err != nil {
+		return result, op, coordinatorError("start operation", err)
+	}
+	if err := op.Transition(model.OpRunning); err != nil {
+		return result, op, coordinatorError("start operation", err)
+	}
+	ensurePlanResources(plan, clusterState)
+
+	opCtx := &operationContext{
+		id:          op.ID,
+		opType:      op.Type,
+		revision:    op.Revision,
+		lease:       &submitted.Lease,
+		coordinator: coordinator,
+	}
+	result = oe.executor.execute(ctx, plan, clusterState, opCtx)
+
+	for _, ar := range result.Results {
+		if ar.FencingError {
+			continue
+		}
+		task := op.TaskByResource(ar.ResourceName)
+		if task == nil {
+			continue
+		}
+		if err := oe.recordTaskResult(op, ar); err != nil {
+			return result, op, coordinatorError("record task", err)
+		}
+		if ar.Success {
+			err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
+			if err == nil {
+				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskRunning, "", "")
+			}
+			if err == nil {
+				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
+			}
+		} else {
+			err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
+			if err == nil {
+				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskRunning, "", "")
+			}
+			if err == nil {
+				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskFailed, "", ar.Error)
+			}
+		}
+		if err != nil {
+			return result, op, coordinatorError("persist task progress", err)
+		}
+	}
+
+	if opCtx.fencingRejected.Load() {
+		return result, op, nil
+	}
+
+	if err := oe.completeOperation(op, result); err != nil {
+		return result, op, coordinatorError("complete operation", err)
+	}
+	completeErr := coordinator.Complete(ctx, submitted.Lease, op.Status, op.Error)
+	if completeErr != nil {
+		return result, op, coordinatorError("complete operation", completeErr)
+	}
+	return result, op, nil
+}
+
 // ExecuteWithOperation creates an Operation from the plan, executes it,
 // and returns both the execution result and the updated operation.
 func (oe *OperationExecutor) ExecuteWithOperation(

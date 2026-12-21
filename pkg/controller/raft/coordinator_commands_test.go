@@ -310,8 +310,12 @@ func TestDurable_ConcurrentSubmitSameIdempotencyKey(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			op := *base
+			op := *base.Clone()
 			op.ID = model.NewOperation("prod", model.OpTypeApply, "rev1").ID
+			for i := range op.Tasks {
+				op.Tasks[i].ID = model.NewTask(op.ID, op.Tasks[i].ResourceName, op.Tasks[i].Action).ID
+				op.Tasks[i].OperationID = op.ID
+			}
 			resp := applyCmd(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: op}))
 			if err := respAsError(resp); err != nil {
 				errs[idx] = err
