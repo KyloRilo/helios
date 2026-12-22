@@ -24,8 +24,14 @@ source_paths:
   - pkg/model/compute/node_test.go
   - pkg/model/errors/errors_test.go
   - pkg/infra/planner.go
-  - pkg/controller/compute/compute.go
   - pkg/infra/observer.go
+  - pkg/infra/planner_test.go
+  - pkg/infra/operation_executor.go
+  - pkg/infra/recovery.go
+  - pkg/infra/observer_test.go
+  - pkg/infra/operation_executor_test.go
+  - pkg/infra/recovery_test.go
+  - pkg/controller/compute/compute.go
   - pkg/service/leader/leader.go
   - docs/model.md
   - docs/architecture-baseline.md
@@ -57,7 +63,7 @@ Operation ──RecordOperation──> ResourceState.LastOperation
 
 ## Desired state: the normalized intent
 
-`DesiredState` is the versioned, normalized result of evaluating an `HCluster`. It carries the cluster identity and name, a `ConfigRevision`, the desired resources, public output aliases, and an `Expanded` marker used to make provider-specific expansion idempotent. `NewDesiredState` sorts resources by canonical key so serialization order is stable, and `desiredStateSchemaVersion` is currently 1; decoding rejects newer schema versions but accepts legacy version 0.
+`DesiredState` is the versioned, normalized result of evaluating an `HCluster`. It carries the cluster identity and name, a `ConfigRevision`, the desired resources, public output aliases, and an `Expanded` marker used to make provider-specific expansion idempotent. `NewDesiredState` sorts resources by canonical key so serialization order is stable, and `desiredStateSchemaVersion` is currently 1. `UnmarshalDesiredState` accepts legacy version 0 and current version 1; legacy 0 remains 0 after decoding rather than being migrated in place. Every version greater than 1 is rejected, whether that is an increment to 2 or a larger jump, so forward compatibility requires an explicit decoder change.
 
 Each `DesiredResource` has:
 
@@ -187,6 +193,15 @@ There are several different error surfaces; they are not interchangeable:
 
 The important safety rule is that an observation failure is **unknown**, not `not_found`. The planner's unknown-observation branch emits `InfraOpUnknown`, and reconciliation behavior belongs to HELIOS-281; this prevents a provider error from being documented as an instruction to delete or recreate a resource.
 
+Representative failure paths:
+
+| Failure | Immediate domain/runtime result | Recovery boundary |
+|---|---|---|
+| Observation query fails or times out | `ClusterObserver` records a `ResourceObserveError` and emits an `ObsUnknown` resource; planning returns `InfraOpUnknown` and execution skips that action. | A later successful observation can replace `unknown`; no delete or recreate is inferred from the failure. Drift/recovery policy belongs to HELIOS-281. |
+| Provider action is attempted from an invalid legacy node status | The `CompImpl` guard returns `InvalidNodeStatus` before the backend call, and backend failure sets node `Error`. | Node `Error` has explicit `Ready`/`Destroyed` transitions; this is not a successful-resource signal. Controller details belong to HELIOS-282/283. |
+| One or more operation tasks fail | The task becomes `failed`, the operation becomes retryable `failed`, and its error is `one or more tasks failed`. | `ResumeOperation` skips succeeded tasks, resets failed/unknown tasks, and re-executes the rest; supersession and crash recovery belong to HELIOS-278. |
+| A dead leader leaves uncertain tasks | Recovery examines `running`, `dispatched`, and `unknown` tasks rather than inferring their outcome. | Missing or `unknown` provider evidence produces `RecoveryIntervene`; otherwise the latest operation can resume. A newer operation supersedes an older failed/interrupted one. |
+
 ## Persistence types at the model boundary
 
 `state.go` defines the storage contracts that keep model concerns separate from storage mechanics:
@@ -211,7 +226,7 @@ Tests that establish important invariants:
 - `pkg/model/compute/node_test.go`: `TestNewNodeDefaults`, `TestNode_EffectiveType_DefaultsToContainer`, `TestResourceType_IsStartable`, `TestResourceType_LifecycleCategory`, `TestValidTransitions_FullLifecycle`, `TestValidTransitions_CreateOnlyLifecycle`, `TestIsValidTransition_ErrorRecovery`, `TestNode_JSONRoundTrip`.
 - `pkg/model/operation_test.go`: `TestOperation_ValidTransitions`, `TestOperation_InvalidTransitions`, `TestOperation_Timestamps`, `TestOpStatus_IsTerminal`, `TestOpStatus_IsRetryable`, task transition tests, and clone tests.
 - `pkg/model/state_test.go`: `TestMigrateStateContextStopsBeforeWritesWhenCancelled`, `TestMigrateStateContextDoesNotRemoveSourceAfterCancelledWrite`, `TestMigrateStateContextRemovesSourceAfterSuccessfulWrite`, `TestMigrateStateUsesDestinationContextStore`; `pkg/model/errors/errors_test.go` covers `InvalidNodeStatus` formatting and the unused `BaseError` helper.
-- `pkg/infra/planner.go` uses the per-resource revision and unknown-observation safeguard; `pkg/infra/observer.go` turns observation failures into `unknown`; `pkg/controller/compute/compute.go` enforces legacy node action/status guardrails; `pkg/service/leader/leader.go` invokes `ComputeConvergence`.
+- `pkg/infra/planner.go` uses the per-resource revision and unknown-observation safeguard; `pkg/infra/observer.go` turns observation failures into `unknown` and `pkg/infra/observer_test.go` covers `TestObserver_ProviderError_RecordsUnknown` and `TestObserver_Timeout`. `pkg/infra/planner_test.go` covers the `InfraOpUnknown` branch, `pkg/infra/operation_executor_test.go` covers failed/interrupted operation recording and resume behavior, `pkg/infra/recovery_test.go` covers `TestRecovery_UncertainTaskNeedsIntervention` and failed-operation resume, and `pkg/infra/operation_executor.go` / `pkg/infra/recovery.go` own those runtime paths. `pkg/controller/compute/compute.go` enforces legacy node action/status guardrails; `pkg/service/leader/leader.go` invokes `ComputeConvergence`.
 
 Verification on 2026-12-22: `go test ./pkg/model/...` passed (`pkg/model`, `pkg/model/compute`, `pkg/model/errors`, `pkg/model/eval`, and `pkg/model/graph`).
 
