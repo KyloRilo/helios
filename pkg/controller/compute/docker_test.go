@@ -274,4 +274,4 @@ func TestParsePortsRejectsInvalidSpec(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected parse error for invalid port spec")
 	}
-}
+}

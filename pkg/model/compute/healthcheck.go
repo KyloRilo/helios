@@ -87,6 +87,9 @@ func RuntimeHealthcheck(healthchecks []Healthcheck) (*Healthcheck, error) {
 
 func (n *Node) SetHealthchecks(healthchecks []Healthcheck) {
 	n.Healthchecks = append([]Healthcheck(nil), healthchecks...)
+	for i := range n.Healthchecks {
+		n.Healthchecks[i].Args = append([]string(nil), n.Healthchecks[i].Args...)
+	}
 	n.Healthcheck = nil
 	for i := range n.Healthchecks {
 		if n.Healthchecks[i].Test != "" {

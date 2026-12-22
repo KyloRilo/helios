@@ -574,6 +574,51 @@ func TestResourceRevision_PropertyNumericTypesCanonicalize(t *testing.T) {
 	}
 }
 
+func TestConfigRevision_AllHealthchecksDeterministic(t *testing.T) {
+	cluster := HCluster{
+		Name: "test",
+		Services: []HService{{
+			Name: "web", Image: "nginx",
+			Healthchecks: []Healthcheck{
+				{Name: "cmd", Test: "curl -f localhost", Interval: "5s", Retries: 3},
+				{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+				{Name: "tcp", TCP: "localhost:9090", Timeout: "2s"},
+			},
+		}},
+	}
+	original := ConfigRevision(cluster)
+
+	reordered := cluster
+	reordered.Services = append([]HService(nil), cluster.Services...)
+	reordered.Services[0].Healthchecks = append([]Healthcheck(nil), cluster.Services[0].Healthchecks...)
+	reordered.Services[0].Healthchecks[0], reordered.Services[0].Healthchecks[2] = reordered.Services[0].Healthchecks[2], reordered.Services[0].Healthchecks[0]
+	if ConfigRevision(reordered) != original {
+		t.Fatal("healthcheck declaration order must not change the config revision")
+	}
+
+	secondChanged := cluster
+	secondChanged.Services = append([]HService(nil), cluster.Services...)
+	secondChanged.Services[0].Healthchecks = append([]Healthcheck(nil), cluster.Services[0].Healthchecks...)
+	secondChanged.Services[0].Healthchecks[1].HTTP = "http://localhost:9090/health"
+	if ConfigRevision(secondChanged) == original {
+		t.Fatal("changing the second healthcheck must change the config revision")
+	}
+
+	thirdChanged := cluster
+	thirdChanged.Services = append([]HService(nil), cluster.Services...)
+	thirdChanged.Services[0].Healthchecks = append([]Healthcheck(nil), cluster.Services[0].Healthchecks...)
+	thirdChanged.Services[0].Healthchecks[2].TCP = "localhost:9091"
+	if ConfigRevision(thirdChanged) == original {
+		t.Fatal("changing the third healthcheck must change the config revision")
+	}
+
+	if cluster.Services[0].Healthchecks[0].Name != "cmd" ||
+		cluster.Services[0].Healthchecks[1].Name != "http" ||
+		cluster.Services[0].Healthchecks[2].Name != "tcp" {
+		t.Fatalf("config revision mutated healthcheck order: %#v", cluster.Services[0].Healthchecks)
+	}
+}
+
 func TestResourceRevision_IncludesEveryHealthcheck(t *testing.T) {
 	base := compute.NewNode(
 		compute.WithName("app"),

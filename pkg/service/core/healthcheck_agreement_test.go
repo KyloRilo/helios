@@ -1,12 +1,45 @@
 package core
 
 import (
+	"context"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	dockerProvider "github.com/KyloRilo/helios/pkg/provider/docker"
 )
+
+type agreementTestController struct {
+	*testProvider
+}
+
+func (agreementTestController) BuildImage(context.Context, *compute.Node) (string, error) {
+	return "helios:local", nil
+}
+
+func (agreementTestController) CreateNode(context.Context, *compute.Node) (string, error) {
+	return "container-123", nil
+}
+
+func (agreementTestController) StartNode(context.Context, *compute.Node) error {
+	return nil
+}
+
+func (agreementTestController) ListNodes(context.Context) ([]*compute.Node, error) {
+	return nil, nil
+}
+
+func (agreementTestController) StopNode(context.Context, *compute.Node) error {
+	return nil
+}
+
+func (agreementTestController) RemoveNode(context.Context, *compute.Node) error {
+	return nil
+}
+
+func (agreementTestController) NodeStatus(context.Context, *compute.Node) (compute.Status, error) {
+	return compute.Ready, nil
+}
 
 func TestDockerConsulHealthcheckAgreement(t *testing.T) {
 	svc := model.HService{
@@ -15,11 +48,11 @@ func TestDockerConsulHealthcheckAgreement(t *testing.T) {
 		Hostname: "api.internal",
 		Healthchecks: []model.Healthcheck{
 			{
-				Name:         "http",
-				HTTP:         "http://localhost:8080/health",
-				Method:       "GET",
-				Interval:     "10s",
-				Timeout:      "2s",
+				Name:          "http",
+				HTTP:          "http://localhost:8080/health",
+				Method:        "GET",
+				Interval:      "10s",
+				Timeout:       "2s",
 				TLSSkipVerify: true,
 			},
 			{
@@ -31,10 +64,10 @@ func TestDockerConsulHealthcheckAgreement(t *testing.T) {
 				StartPeriod: "2s",
 			},
 			{
-				Name:      "tcp",
-				TCP:       "localhost:9090",
-				Interval:  "15s",
-				Timeout:   "3s",
+				Name:       "tcp",
+				TCP:        "localhost:9090",
+				Interval:   "15s",
+				Timeout:    "3s",
 				GRPCUseTLS: false,
 			},
 		},
@@ -43,7 +76,7 @@ func TestDockerConsulHealthcheckAgreement(t *testing.T) {
 		ID:       model.ResourceID{Cluster: "prod", Name: "api"},
 		Provider: "docker",
 		Service: model.ServiceSpec{
-			Image:        svc.Image,
+			Image: svc.Image,
 			Healthchecks: []model.HealthcheckSpec{
 				{
 					Name:          "http",
@@ -70,7 +103,7 @@ func TestDockerConsulHealthcheckAgreement(t *testing.T) {
 			},
 		},
 	}
-	provider, err := dockerProvider.NewWithController(newTestProvider())
+	provider, err := dockerProvider.NewWithController(agreementTestController{newTestProvider()})
 	if err != nil {
 		t.Fatal(err)
 	}

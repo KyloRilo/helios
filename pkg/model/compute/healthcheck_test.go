@@ -78,6 +78,30 @@ func TestNodeHealthcheckOptionsAndJSONCompatibility(t *testing.T) {
 		}
 	})
 
+	t.Run("option copies healthcheck args", func(t *testing.T) {
+		checks := []Healthcheck{
+			{Name: "http", HTTP: "http://localhost:8080/health"},
+			{Name: "cmd", Test: "curl -f localhost", Args: []string{"--retry", "3"}},
+		}
+		n := NewNode(WithHealthchecks(checks))
+		checks[1].Args[0] = "--changed"
+		if n.Healthchecks[1].Args[0] != "--retry" {
+			t.Fatal("node must not alias the caller's healthcheck args")
+		}
+	})
+
+	t.Run("option copies healthcheck args", func(t *testing.T) {
+		checks := []Healthcheck{
+			{Name: "http", HTTP: "http://localhost:8080/health"},
+			{Name: "cmd", Test: "curl -f localhost", Args: []string{"--retry", "3"}},
+		}
+		n := NewNode(WithHealthchecks(checks))
+		checks[1].Args[0] = "--changed"
+		if n.Healthchecks[1].Args[0] != "--retry" {
+			t.Fatal("node must not alias the caller's healthcheck args")
+		}
+	})
+
 	t.Run("legacy option preserves pointer contract", func(t *testing.T) {
 		n := NewNode(WithHealthcheck(cmd))
 		if n.Healthcheck != cmd || len(n.Healthchecks) != 1 || n.Healthchecks[0].Test != cmd.Test {
