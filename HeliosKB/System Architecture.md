@@ -170,10 +170,12 @@ The arrows describe composition and data flow at a high level, not a claim that 
 2. `newCoreService` constructs a default provider registry and a Core service. If Consul is available, the CLI attaches its registration adapter.
 3. `CoreService.CreateCluster` validates the cluster, builds and expands desired state, initializes resource state, creates the `helios-<cluster>` network through the provider's network capability, and runs one `Reconciler.Reconcile` pass. Core then starts resources through `StartCluster` and registers active nodes.
 4. The CLI waits for the first bootstrap service to exit and tears the ephemeral bootstrap resources down.
-5. Inside the ephemeral leader container, `cmd/leader` sees `ManifestPath`. `LeaderService.Bootstrap` reads the **internal cluster manifest**, classifies services into infrastructure, leaders, and workers, creates the network, starts infrastructure in graph order, waits for Consul, acquires the bootstrap lock, delegates image builds, creates leader/worker resources, persists state, migrates state to Consul, and releases the lock.
+5. Inside the ephemeral leader container, `cmd/leader` sees `ManifestPath`. `LeaderService.Bootstrap` reads the **internal cluster manifest**, classifies services into infrastructure, leaders, and workers, creates the network, starts infrastructure in graph order, waits for Consul, acquires the bootstrap lock, starts workers and leaders from the prebuilt `helios:local` image, persists state, migrates state to Consul, and releases the lock.
 6. Normal leader processes wait for that lock, form the Raft cluster through a Consul CAS race, start their actor cluster and health monitor, and serve grain requests.
 
 There are thus **two distinct create/start mechanisms** in current code: Core's desired-state/reconciler path used by `helios up`, and the bootstrap-specific service classification/graph path in `LeaderService.Bootstrap`. They share `NodeFromService`, provider, graph, and state helpers, but they are not one interchangeable lifecycle.
+
+Worker and leader images are prebuilt on the current bootstrap path: `createBootstrapWorker` and the leader loop clear `Build`, set `Image` to `helios:local`, and call `Core.CreateAndStartNode`. A worker grain can handle `BuildImageRequest`, and `LeaderService` defines a `delegateBuild` helper, but that helper has no caller in the current bootstrap path. Build delegation therefore remains an unwired capability, not a bootstrap step; the source comment describing it as one overstates current wiring.
 
 ## Workload validate, plan, apply, and teardown
 
