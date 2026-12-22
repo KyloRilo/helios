@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -251,6 +252,93 @@ func TestBuildImageWithClientHTTPErrorDoesNotLeakEncodedBuildArgs(t *testing.T) 
 		if !strings.Contains(message, want) {
 			t.Fatalf("build error lost %q context: %q", want, message)
 		}
+	}
+}
+
+func TestSanitizeImageBuildErrorCases(t *testing.T) {
+	secret := "pa,ss;word+/=@"
+
+	cases := []struct {
+		name        string
+		message     string
+		args        map[string]string
+		leaked      []string
+		wantContext []string
+	}{
+		{
+			name:        "unicode prefix before lowercase marker",
+			message:     "İ建 BUILDARGS=" + url.QueryEscape(`{"API_TOKEN":"`+secret+`"}`) + "&target=runtime",
+			args:        map[string]string{"API_TOKEN": secret},
+			leaked:      []string{secret, url.QueryEscape(secret), `{"API_TOKEN":"` + secret + `"}`},
+			wantContext: []string{"BUILDARGS=[redacted]", "target=runtime"},
+		},
+		{
+			name:        "comma inside query payload",
+			message:     "buildargs=%7B%22API_TOKEN%22%3A%22pa%2Css%3Bword%2B%2F%3D%40%22%2C%22OTHER%22%3A%22value%22%7D&target=runtime",
+			args:        map[string]string{"API_TOKEN": secret},
+			leaked:      []string{secret, url.QueryEscape(secret), "value"},
+			wantContext: []string{"buildargs=[redacted]", "target=runtime"},
+		},
+		{
+			name:        "semicolon inside query payload",
+			message:     "buildargs=prefix;still-secret&target=runtime",
+			args:        map[string]string{"API_TOKEN": "still-secret"},
+			leaked:      []string{"still-secret"},
+			wantContext: []string{"buildargs=[redacted]", "target=runtime"},
+		},
+		{
+			name:        "raw JSON escaped value",
+			message:     `Error: {"API_TOKEN":"pa,\"ss;word+/=@"}`,
+			args:        map[string]string{"API_TOKEN": `pa,"ss;word+/=@`},
+			leaked:      []string{`pa,"ss;word+/=@`},
+			wantContext: []string{"Error:", "[redacted]"},
+		},
+		{
+			name:        "marker inside value",
+			message:     `buildargs={"API_TOKEN":"prefix buildargs=[redacted] suffix"}&target=runtime`,
+			args:        map[string]string{"API_TOKEN": "prefix buildargs=[redacted] suffix"},
+			leaked:      []string{"prefix buildargs=[redacted] suffix"},
+			wantContext: []string{"buildargs=[redacted]", "target=runtime"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sanitized := sanitizeImageBuildError(errors.New(tc.message), tc.args)
+			if strings.Contains(sanitized.Error(), tc.message) {
+				t.Fatalf("sanitized error preserved original message: %q", sanitized.Error())
+			}
+			for _, leaked := range tc.leaked {
+				if strings.Contains(sanitized.Error(), leaked) {
+					t.Fatalf("sanitized error leaked %q: %q", leaked, sanitized.Error())
+				}
+			}
+			for _, want := range tc.wantContext {
+				if !strings.Contains(sanitized.Error(), want) {
+					t.Fatalf("sanitized error lost %q context: %q", want, sanitized.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestSanitizedBuildErrorDoesNotExposeUnsanitizedChain(t *testing.T) {
+	secret := "HELIOS+TEST/SECRET=USER@example.com"
+	cause := &url.Error{
+		Op:  "Post",
+		URL: "http://docker.example/v1.51/build?buildargs=" + url.QueryEscape(`{"API_TOKEN":"`+secret+`"}`) + "&target=runtime",
+		Err: errors.New("connection refused"),
+	}
+	sanitized := sanitizeImageBuildError(cause, map[string]string{"API_TOKEN": secret})
+	if strings.Contains(fmt.Sprintf("%+v", sanitized), secret) {
+		t.Fatalf("formatted sanitized error leaked secret: %+v", sanitized)
+	}
+	if errors.Unwrap(sanitized) != nil {
+		t.Fatalf("sanitized error must not expose unsanitized unwrap chain: %v", errors.Unwrap(sanitized))
+	}
+	var urlErr *url.Error
+	if errors.As(sanitized, &urlErr) {
+		t.Fatalf("sanitized error must not expose unsanitized URL error: %#v", urlErr)
 	}
 }
 

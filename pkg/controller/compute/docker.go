@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -211,23 +210,7 @@ func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
 	}
 
 	message := redactBuildErrorText(err.Error(), buildArgs)
-	cause := err
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		safeURL := urlErr.URL
-		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
-			query := parsed.Query()
-			if query.Has("buildargs") {
-				query.Set("buildargs", "[redacted]")
-				parsed.RawQuery = query.Encode()
-				safeURL = parsed.String()
-			}
-		}
-		safeURLErr := &url.Error{Op: urlErr.Op, URL: safeURL, Err: urlErr.Err}
-		cause = safeURLErr
-	}
-
-	return &sanitizedBuildError{message: message, cause: cause}
+	return &sanitizedBuildError{message: message}
 }
 
 func redactBuildErrorText(message string, buildArgs map[string]string) string {
@@ -235,16 +218,22 @@ func redactBuildErrorText(message string, buildArgs map[string]string) string {
 
 	seen := make(map[string]bool)
 	var values []string
+	add := func(value string) {
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		values = append(values, value)
+	}
 	for _, value := range buildArgs {
 		if value == "" {
 			continue
 		}
-		for _, candidate := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
-			if candidate != "" && !seen[candidate] {
-				seen[candidate] = true
-				values = append(values, candidate)
-			}
-		}
+		add(value)
+		add(url.QueryEscape(value))
+		add(url.PathEscape(value))
+		add(strings.ReplaceAll(value, `"`, `\"`))
+		add(strings.ReplaceAll(value, `\`, `\\`))
 	}
 	sort.Slice(values, func(i, j int) bool {
 		if len(values[i]) != len(values[j]) {
@@ -260,36 +249,50 @@ func redactBuildErrorText(message string, buildArgs map[string]string) string {
 
 func redactBuildargsQuery(message string) string {
 	const key = "buildargs="
-	lower := strings.ToLower(message)
+	lower := asciiLower(message)
 	searchFrom := 0
-	for searchFrom < len(message) {
+	for searchFrom <= len(lower)-len(key) {
 		index := strings.Index(lower[searchFrom:], key)
 		if index < 0 {
 			break
 		}
 		valueStart := searchFrom + index + len(key)
 		valueEnd := valueStart
-		for valueEnd < len(message) {
-			c := message[valueEnd]
-			if c == '&' || c == ',' || c == ';' || c == '\'' || c == '"' || c == '<' || c == '>' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-				break
-			}
+		for valueEnd < len(message) && !isBuildargsDelimiter(message[valueEnd]) {
 			valueEnd++
 		}
 		message = message[:valueStart] + "[redacted]" + message[valueEnd:]
-		lower = strings.ToLower(message)
+		lower = asciiLower(message)
 		searchFrom = valueStart + len("[redacted]")
 	}
 	return message
 }
 
+func asciiLower(value string) string {
+	bytes := []byte(value)
+	for i, c := range bytes {
+		if c >= 'A' && c <= 'Z' {
+			bytes[i] = c + ('a' - 'A')
+		}
+	}
+	return string(bytes)
+}
+
+func isBuildargsDelimiter(c byte) bool {
+	switch c {
+	case '&', '\'', '"', '<', '>', '(', ')', '[', ']', '{', '}', ' ', '\t', '\r', '\n':
+		return true
+	default:
+		return false
+	}
+}
+
 type sanitizedBuildError struct {
 	message string
-	cause   error
 }
 
 func (e *sanitizedBuildError) Error() string { return e.message }
-func (e *sanitizedBuildError) Unwrap() error { return e.cause }
+func (e *sanitizedBuildError) Unwrap() error { return nil }
 
 func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
 	return buildImageWithClient(ctx, d.client, n)
