@@ -68,8 +68,9 @@ func (s *hydrationStore) DeleteResourceState(string) error {
 	s.deleteCalls++
 	return nil
 }
-func (s *hydrationStore) SaveLeaderConfigSnapshot(*model.LeaderConfigSnapshot) error {
+func (s *hydrationStore) SaveLeaderConfigSnapshot(config *model.LeaderConfigSnapshot) error {
 	s.saveCalls++
+	s.config = config
 	return nil
 }
 func (s *hydrationStore) LoadLeaderConfigSnapshot(string) (*model.LeaderConfigSnapshot, error) {
@@ -172,6 +173,73 @@ func TestCoreHydrateLoadsDesiredResourceAndConfig(t *testing.T) {
 	}
 	if svc.Registry() != reg {
 		t.Fatal("registry was not preserved")
+	}
+}
+
+func TestCoreHydrationRequiredRejectsStaleConfig(t *testing.T) {
+	store, _, _, _ := hydrationFixture(t)
+	svc := NewCoreService(context.Background(), CoreArgs{
+		Conf:              &model.HCluster{Name: "prod", Services: []model.HService{{Name: "api", Image: "nginx"}}},
+		HydrationRequired: true,
+		StateStore:        store,
+	})
+
+	if err := svc.Hydrate(context.Background(), "prod"); err != nil {
+		t.Fatalf("initial Hydrate: %v", err)
+	}
+	store.desired = nil
+	store.desiredErr = &consul.KeyNotFoundError{Key: "desired"}
+	if err := svc.Hydrate(context.Background(), "prod"); err == nil {
+		t.Fatal("expected re-hydration failure")
+	}
+	if !svc.HydrationRequired() {
+		t.Fatal("hydration must remain required after failure")
+	}
+	if svc.GetConfig() != nil {
+		t.Fatal("stale config must not survive failed re-hydration")
+	}
+	if ready, _, _ := svc.HydrationReadiness(); ready {
+		t.Fatal("required hydration must not fall back to stale config")
+	}
+	if _, err := svc.PlanUpdate(model.NewDesiredState(hydrationCluster())); err == nil || !strings.Contains(err.Error(), "desired") {
+		t.Fatalf("expected fail-closed plan error, got %v", err)
+	}
+}
+
+func TestCoreLegacyConfigDoesNotRequireHydration(t *testing.T) {
+	svc := NewCoreService(context.Background(), CoreArgs{
+		Conf: &model.HCluster{Name: "prod", Services: []model.HService{{Name: "api", Image: "nginx"}}},
+	})
+	if svc.HydrationRequired() {
+		t.Fatal("legacy/stub core must not require hydration")
+	}
+	if ready, _, _ := svc.HydrationReadiness(); !ready {
+		t.Fatal("legacy config should remain usable without hydration")
+	}
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("legacy CreateCluster: %v", err)
+	}
+}
+
+func TestCoreZeroValueUsesSafeLock(t *testing.T) {
+	var svc CoreService
+	const goroutines = 16
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			_ = svc.GetConfig()
+			_ = svc.DesiredState()
+			_ = svc.ResourceState()
+			_ = svc.Hydrated()
+			_, _, _ = svc.HydrationReadiness()
+			svc.SetConfig(&model.HCluster{Name: "zero"})
+		}()
+	}
+	wg.Wait()
+	if svc.GetConfig() == nil {
+		t.Fatal("zero-value CoreService did not use its fallback lock")
 	}
 }
 

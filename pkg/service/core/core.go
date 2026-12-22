@@ -101,19 +101,33 @@ type CoreService struct {
 
 	// Runtime state. The mutex is held by pointer so CoreService can continue
 	// to be returned and passed by value by existing callers; go vet would
-	// otherwise reject those copies after first use.
-	mu              *sync.RWMutex
-	desired         *model.DesiredState
-	desiredSnapshot *model.DesiredState
-	state           *model.ClusterResourceState
-	hydrated        bool
-	hydrationErr    error
+	// otherwise reject those copies after first use. Zero-value CoreService
+	// instances use a package-level fallback lock instead of dereferencing nil.
+	mu                *sync.RWMutex
+	desired           *model.DesiredState
+	desiredSnapshot   *model.DesiredState
+	state             *model.ClusterResourceState
+	hydrationRequired bool
+	hydrated          bool
+	hydrationErr      error
 
 	desiredStore      model.DesiredStateStore
 	resourceStore     model.ResourceStateStore
 	leaderConfigStore model.LeaderConfigStore
 	desiredRetention  *DesiredStateRetentionManager
 	retentionGuard    func() error
+}
+
+var zeroValueCoreMu sync.RWMutex
+
+// mutex returns the instance lock, or a shared fallback for zero-value
+// CoreService values. It never returns nil and never writes through cs, so
+// concurrent zero-value reads cannot race on lock initialization.
+func (cs *CoreService) mutex() *sync.RWMutex {
+	if cs.mu != nil {
+		return cs.mu
+	}
+	return &zeroValueCoreMu
 }
 
 func (cs *CoreService) SetRegistrar(r ServiceRegistrar) {
@@ -125,50 +139,50 @@ func (cs *CoreService) SetHealthQuerier(q HealthQuerier) {
 }
 
 func (cs *CoreService) SetConfig(conf *model.HCluster) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.conf = conf
 }
 
 func (cs *CoreService) GetConfig() *model.HCluster {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	return cs.conf
 }
 
 func (cs *CoreService) DesiredState() *model.DesiredState {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	return cs.desired
 }
 
 func (cs *CoreService) DesiredStateSnapshot() *model.DesiredState {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	return cs.desiredSnapshot
 }
 
 func (cs *CoreService) ResourceState() *model.ClusterResourceState {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	return cs.state
 }
 
 func (cs *CoreService) SetResourceState(state *model.ClusterResourceState) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.state = state
 }
 
 func (cs *CoreService) SetDesiredStateStore(store model.DesiredStateStore) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.desiredStore = store
 }
 
 func (cs *CoreService) SetResourceStateStore(store model.ResourceStateStore) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.resourceStore = store
 }
 
@@ -216,40 +230,63 @@ func (cs *CoreService) SetStateStore(store interface {
 	model.DesiredStateStore
 	model.ResourceStateStore
 }) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.desiredStore = store
 	cs.resourceStore = store
 	if configStore, ok := store.(model.LeaderConfigStore); ok {
 		cs.leaderConfigStore = configStore
+	} else {
+		cs.leaderConfigStore = nil
 	}
 }
 
 func (cs *CoreService) SetLeaderConfigStore(store model.LeaderConfigStore) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.leaderConfigStore = store
 }
 
 // Hydrated reports whether Core has completed a successful hydration.
 func (cs *CoreService) Hydrated() bool {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	return cs.hydrated
 }
 
+// HydrationRequired reports whether this Core must complete Hydrate before
+// serving plans or mutations. Normal leaders set it; legacy/stub cores with an
+// explicit config do not.
+func (cs *CoreService) HydrationRequired() bool {
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
+	return cs.hydrationRequired
+}
+
+// RequireHydration permanently marks this Core as requiring a successful
+// Hydrate, even if an older config is still present in memory.
+func (cs *CoreService) RequireHydration() {
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
+	cs.hydrationRequired = true
+}
+
 func (cs *CoreService) HydrationError() error {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	return cs.hydrationErr
 }
 
 // HydrationReadiness exposes Core's hydration gate to callers that need to
-// distinguish "hydrating" from "not started".
+// distinguish "hydrating" from "not started". Legacy/stub cores with an
+// explicit config remain ready without hydration.
 func (cs *CoreService) HydrationReadiness() (bool, string, error) {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	if cs.hydrated {
+		return true, "ready", nil
+	}
+	if !cs.hydrationRequired && cs.conf != nil {
 		return true, "ready", nil
 	}
 	if cs.hydrationErr != nil {
@@ -259,8 +296,8 @@ func (cs *CoreService) HydrationReadiness() (bool, string, error) {
 }
 
 func (cs *CoreService) setHydrationError(err error) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.setHydrationErrorLocked(err)
 }
 
@@ -270,12 +307,13 @@ func (cs *CoreService) setHydrationErrorLocked(err error) {
 	cs.desiredSnapshot = nil
 	cs.state = nil
 	cs.hydrated = false
+	cs.hydrationRequired = true
 	cs.hydrationErr = err
 }
 
 func (cs *CoreService) markHydrated() {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.markHydratedLocked()
 }
 
@@ -285,18 +323,25 @@ func (cs *CoreService) markHydratedLocked() {
 }
 
 // requireHydrated fails closed for normal leaders until Hydrate succeeds. A
-// non-nil conf is the legacy/stub construction path and remains usable.
+// legacy/stub Core with an explicit config remains usable without hydration;
+// once hydration is required, a stale config must never satisfy this gate.
 func (cs *CoreService) requireHydrated() error {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	if cs.hydrated {
+		return nil
+	}
+	if cs.hydrationRequired {
+		if cs.hydrationErr != nil {
+			return cs.hydrationErr
+		}
+		return ErrNotHydrated
+	}
+	if cs.conf != nil {
 		return nil
 	}
 	if cs.hydrationErr != nil {
 		return cs.hydrationErr
-	}
-	if cs.conf != nil {
-		return nil
 	}
 	return ErrNotHydrated
 }
@@ -336,18 +381,24 @@ func (cs *CoreService) persistResourceState() error {
 // revision as desired state. A failure is fail-closed: later mutations must not
 // run with an in-memory config that a restarted leader cannot reproduce.
 func (cs *CoreService) persistLeaderConfigSnapshot() error {
-	store := cs.configStore()
+	cs.mutex().RLock()
+	store := cs.configStoreLocked()
 	if store == nil || cs.conf == nil {
+		cs.mutex().RUnlock()
 		return nil
 	}
+	cluster := *cs.conf
 	desired := cs.desiredSnapshot
 	if desired == nil {
 		desired = cs.desired
 	}
 	if desired == nil {
+		cs.mutex().RUnlock()
 		return nil
 	}
-	snapshot := model.NewLeaderConfigSnapshot(*cs.conf, desired.Revision)
+	snapshot := model.NewLeaderConfigSnapshot(cluster, desired.Revision)
+	cs.mutex().RUnlock()
+
 	if err := store.SaveLeaderConfigSnapshot(snapshot); err != nil {
 		return fmt.Errorf("saving leader config snapshot: %w", err)
 	}
@@ -1027,8 +1078,8 @@ func (cs *CoreService) registerNode(node *compute.Node) {
 // RegisterActiveNodes publishes active hydrated resources to service
 // discovery. It must only be called after hydration succeeds.
 func (cs *CoreService) RegisterActiveNodes() {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
 	cs.registerAllActiveNodes()
 }
 
@@ -1128,6 +1179,7 @@ func (cs *CoreService) Receive(actx actor.Context) {
 
 type CoreArgs struct {
 	Conf               *model.HCluster
+	HydrationRequired  bool
 	Registry           *infra.Registry
 	Registrar          ServiceRegistrar
 	Expanders          *infra.ExpanderRegistry
@@ -1185,6 +1237,7 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 		ActorService:      model.NewBaseActorService("Core"),
 		mu:                &sync.RWMutex{},
 		conf:              args.Conf,
+		hydrationRequired: args.HydrationRequired,
 		registrar:         args.Registrar,
 		registry:          reg,
 		controller:        controller,

@@ -188,6 +188,34 @@ func TestLeaderMissingStateReportsNotReadyAndRejectsMutations(t *testing.T) {
 	}
 }
 
+func TestLeaderFailedRehydrationRejectsStaleConfig(t *testing.T) {
+	store, _, _, _ := validLeaderHydrationStore(t)
+	l := newHydrationTestLeader(t, store)
+	electTestLeader(t, l)
+	if err := l.Hydrate(t.Context()); err != nil {
+		t.Fatalf("initial Hydrate: %v", err)
+	}
+	if !l.Ready() {
+		t.Fatal("leader must be ready after initial hydration")
+	}
+
+	store.desired = nil
+	store.desiredErr = &consul.KeyNotFoundError{Key: "desired"}
+	if err := l.Hydrate(t.Context()); err == nil {
+		t.Fatal("expected re-hydration failure")
+	}
+	if l.Ready() {
+		t.Fatal("leader must not fall back to stale config after failed re-hydration")
+	}
+	status := l.handleClusterStatus()
+	if status.Ready || status.ReadinessReason == "" || status.ReadinessMessage == "" {
+		t.Fatalf("degraded status = %#v", status)
+	}
+	if _, err := l.PlanUpdate(model.NewDesiredState(leaderHydrationCluster())); err == nil || !strings.Contains(err.Error(), "not ready") {
+		t.Fatalf("expected not-ready plan error, got %v", err)
+	}
+}
+
 func TestLeaderCorruptStateReportsNotReady(t *testing.T) {
 	store, _, _, _ := validLeaderHydrationStore(t)
 	store.desired = nil

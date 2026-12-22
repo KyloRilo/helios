@@ -39,14 +39,20 @@ func (e *HydrationError) Unwrap() error {
 }
 
 func (cs *CoreService) SetDesiredState(desired *model.DesiredState) {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
 	cs.desired = desired
 }
 
 func (cs *CoreService) configStore() model.LeaderConfigStore {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
+	return cs.configStoreLocked()
+}
+
+// configStoreLocked resolves the config store while the caller already holds
+// at least a read lock. It never acquires another lock.
+func (cs *CoreService) configStoreLocked() model.LeaderConfigStore {
 	if cs.leaderConfigStore != nil {
 		return cs.leaderConfigStore
 	}
@@ -63,6 +69,9 @@ func (cs *CoreService) configStore() model.LeaderConfigStore {
 // to callers. It is read-only: missing or corrupt state is never repaired by
 // overwriting or deleting it.
 func (cs *CoreService) Hydrate(ctx context.Context, clusterName string) error {
+	// Hydrate opts the Core into the fail-closed contract. Once set, even a
+	// stale non-nil config cannot make it appear usable after a later failure.
+	cs.RequireHydration()
 	fail := func(err error) error {
 		cs.setHydrationError(err)
 		return err
@@ -78,11 +87,11 @@ func (cs *CoreService) Hydrate(ctx context.Context, clusterName string) error {
 		clusterName = "helios"
 	}
 
-	cs.mu.RLock()
+	cs.mutex().RLock()
 	desiredStore := cs.desiredStore
 	resourceStore := cs.resourceStore
-	cs.mu.RUnlock()
-	configStore := cs.configStore()
+	configStore := cs.configStoreLocked()
+	cs.mutex().RUnlock()
 
 	if desiredStore == nil {
 		return fail(&HydrationError{Reason: "missing desired state", Message: "desired state store is not configured", Err: ErrStateNotFound})
@@ -147,13 +156,13 @@ func (cs *CoreService) Hydrate(ctx context.Context, clusterName string) error {
 	}
 
 	effective := config.Cluster
-	cs.mu.Lock()
+	cs.mutex().Lock()
 	cs.conf = &effective
 	cs.desired = desired
 	cs.desiredSnapshot = cloneDesiredState(desired)
 	cs.state = resources
 	cs.markHydratedLocked()
-	cs.mu.Unlock()
+	cs.mutex().Unlock()
 	return nil
 }
 

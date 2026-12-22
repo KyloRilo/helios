@@ -97,9 +97,9 @@ func (hm *HealthMonitor) check(ctx context.Context) error {
 		return nil
 	}
 	// Normal leaders run the monitor even while degraded, but health must not
-	// mutate state until hydration has completed. Tests construct Core with an
-	// explicit config and no hydration state, so retain that legacy path.
-	if !hm.core.Hydrated() && hm.core.GetConfig() == nil {
+	// mutate state until hydration has completed. Legacy/stub cores with an
+	// explicit config keep their non-hydrated health-monitor path.
+	if hm.core.HydrationRequired() && !hm.core.Hydrated() {
 		return nil
 	}
 

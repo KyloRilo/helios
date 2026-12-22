@@ -76,7 +76,10 @@ func (l *LeaderService) Readiness() (bool, string, string) {
 }
 
 func (l *LeaderService) readinessLocked() (bool, string, string) {
-	if l.core != nil {
+	if l.core == nil {
+		return false, "not hydrated", "leader core is not initialized"
+	}
+	if l.core.HydrationRequired() {
 		if l.core.Hydrated() {
 			return true, "ready", "leader state hydrated"
 		}
@@ -94,8 +97,9 @@ func (l *LeaderService) readinessLocked() (bool, string, string) {
 			}
 			return false, reason, message
 		}
+		return false, "not hydrated", "leader state has not been hydrated"
 	}
-	if l.core != nil && l.core.GetConfig() != nil {
+	if l.core.GetConfig() != nil {
 		return true, "ready", "leader config initialized"
 	}
 	return false, "not hydrated", "leader state has not been hydrated"
@@ -911,6 +915,12 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 	coreArgs := args.CoreArgs
 	if coreArgs.DesiredStateRetention.Keep == 0 {
 		coreArgs.DesiredStateRetention = policy
+	}
+	// Normal leaders must hydrate before they can serve. Stub and ephemeral
+	// bootstrap leaders use their explicitly supplied Core config directly.
+	normalLeader := !args.Stub && args.Conf != nil && args.Conf.ManifestPath == ""
+	if normalLeader {
+		coreArgs.HydrationRequired = true
 	}
 	cs := core.NewCoreService(ctx, coreArgs)
 
