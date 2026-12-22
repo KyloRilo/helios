@@ -95,7 +95,9 @@ func writeBaseline(t *testing.T, store *consulCtrl.ConsulStateStore, cluster, pr
 		t.Fatalf("baseline resource: %v", err)
 	}
 	if withSingle {
-		if err := store.SaveSingleResourceState(cluster, resource); err != nil {
+		single := model.NewResourceState(model.ResourceID{Cluster: cluster, Name: "single-" + prefix}, "docker", "container", "rev")
+		single.ProviderID = "provider-single-" + prefix
+		if err := store.SaveSingleResourceState(cluster, single); err != nil {
 			t.Fatalf("baseline single resource: %v", err)
 		}
 	}
@@ -172,6 +174,21 @@ func requireRawUnchanged(t *testing.T, before, after rawState) {
 	t.Helper()
 	if before != after {
 		t.Fatalf("PRODUCT_FAILURE: raw state changed after lease loss\nbefore=%+v\nafter=%+v", before, after)
+	}
+}
+
+func waitRawBaseline(t *testing.T, client *api.Client, cluster, nodeName, singleName string, timeout time.Duration) rawState {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		raw, err := readRaw(client, cluster, nodeName, singleName)
+		if err == nil && raw.clusterIndex != 0 && raw.nodeIndex != 0 && raw.desiredIndex != 0 && raw.resourceIndex != 0 && raw.singleIndex != 0 {
+			return raw
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ENV_SETUP_FAILURE: baseline did not replicate: %+v (err=%v)", raw, err)
+		}
+		time.Sleep(250 * time.Millisecond)
 	}
 }
 
@@ -271,13 +288,13 @@ func TestBootstrapConsulLatencyAndRenewal(t *testing.T) {
 	oldSession := slowLease.SessionID()
 	client := clients[cluster.Nodes[0]]
 	waitSessionGone(t, client, oldSession, 15*time.Second)
-	before, _ := readRaw(client, slowCluster, "node-slow", "res-slow")
+	before, _ := readRaw(client, slowCluster, "node-slow", "single-slow")
 	if err := mutateAll(t, slowStore, slowCluster, "slow"); err == nil {
 		t.Fatal("PRODUCT_FAILURE: stale slow owner wrote after lease loss")
 	} else {
 		requireLost(t, err)
 	}
-	after, _ := readRaw(client, slowCluster, "node-slow", "res-slow")
+	after, _ := readRaw(client, slowCluster, "node-slow", "single-slow")
 	requireRawUnchanged(t, before, after)
 	t.Logf("TIMING slow latency=8s lost=%s writes=fenced", lost)
 }
@@ -294,7 +311,7 @@ func TestBootstrapConsulSessionInvalidationFencesAllStateWrites(t *testing.T) {
 	}
 	store, _ := consul.FencedStore(ctrl, lockCluster, lease)
 	writeBaseline(t, store, lockCluster, "invalidated", true)
-	before, err := readRaw(client, lockCluster, "node-invalidated", "res-invalidated")
+	before, err := readRaw(client, lockCluster, "node-invalidated", "single-invalidated")
 	if err != nil {
 		t.Fatalf("baseline raw: %v", err)
 	}
@@ -307,7 +324,7 @@ func TestBootstrapConsulSessionInvalidationFencesAllStateWrites(t *testing.T) {
 	} else {
 		requireLost(t, err)
 	}
-	after, err := readRaw(client, lockCluster, "node-invalidated", "res-invalidated")
+	after, err := readRaw(client, lockCluster, "node-invalidated", "single-invalidated")
 	if err != nil {
 		t.Fatalf("raw after: %v", err)
 	}
@@ -332,7 +349,7 @@ func TestBootstrapConsulPartitionedStaleOwnerCannotWrite(t *testing.T) {
 	store, _ := consul.FencedStore(ownerCtrl, lockCluster, lease)
 	writeBaseline(t, store, lockCluster, "before", true)
 	client := clients[cluster.Nodes[0]]
-	before, _ := readRaw(client, lockCluster, "node-before", "res-before")
+	before, _ := readRaw(client, lockCluster, "node-before", "single-before")
 	proxy.Block()
 	lost := waitLost(t, lease.Lost(), 35*time.Second)
 	replacementCtrl, _ := consul.Controller(cluster.Addrs[cluster.Nodes[1]])
@@ -347,7 +364,7 @@ func TestBootstrapConsulPartitionedStaleOwnerCannotWrite(t *testing.T) {
 	} else {
 		requireLost(t, err)
 	}
-	after, _ := readRaw(client, lockCluster, "node-before", "res-before")
+	after, _ := readRaw(client, lockCluster, "node-before", "single-before")
 	requireRawUnchanged(t, before, after)
 	replacementStore, _ := consul.FencedStore(replacementCtrl, lockCluster, replacement)
 	if err := mutateAll(t, replacementStore, lockCluster, "replacement"); err != nil {
@@ -423,8 +440,19 @@ func TestBootstrapConsulServerFailoverFencesStaleOwner(t *testing.T) {
 	}
 	store, _ := consul.FencedStore(ownerCtrl, lockCluster, lease)
 	writeBaseline(t, store, lockCluster, "before", true)
-	before, _ := readRaw(clients[leaderName], lockCluster, "node-before", "res-before")
 	oldSession := lease.SessionID()
+
+	survivorName := ""
+	for _, node := range cluster.Nodes {
+		if node != leaderName {
+			survivorName = node
+			break
+		}
+	}
+	if survivorName == "" {
+		t.Fatalf("ENV_SETUP_FAILURE: no survivor")
+	}
+	before := waitRawBaseline(t, clients[survivorName], lockCluster, "node-before", "single-before", 15*time.Second)
 
 	if err := cluster.StopNode(ctx, leaderName); err != nil {
 		t.Fatalf("ENV_SETUP_FAILURE: stop leader: %v", err)
@@ -435,16 +463,6 @@ func TestBootstrapConsulServerFailoverFencesStaleOwner(t *testing.T) {
 	newLeader, err := cluster.WaitForLeaderChange(leaderCtx, leaderName)
 	if err != nil {
 		t.Fatalf("ENV_SETUP_FAILURE: %v", err)
-	}
-	survivorName := ""
-	for _, node := range cluster.Nodes {
-		if node != leaderName {
-			survivorName = node
-			break
-		}
-	}
-	if survivorName == "" {
-		t.Fatalf("ENV_SETUP_FAILURE: no survivor")
 	}
 	survivorAddr := cluster.Addrs[survivorName]
 	if survivorAddr == "" {
@@ -469,7 +487,7 @@ func TestBootstrapConsulServerFailoverFencesStaleOwner(t *testing.T) {
 		if node == leaderName {
 			continue
 		}
-		after, _ := readRaw(clients[node], lockCluster, "node-before", "res-before")
+		after, _ := readRaw(clients[node], lockCluster, "node-before", "single-before")
 		requireRawUnchanged(t, before, after)
 	}
 	t.Logf("TIMING failover leader=%s new=%s lost=%s replacement=%s", leaderName, newLeader, lost, acquired)
