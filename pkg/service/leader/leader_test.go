@@ -113,6 +113,30 @@ func TestParseLeaderConfigMissingPort(t *testing.T) {
 	}
 }
 
+func TestLeaderArgsCarriesRetentionPolicy(t *testing.T) {
+	l, err := NewLeader(t.Context(), LeaderArgs{
+		Stub:     true,
+		Conf:     &model.LeaderConfig{DesiredStateRetention: 3},
+		CoreArgs: core.CoreArgs{Conf: genClusterConfig()},
+	})
+	if err != nil {
+		t.Fatalf("NewLeader: %v", err)
+	}
+	if got := l.core.DesiredStateRetentionPolicy().Keep; got != 3 {
+		t.Fatalf("core retention = %d, want 3", got)
+	}
+}
+
+func TestLeaderArgsDefaultsToSafeRetention(t *testing.T) {
+	l, err := NewLeader(t.Context(), LeaderArgs{Stub: true, CoreArgs: core.CoreArgs{Conf: genClusterConfig()}})
+	if err != nil {
+		t.Fatalf("NewLeader: %v", err)
+	}
+	if got := l.core.DesiredStateRetentionPolicy().Keep; got != model.DefaultDesiredStateRetention {
+		t.Fatalf("core retention = %d, want default %d", got, model.DefaultDesiredStateRetention)
+	}
+}
+
 func TestLeaderNotLeaderByDefault(t *testing.T) {
 	l := stubLeader(t, genClusterConfig())
 	if l.IsLeader() {

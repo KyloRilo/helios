@@ -746,15 +746,24 @@ func TestNewCoreService_ConfiguresReconcilerExpanders(t *testing.T) {
 	}
 }
 
+type retentionCall struct {
+	Cluster   string
+	Keep      int
+	Protected []string
+}
+
 type recordingStateStore struct {
-	desired         []*model.DesiredState
-	resources       []*model.ClusterResourceState
-	deletedDesired  []string
-	deletedResource []string
-	desiredErr      error
-	resourceErr     error
-	deleteErr       error
-	onSaveDesired   func()
+	desired          []*model.DesiredState
+	resources        []*model.ClusterResourceState
+	deletedDesired   []string
+	deletedResource  []string
+	retentionCalls   []retentionCall
+	desiredErr       error
+	resourceErr      error
+	deleteErr        error
+	retentionErr     error
+	retentionDeleted int
+	onSaveDesired    func()
 }
 
 func (s *recordingStateStore) SaveDesiredState(state *model.DesiredState) error {
@@ -784,6 +793,18 @@ func (s *recordingStateStore) ListDesiredStateRevisions(string) ([]string, error
 
 func (s *recordingStateStore) PruneDesiredStateRevisions(string, int) (int, error) {
 	return 0, nil
+}
+
+func (s *recordingStateStore) PruneDesiredStateRevisionsWithPolicy(cluster string, policy model.DesiredStateRetentionPolicy, protected []string) (int, error) {
+	s.retentionCalls = append(s.retentionCalls, retentionCall{
+		Cluster:   cluster,
+		Keep:      policy.Keep,
+		Protected: append([]string(nil), protected...),
+	})
+	if s.retentionErr != nil {
+		return s.retentionDeleted, s.retentionErr
+	}
+	return s.retentionDeleted, nil
 }
 
 func (s *recordingStateStore) DeleteDesiredState(clusterName string) error {

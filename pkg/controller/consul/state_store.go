@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/hashicorp/consul/api"
 )
 
@@ -440,9 +441,10 @@ func (s *StateStore) DeleteDesiredRevision(cluster, revision string) error {
 	return s.delete(desiredRevisionKey(cluster, revision))
 }
 
-// PruneDesiredRevisions deletes the oldest revision snapshots, keeping at
-// most keep revisions. The revision referenced by the current desired-state
-// pointer is always retained.
+// PruneDesiredRevisions is the compatibility wrapper for the original
+// retention contract: keep at most keep revisions in total, always including
+// the current revision. New callers should use
+// PruneDesiredStateRevisionsWithPolicy so protected revisions can be supplied.
 func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error) {
 	if keep < 1 {
 		return 0, fmt.Errorf("desired-state retention must be at least 1, got %d", keep)
@@ -456,20 +458,9 @@ func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error
 		return 0, nil
 	}
 
-	activeRevision := ""
-	current, err := s.LoadDesiredState(cluster)
+	activeRevision, err := s.currentDesiredRevision(cluster)
 	if err != nil {
-		if !IsKeyNotFound(err) {
-			return 0, err
-		}
-	} else {
-		var state struct {
-			Revision string `json:"revision"`
-		}
-		if err := json.Unmarshal(current, &state); err != nil {
-			return 0, fmt.Errorf("parsing current desired state for %q: %w", cluster, err)
-		}
-		activeRevision = state.Revision
+		return 0, err
 	}
 	activeKey := ""
 	if activeRevision != "" {
@@ -482,20 +473,98 @@ func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error
 			candidates = append(candidates, pair)
 		}
 	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].CreateIndex == candidates[j].CreateIndex {
-			return candidates[i].Key < candidates[j].Key
-		}
-		return candidates[i].CreateIndex < candidates[j].CreateIndex
-	})
+	sortRevisionPairsOldestFirst(candidates)
 
 	toDelete := len(pairs) - keep
 	if toDelete > len(candidates) {
 		toDelete = len(candidates)
 	}
+	return s.deleteRevisionCandidates(cluster, candidates[:toDelete])
+}
+
+// PruneDesiredStateRevisionsWithPolicy keeps the newest policy.Keep revisions
+// and also retains every protected revision, including the current revision.
+// Protected revisions may push the retained count above policy.Keep.
+// Caller-supplied pins are the protection seam; durable operation, recovery,
+// and rollback sources must be connected explicitly by callers.
+func (s *StateStore) PruneDesiredStateRevisionsWithPolicy(cluster string, policy model.DesiredStateRetentionPolicy, protectedRevisions []string) (int, error) {
+	if policy.Keep == 0 {
+		return 0, fmt.Errorf("desired-state retention must be at least %d", model.MinDesiredStateRetention)
+	}
+	policy = policy.Normalized()
+	if err := policy.Validate(); err != nil {
+		return 0, err
+	}
+
+	pairs, err := s.list(desiredRevisionPrefix(cluster))
+	if err != nil {
+		return 0, err
+	}
+	if len(pairs) == 0 {
+		return 0, nil
+	}
+
+	protected := make(map[string]struct{}, len(protectedRevisions)+1)
+	for _, revision := range protectedRevisions {
+		if revision != "" {
+			protected[desiredRevisionKey(cluster, revision)] = struct{}{}
+		}
+	}
+	currentRevision, err := s.currentDesiredRevision(cluster)
+	if err != nil {
+		return 0, err
+	}
+	if currentRevision != "" {
+		protected[desiredRevisionKey(cluster, currentRevision)] = struct{}{}
+	}
+
+	sortRevisionPairsOldestFirst(pairs)
+	keep := make(map[string]struct{}, policy.Keep+len(protected))
+	for i := len(pairs) - 1; i >= 0 && len(keep) < policy.Keep; i-- {
+		keep[pairs[i].Key] = struct{}{}
+	}
+	for key := range protected {
+		keep[key] = struct{}{}
+	}
+
+	candidates := make(api.KVPairs, 0, len(pairs))
+	for _, pair := range pairs {
+		if _, ok := keep[pair.Key]; !ok {
+			candidates = append(candidates, pair)
+		}
+	}
+	return s.deleteRevisionCandidates(cluster, candidates)
+}
+
+func sortRevisionPairsOldestFirst(pairs api.KVPairs) {
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].CreateIndex == pairs[j].CreateIndex {
+			return pairs[i].Key < pairs[j].Key
+		}
+		return pairs[i].CreateIndex < pairs[j].CreateIndex
+	})
+}
+
+func (s *StateStore) currentDesiredRevision(cluster string) (string, error) {
+	current, err := s.LoadDesiredState(cluster)
+	if err != nil {
+		if IsKeyNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	var state struct {
+		Revision string `json:"revision"`
+	}
+	if err := json.Unmarshal(current, &state); err != nil {
+		return "", fmt.Errorf("parsing current desired state for %q: %w", cluster, err)
+	}
+	return state.Revision, nil
+}
+
+func (s *StateStore) deleteRevisionCandidates(cluster string, candidates api.KVPairs) (int, error) {
 	deleted := 0
-	for _, pair := range candidates[:toDelete] {
+	for _, pair := range candidates {
 		removed, err := s.deleteRevisionIfNotCurrent(cluster, pair.Key, pair.ModifyIndex)
 		if err != nil {
 			return deleted, err

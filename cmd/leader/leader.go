@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -104,13 +105,19 @@ func newLeaderService(ctx context.Context, conf *model.LeaderConfig, raftCfg *he
 	if err != nil {
 		return nil, err
 	}
+	retention, err := conf.DesiredStateRetentionPolicy()
+	if err != nil {
+		return nil, fmt.Errorf("leader retention config: %w", err)
+	}
 	return leader.NewLeader(ctx, leader.LeaderArgs{
 		Conf: conf,
 		CoreArgs: core.CoreArgs{
-			Conf:      nil,
-			Registry:  registry,
-			Expanders: provider.NewDefaultExpanderRegistry(),
+			Conf:                  nil,
+			Registry:              registry,
+			Expanders:             provider.NewDefaultExpanderRegistry(),
+			DesiredStateRetention: retention,
 		},
-		RaftCfg: raftCfg,
+		RaftCfg:   raftCfg,
+		Retention: retention,
 	})
 }

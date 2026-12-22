@@ -103,8 +103,10 @@ type CoreService struct {
 	desiredSnapshot *model.DesiredState
 	state           *model.ClusterResourceState
 
-	desiredStore  model.DesiredStateStore
-	resourceStore model.ResourceStateStore
+	desiredStore     model.DesiredStateStore
+	resourceStore    model.ResourceStateStore
+	desiredRetention *DesiredStateRetentionManager
+	retentionGuard   func() error
 }
 
 func (cs *CoreService) SetRegistrar(r ServiceRegistrar) {
@@ -141,6 +143,44 @@ func (cs *CoreService) SetDesiredStateStore(store model.DesiredStateStore) {
 
 func (cs *CoreService) SetResourceStateStore(store model.ResourceStateStore) {
 	cs.resourceStore = store
+}
+
+func (cs *CoreService) DesiredStateRetentionPolicy() model.DesiredStateRetentionPolicy {
+	if cs == nil || cs.desiredRetention == nil {
+		return model.DefaultDesiredStateRetentionPolicy()
+	}
+	return cs.desiredRetention.Policy()
+}
+
+func (cs *CoreService) SetDesiredStateRetentionPolicy(policy model.DesiredStateRetentionPolicy) {
+	if cs.desiredRetention == nil {
+		cs.desiredRetention = NewDesiredStateRetentionManager(policy, nil, nil)
+		return
+	}
+	cs.desiredRetention = NewDesiredStateRetentionManager(policy, cs.desiredRetention.protector, cs.desiredRetention.metrics)
+}
+
+func (cs *CoreService) SetRevisionProtector(protector model.RevisionProtector) {
+	if cs.desiredRetention == nil {
+		cs.desiredRetention = NewDesiredStateRetentionManager(model.DefaultDesiredStateRetentionPolicy(), protector, nil)
+		return
+	}
+	cs.desiredRetention.SetProtector(protector)
+}
+
+func (cs *CoreService) SetRetentionMetrics(metrics *infra.RetentionMetrics) {
+	if cs.desiredRetention == nil {
+		cs.desiredRetention = NewDesiredStateRetentionManager(model.DefaultDesiredStateRetentionPolicy(), nil, metrics)
+		return
+	}
+	cs.desiredRetention.SetMetrics(metrics)
+}
+
+// SetRetentionGuard installs a best-effort leadership guard invoked immediately
+// before pruning. It cannot fence a leadership change during the prune; durable
+// session fencing remains a follow-up.
+func (cs *CoreService) SetRetentionGuard(guard func() error) {
+	cs.retentionGuard = guard
 }
 
 // SetStateStore wires the production stores used for desired-state snapshots
@@ -182,6 +222,58 @@ func (cs *CoreService) persistResourceState() error {
 
 func (cs *CoreService) persistState() error {
 	return errors.Join(cs.persistDesiredState(), cs.persistResourceState())
+}
+
+// persistDesiredStateWithRetention saves the desired snapshot and then applies
+// retention exactly once for that logical write. Pruning failures are returned
+// to the caller after the desired state is durable; there is no provider
+// rollback. The just-written revision is always protected.
+func (cs *CoreService) persistDesiredStateWithRetention() error {
+	if err := cs.persistDesiredState(); err != nil {
+		return err
+	}
+	desired := cs.desiredSnapshot
+	if desired == nil {
+		desired = cs.desired
+	}
+	return cs.PruneDesiredState(cs.desiredStore, desired)
+}
+
+// PruneDesiredState applies retention for an already-durable desired snapshot.
+// It is the single prune entry point used by Core and Leader write paths.
+func (cs *CoreService) PruneDesiredState(store model.DesiredStateStore, desired *model.DesiredState) error {
+	if desired == nil {
+		return nil
+	}
+	if err := cs.checkRetentionGuard(); err != nil {
+		return err
+	}
+	if cs.desiredRetention == nil || store == nil {
+		return nil
+	}
+	deleted, err := cs.desiredRetention.Prune(store, desired.ClusterName, desired.Revision)
+	if err != nil {
+		return fmt.Errorf("pruning desired state revisions after deleting %d revision(s): %w", deleted, err)
+	}
+	return nil
+}
+
+func (cs *CoreService) checkRetentionGuard() error {
+	if cs.retentionGuard == nil {
+		return nil
+	}
+	if err := cs.retentionGuard(); err != nil {
+		return fmt.Errorf("pruning desired state revisions: %w", err)
+	}
+	return nil
+}
+
+func (cs *CoreService) pruneDesiredState() error {
+	desired := cs.desiredSnapshot
+	if desired == nil {
+		desired = cs.desired
+	}
+	return cs.PruneDesiredState(cs.desiredStore, desired)
 }
 
 // GetNodes reconstructs node views from the current resource state.
@@ -431,18 +523,30 @@ func (cs *CoreService) CreateCluster(ctx context.Context) error {
 	}
 	cs.state = initResourceState(desired)
 
+	// Persist desired intent before any provider mutation, then apply retention
+	// once for this logical write. A save failure must stop before providers are
+	// touched; a prune failure is surfaced but does not roll back desired state.
+	desiredPersistErr := cs.persistDesiredState()
+	if desiredPersistErr != nil {
+		return errors.Join(fmt.Errorf("persisting desired state before create: %w", desiredPersistErr), desiredPersistErr)
+	}
+	pruneErr := cs.pruneDesiredState()
+
 	// Create the cluster network via the provider
 	networkName := "helios-" + cs.conf.Name
 	if nm, ok := cs.networkManager(); ok {
 		if err := nm.CreateNetwork(ctx, networkName); err != nil {
-			return fmt.Errorf("failed to create network: %w", err)
+			return errors.Join(fmt.Errorf("failed to create network: %w", err), pruneErr)
 		}
 	}
 
-	// Run reconciliation — creates all resources. Persist the resulting state
-	// even on failure so provider IDs and failed-resource state survive.
+	// Run reconciliation — creates all resources. Persist the resulting resource
+	// state even on failure so provider IDs and failed-resource state survive.
 	result := cs.reconciler.Reconcile(ctx, desired, cs.state)
-	persistErr := cs.persistState()
+	persistErr := cs.persistResourceState()
+	if pruneErr != nil {
+		persistErr = errors.Join(persistErr, pruneErr)
+	}
 
 	if result.Status == infra.ReconcileFailed {
 		return errors.Join(fmt.Errorf("cluster creation failed: %s", result.Error), persistErr)
@@ -690,6 +794,7 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 	// executor can persist provider IDs and operation metadata.
 	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
 	persistErr := cs.persistResourceState()
+	pruneErr := cs.pruneDesiredState()
 
 	// Register successfully created resources
 	cs.registerAllActiveNodes()
@@ -701,10 +806,10 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 				failed[ar.ResourceName] = ar.Error
 			}
 		}
-		return errors.Join(fmt.Errorf("the following actions failed => %v", failed), persistErr)
+		return errors.Join(fmt.Errorf("the following actions failed => %v", failed), persistErr, pruneErr)
 	}
 
-	return persistErr
+	return errors.Join(persistErr, pruneErr)
 }
 
 func RegistrationFromService(svc model.HService, node *compute.Node, clusterName string) ServiceRegistration {
@@ -864,6 +969,9 @@ type CoreArgs struct {
 		model.DesiredStateStore
 		model.ResourceStateStore
 	}
+	DesiredStateRetention model.DesiredStateRetentionPolicy
+	RevisionProtector     model.RevisionProtector
+	RetentionMetrics      *infra.RetentionMetrics
 }
 
 func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
@@ -894,20 +1002,27 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 		resourceStore = args.StateStore
 	}
 
+	policy := args.DesiredStateRetention
+	if policy.Keep == 0 {
+		policy = model.DefaultDesiredStateRetentionPolicy()
+	}
+	retention := NewDesiredStateRetentionManager(policy, args.RevisionProtector, args.RetentionMetrics)
+
 	return CoreService{
-		ActorService:  model.NewBaseActorService("Core"),
-		conf:          args.Conf,
-		registrar:     args.Registrar,
-		registry:      reg,
-		controller:    controller,
-		observer:      observer,
-		planner:       planner,
-		executor:      executor,
-		opExecutor:    opExecutor,
-		reconciler:    reconciler,
-		expanders:     expanders,
-		desiredStore:  desiredStore,
-		resourceStore: resourceStore,
+		ActorService:     model.NewBaseActorService("Core"),
+		conf:             args.Conf,
+		registrar:        args.Registrar,
+		registry:         reg,
+		controller:       controller,
+		observer:         observer,
+		planner:          planner,
+		executor:         executor,
+		opExecutor:       opExecutor,
+		reconciler:       reconciler,
+		expanders:        expanders,
+		desiredStore:     desiredStore,
+		resourceStore:    resourceStore,
+		desiredRetention: retention,
 	}
 }
 

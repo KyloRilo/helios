@@ -98,6 +98,7 @@ type fakeKV struct {
 	beforeCAS func(string)
 	beforeTxn func(api.KVTxnOps)
 	failGet   bool
+	failList  bool
 }
 
 func newFakeKV() *fakeKV {
@@ -187,6 +188,9 @@ func (f *fakeKV) DeleteTree(prefix string, _ *api.WriteOptions) (*api.WriteMeta,
 func (f *fakeKV) List(prefix string, _ *api.QueryOptions) (api.KVPairs, *api.QueryMeta, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failList {
+		return nil, nil, errors.New("injected list failure")
+	}
 	var pairs api.KVPairs
 	for key, pair := range f.data {
 		if len(key) >= len(prefix) && key[:len(prefix)] == prefix {

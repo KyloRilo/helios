@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -869,22 +870,41 @@ func runStatus(args []string, varFlags []string, varFileFlags []string) error {
 		return fmt.Errorf("unexpected response type: %T", resp)
 	}
 
-	fmt.Printf("Cluster: %s\n", status.ClusterName)
-	fmt.Printf("Network: %s\n", status.Network)
-	fmt.Printf("Nodes:   %d\n\n", len(status.Nodes))
+	printClusterStatus(os.Stdout, status)
+	return nil
+}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NODE\tID\tSTATUS")
+func printClusterStatus(w io.Writer, status *pb.ClusterStatusResponse) {
+	fmt.Fprintf(w, "Cluster: %s\n", status.ClusterName)
+	fmt.Fprintf(w, "Network: %s\n", status.Network)
+	fmt.Fprintf(w, "Nodes:   %d\n", len(status.Nodes))
+	if retention := status.DesiredRetention; retention != nil {
+		fmt.Fprintf(w, "Desired Revisions: %d (retention %d)\n", retention.RetainedRevisions, retention.ConfiguredRetention)
+		if retention.PruneRunsTotal > 0 {
+			fmt.Fprintf(w, "Prune Runs: %d, Pruned Revisions: %d\n", retention.PruneRunsTotal, retention.PrunedRevisionsTotal)
+		}
+		if retention.PruneFailuresTotal > 0 {
+			fmt.Fprintf(w, "Prune Failures: %d\n", retention.PruneFailuresTotal)
+		}
+		if retention.LastPruneError != "" {
+			fmt.Fprintf(w, "Last Prune Error: %s\n", retention.LastPruneError)
+		}
+		if retention.StatusError != "" {
+			fmt.Fprintf(w, "Retention Status Error: %s\n", retention.StatusError)
+		}
+	}
+	fmt.Fprintln(w)
+
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NODE\tID\tSTATUS")
 	for _, n := range status.Nodes {
 		id := n.Id
 		if len(id) > 12 {
 			id = id[:12]
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", n.Name, id, n.Status)
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", n.Name, id, n.Status)
 	}
-	w.Flush()
-
-	return nil
+	tw.Flush()
 }
 
 func runConvergence(args []string, varFlags []string, varFileFlags []string) error {
