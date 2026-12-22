@@ -3,13 +3,16 @@ package compute
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -212,65 +215,124 @@ func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
 	message := err.Error()
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		safeURL := *urlErr
-		safeURL.URL = sanitizeBuildURL(urlErr.URL)
-		message = safeURL.Error()
+		safeURL := sanitizeBuildURL(urlErr.URL)
+		if safeURL != urlErr.URL {
+			message = strings.ReplaceAll(message, urlErr.URL, safeURL)
+		}
 	}
 
 	return &sanitizedBuildError{message: redactBuildErrorText(message, buildArgs)}
 }
 
 func sanitizeBuildURL(rawURL string) string {
-	parsed, err := url.Parse(rawURL)
-	if err != nil || parsed.RawQuery == "" {
-		return rawURL
+	fragment := ""
+	if index := strings.IndexByte(rawURL, '#'); index >= 0 {
+		fragment = rawURL[index:]
+		rawURL = rawURL[:index]
 	}
-	query := parsed.Query()
-	if !query.Has("buildargs") {
-		return rawURL
+
+	queryStart := strings.IndexByte(rawURL, '?')
+	if queryStart < 0 {
+		return rawURL + fragment
 	}
-	query.Del("buildargs")
-	parsed.RawQuery = query.Encode()
-	parsed.ForceQuery = false
-	parsed.Fragment = ""
-	parsed.RawFragment = ""
-	return parsed.String()
+
+	query := rawURL[queryStart+1:]
+	parts := strings.Split(query, "&")
+	kept := make([]string, 0, len(parts))
+	found := false
+	for _, part := range parts {
+		key := part
+		if index := strings.IndexByte(key, '='); index >= 0 {
+			key = key[:index]
+		}
+		if strings.EqualFold(key, "buildargs") {
+			found = true
+			continue
+		}
+		kept = append(kept, part)
+	}
+	if !found {
+		return rawURL + fragment
+	}
+
+	var safeURL bytes.Buffer
+	safeURL.WriteString(rawURL[:queryStart])
+	if len(kept) > 0 {
+		safeURL.WriteByte('?')
+		safeURL.WriteString(strings.Join(kept, "&"))
+	}
+	return safeURL.String()
 }
 
 func redactBuildErrorText(message string, buildArgs map[string]string) string {
+	values := buildArgRedactionCandidates(buildArgs)
+
+	const daemonMarker = "error response from daemon:"
+	if index := indexASCIIFold(message, daemonMarker); index >= 0 {
+		prefix := redactBuildErrorSegment(message[:index], values)
+		body := redactDaemonErrorBody(message[index+len(daemonMarker):], values)
+		return prefix + message[index:index+len(daemonMarker)] + body
+	}
+
+	return redactBuildErrorSegment(message, values)
+}
+
+func redactBuildErrorSegment(message string, values []string) string {
+	for _, value := range values {
+		message = strings.ReplaceAll(message, value, "[redacted]")
+	}
 	message = sanitizeURLsInText(message)
-
-	if index := indexASCIIFold(message, "error response from daemon:"); index >= 0 {
-		return message[:index+len("error response from daemon:")] + " [redacted]"
+	for _, value := range values {
+		message = strings.ReplaceAll(message, value, "[redacted]")
 	}
-
-	const key = "buildargs="
-	if index := indexASCIIFold(message, key); index >= 0 {
-		return message[:index+len(key)] + "[redacted]"
-	}
-
-	cut := len(message)
-	for key := range buildArgs {
-		if key == "" {
-			continue
-		}
-		if index := indexASCIIFold(message, key); index >= 0 && index < cut {
-			cut = index
-		}
-	}
-	for _, value := range buildArgs {
-		for _, candidate := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
-			if candidate != "" {
-				if index := strings.Index(message, candidate); index >= 0 && index < cut {
-					cut = index
-				}
-			}
-		}
-	}
-	if cut < len(message) {
-		return message[:cut] + "[redacted]"
+	if index := indexASCIIFold(message, "buildargs="); index >= 0 {
+		message = message[:index+len("buildargs=")] + "[redacted]"
 	}
 	return message
+}
+
+func redactDaemonErrorBody(body string, values []string) string {
+	for _, value := range values {
+		body = strings.ReplaceAll(body, value, "[redacted]")
+	}
+	body = sanitizeURLsInText(body)
+	for _, value := range values {
+		body = strings.ReplaceAll(body, value, "[redacted]")
+	}
+	if index := indexASCIIFold(body, "buildargs="); index >= 0 {
+		body = body[:index] + "[redacted]"
+	}
+	return body
+}
+
+func buildArgRedactionCandidates(buildArgs map[string]string) []string {
+	seen := make(map[string]bool)
+	var values []string
+	add := func(value string) {
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		values = append(values, value)
+	}
+	for _, value := range buildArgs {
+		if value == "" {
+			continue
+		}
+		add(value)
+		add(url.QueryEscape(value))
+		add(url.PathEscape(value))
+		if encoded, err := json.Marshal(value); err == nil && len(encoded) >= 2 {
+			add(string(encoded[1 : len(encoded)-1]))
+		}
+	}
+	sort.Slice(values, func(i, j int) bool {
+		if len(values[i]) != len(values[j]) {
+			return len(values[i]) > len(values[j])
+		}
+		return values[i] < values[j]
+	})
+	return values
 }
 
 func sanitizeURLsInText(message string) string {
@@ -288,7 +350,7 @@ func sanitizeURLsInText(message string) string {
 		}
 
 		end := start
-		for end < len(message) && !strings.ContainsRune(" \t\r\n,;'\"<>()", rune(message[end])) {
+		for end < len(message) && message[end] != '\r' && message[end] != '\n' {
 			end++
 		}
 		safeURL := sanitizeBuildURL(message[start:end])

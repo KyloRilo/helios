@@ -374,7 +374,7 @@ func TestSanitizeImageBuildErrorCases(t *testing.T) {
 		{
 			name:        "comma inside query payload",
 			message:     "buildargs=%7B%22API_TOKEN%22%3A%22pa%2Css%3Bword%2B%2F%3D%40%22%2C%22OTHER%22%3A%22value%22%7D&target=runtime",
-			args:        map[string]string{"API_TOKEN": secret},
+			args:        map[string]string{"OTHER": "value"},
 			leaked:      []string{secret, url.QueryEscape(secret), "value"},
 			wantContext: []string{"buildargs=[redacted]"},
 		},
@@ -413,12 +413,54 @@ func TestSanitizeImageBuildErrorCases(t *testing.T) {
 			leaked:      []string{"prefix", "SECRET_SUFFIX", "target=runtime"},
 			wantContext: []string{"buildargs=[redacted]"},
 		},
+		{
+			name:        "URL query with raw comma",
+			message:     `Post "http://docker.example/v1.51/build?buildargs=prefix,SECRET_SUFFIX&target=runtime": connection refused`,
+			args:        map[string]string{"API_TOKEN": "prefix,SECRET_SUFFIX"},
+			leaked:      []string{"SECRET_SUFFIX", "prefix,SECRET_SUFFIX"},
+			wantContext: []string{"Post", "http://docker.example/v1.51/build?target=runtime", "connection refused"},
+		},
+		{
+			name:        "URL query with raw semicolon",
+			message:     `Post "http://docker.example/v1.51/build?buildargs=prefix;SECRET_SUFFIX&target=runtime": connection refused`,
+			args:        map[string]string{"API_TOKEN": "prefix;SECRET_SUFFIX"},
+			leaked:      []string{"SECRET_SUFFIX", "prefix;SECRET_SUFFIX"},
+			wantContext: []string{"Post", "http://docker.example/v1.51/build?target=runtime", "connection refused"},
+		},
+		{
+			name:        "URL query with raw whitespace",
+			message:     `Post "http://docker.example/v1.51/build?buildargs=prefix SECRET_SUFFIX&target=runtime": connection refused`,
+			args:        map[string]string{"API_TOKEN": "prefix SECRET_SUFFIX"},
+			leaked:      []string{"SECRET_SUFFIX", "prefix SECRET_SUFFIX"},
+			wantContext: []string{"Post", "http://docker.example/v1.51/build?target=runtime", "connection refused"},
+		},
+		{
+			name:        "build arg key word in unrelated message",
+			message:     `image pull failed: manifest unknown`,
+			args:        map[string]string{"pull": "latest"},
+			leaked:      nil,
+			wantContext: []string{"image pull failed: manifest unknown"},
+		},
+		{
+			name:        "build arg key word in safe daemon body",
+			message:     `Error response from daemon: image pull failed: manifest unknown`,
+			args:        map[string]string{"pull": "latest"},
+			leaked:      nil,
+			wantContext: []string{"Error response from daemon: image pull failed: manifest unknown"},
+		},
+		{
+			name:        "JSON escaped value before daemon marker",
+			message:     `request {"API_TOKEN":"` + jsonEscape(t, secret) + `"} failed: Error response from daemon: details`,
+			args:        map[string]string{"API_TOKEN": secret},
+			leaked:      []string{secret, jsonEscape(t, secret)},
+			wantContext: []string{"request", "Error response from daemon:", "details"},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sanitized := sanitizeImageBuildError(errors.New(tc.message), tc.args)
-			if strings.Contains(sanitized.Error(), tc.message) {
+			if len(tc.leaked) > 0 && strings.Contains(sanitized.Error(), tc.message) {
 				t.Fatalf("sanitized error preserved original message: %q", sanitized.Error())
 			}
 			for _, leaked := range tc.leaked {
@@ -435,16 +477,58 @@ func TestSanitizeImageBuildErrorCases(t *testing.T) {
 	}
 }
 
+func TestSanitizeImageBuildErrorURLPayloadStopsBeforeSuffix(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "comma", payload: "prefix,SECRET_SUFFIX"},
+		{name: "semicolon", payload: "prefix;SECRET_SUFFIX"},
+		{name: "whitespace", payload: "prefix SECRET_SUFFIX"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawURL := "http://docker.example/v1.51/build?buildargs=" + tc.payload + "&target=runtime"
+			cause := &url.Error{Op: "Post", URL: rawURL, Err: errors.New("connection refused")}
+			sanitized := sanitizeImageBuildError(
+				fmt.Errorf("error during connect: %w", cause),
+				map[string]string{"UNRELATED": "value"},
+			)
+
+			message := sanitized.Error()
+			for _, leaked := range []string{"SECRET_SUFFIX", tc.payload, "buildargs="} {
+				if strings.Contains(message, leaked) {
+					t.Fatalf("sanitized error leaked %q: %q", leaked, message)
+				}
+			}
+			for _, want := range []string{
+				"error during connect:",
+				"Post",
+				"http://docker.example/v1.51/build?target=runtime",
+				"connection refused",
+			} {
+				if !strings.Contains(message, want) {
+					t.Fatalf("sanitized error lost %q context: %q", want, message)
+				}
+			}
+		})
+	}
+}
+
 func TestSanitizedBuildErrorDoesNotExposeUnsanitizedChain(t *testing.T) {
 	secret := "HELIOS+TEST/SECRET=USER@example.com"
 	cause := &url.Error{
 		Op:  "Post",
 		URL: "http://docker.example/v1.51/build?buildargs=" + url.QueryEscape(`{"API_TOKEN":"`+secret+`"}`) + "&target=runtime",
-		Err: errors.New("connection refused"),
+		Err: errors.New("error during connect: connection refused"),
 	}
-	sanitized := sanitizeImageBuildError(cause, map[string]string{"API_TOKEN": secret})
+	sanitized := sanitizeImageBuildError(fmt.Errorf("rpc context: %w", cause), map[string]string{"API_TOKEN": secret})
 	if strings.Contains(fmt.Sprintf("%+v", sanitized), secret) {
 		t.Fatalf("formatted sanitized error leaked secret: %+v", sanitized)
+	}
+	for _, want := range []string{"rpc context:", "Post", "error during connect: connection refused", "target=runtime"} {
+		if !strings.Contains(sanitized.Error(), want) {
+			t.Fatalf("sanitized error lost %q context: %q", want, sanitized.Error())
+		}
 	}
 	if errors.Unwrap(sanitized) != nil {
 		t.Fatalf("sanitized error must not expose unsanitized unwrap chain: %v", errors.Unwrap(sanitized))
@@ -452,6 +536,25 @@ func TestSanitizedBuildErrorDoesNotExposeUnsanitizedChain(t *testing.T) {
 	var urlErr *url.Error
 	if errors.As(sanitized, &urlErr) {
 		t.Fatalf("sanitized error must not expose unsanitized URL error: %#v", urlErr)
+	}
+}
+
+func TestBuildImageWithClientHTTPErrorPreservesSafeDaemonDiagnostics(t *testing.T) {
+	err := buildImageHTTPError(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": "Cannot locate specified Dockerfile: Dockerfile.missing"})
+	}), map[string]string{"pull": "latest"})
+
+	message := err.Error()
+	for _, want := range []string{
+		"build image for app",
+		"Error response from daemon:",
+		"Cannot locate specified Dockerfile: Dockerfile.missing",
+	} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("build error lost %q context: %q", want, message)
+		}
 	}
 }
 
