@@ -15,6 +15,10 @@ Checked against `origin/master` at `0fa4d3e`, the canonical backlog, all GitHub 
 - The source feedback is [PR #116 comment 7956348649](https://github.com/KyloRilo/helios/pull/116#issuecomment-7956348649), which requests Raft operation-flow diagrams, and [comment 7956726417](https://github.com/KyloRilo/helios/pull/116#issuecomment-7956726417), which requests transition and versioning guidance for users who do not adopt the full coordination model at once.
 - HELIOS-300 is the next unused story ID; no issue, branch, or backlog file allocates it.
 
+### Validation and environment limits
+
+This batch requires source-level verification before the story can be marked complete. CI parsing checks batch structure and dependencies; it does not verify the story's source-behavior claims. The current Windows workspace has no usable Python launcher: `python3` and `py` do not run `scripts/backlog/sync_issues.py`. Local parser validation therefore remains unrun here and must be performed elsewhere or after Python installation. No unrun check may be reported as passing.
+
 ### Definition of done for this batch
 
 A story is complete only when:
@@ -23,7 +27,7 @@ A story is complete only when:
 2. The guide explains failure windows and compatibility without claiming guarantees the implementation does not provide.
 3. Related stories retain ownership of their implementation and documentation subjects; this guide links rather than duplicates them.
 4. Source links, issue references, diagrams, and navigation are reviewable in plain Markdown.
-5. Verification evidence is recorded on the GitHub issue.
+5. Verification evidence, including any unavailable checks, is recorded on the GitHub issue.
 
 ---
 
@@ -53,7 +57,7 @@ At the same time, the system has two operation-execution paths. `ExecuteWithOper
 
 ### Scope
 
-Produce the canonical durable-operation flow and transition guide using PR #116's implementation and tests as the source baseline. Use Mermaid diagrams in plain Markdown to cover submit, acquire, start, task progress, completion, cancellation/failure, and leadership recovery. Explain exactly where FSM/Raft persistence and fencing stop, where provider side effects occur, and why already-dispatched effects cannot be rolled back by a fencing token.
+Produce the canonical durable-operation flow and transition guide using PR #116's implementation and tests as the source baseline. Use a small set of focused Mermaid diagrams in plain Markdown rather than one exhaustive diagram: a submit-to-completion sequence, a concise cancellation/failure flow, and an acquisition/leadership-recovery flow. Split or simplify any diagram that obscures the essential steps. Cover task progress and cancellation/failure without duplicating every primitive; link to source anchors for detail. Explain exactly where FSM/Raft persistence and fencing stop, where provider side effects occur, and why already-dispatched effects cannot be rolled back by a fencing token.
 
 Document current `ExecuteWithOperation` and `ExecuteDurable` coexistence, which workflows use each path, and what remains unavailable until the named follow-on stories land. Add transition and compatibility notes for operation records, snapshots, idempotency keys/payload fingerprints, fencing generations, rollback/fallback, and mixed-version or partially wired deployments. State only guarantees established by source or tests; label undecided behavior as a decision or handoff rather than inventing a compatibility promise.
 
@@ -70,7 +74,8 @@ This story is documentation-only. It does not implement missing wiring, recovery
 ### Deliverables
 
 - `knowledge/concepts/Operations and Fencing.md` additions owned with HELIOS-278, or a distinctly scoped canonical transition note under `knowledge/operations/` if the vault ownership review assigns it there
-- Mermaid submit and completion flows, acquisition/recovery flow, and an explicit transition/compatibility matrix
+- A concise "Supported and unsupported paths" section near the top of the guide, visible before the detailed diagrams, explicitly covering in-memory-only Core workflows, durable primitives without end-to-end wiring, automatic migration, mixed-path coordination, downgrade/rollback, and any compatibility guarantee not established by source
+- Mermaid submit-to-completion, cancellation/failure, and acquisition/leadership-recovery diagrams kept deliberately small, plus an explicit transition/compatibility matrix
 - Links from the relevant architecture/operations notes without duplicating their canonical content
 - The two source-feedback links and a source-revision note separating merged behavior, PR #116 behavior, and future wiring
 
@@ -84,7 +89,7 @@ This story is documentation-only. It does not implement missing wiring, recovery
 - [ ] Coexistence and rollback/fallback guidance states what is actually supported and explicitly lists unsupported guarantees, including the absence of automatic migration or mixed-path coordination unless source establishes it; it never implies that an in-memory operation becomes durable by changing only its display status. Unknown downgrade, mixed-version, and rollback behavior is labeled unsupported or undecided rather than left implicit.
 - [ ] Operation-record and snapshot compatibility notes cover supported schema versions, generation counters, idempotency keys/payload fingerprints, exact completion retries, terminal records, and unknown/future versions using only source-backed behavior.
 - [ ] Operator and developer guidance identifies which follow-on story owns each missing transition: Core apply/teardown and history (HELIOS-255), reconciliation (HELIOS-222), leader recovery (HELIOS-212), resume/observation (HELIOS-256), worker fencing (HELIOS-213), and timeout/retry/intervention policy (HELIOS-214).
-- [ ] Both PR #116 source comments are linked, and every behavioral claim is labeled as merged `origin/master`, PR #116 branch, or planned follow-on work with a source anchor.
+- [ ] Both PR #116 source comments are linked, and every behavioral claim is checked against the named source revision and an exact source or test anchor before publication; any claim that cannot be verified is removed or explicitly marked unverified/undecided.
 - [ ] The guide does not redefine HELIOS-278's operation/fencing model, HELIOS-280's execution mechanics, HELIOS-288's protobuf compatibility, or HELIOS-224's Consul migration; it links to those owners.
 - [ ] Mermaid renders in a GitHub-compatible Markdown preview with syntax validated by an available Mermaid parser or the GitHub preview, internal links resolve, the chosen canonical location has inbound navigation, and no secrets or environment-specific credentials appear. A renderer-unavailable result is recorded as a verification limitation rather than a pass.
 - [ ] Any mismatch between source, tests, and existing documentation is recorded as a finding for the proper implementation/documentation owner rather than silently documented as intended behavior.
