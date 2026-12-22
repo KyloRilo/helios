@@ -25,6 +25,7 @@ source_paths:
   - pkg/model/errors/errors_test.go
   - pkg/infra/planner.go
   - pkg/infra/observer.go
+  - pkg/infra/executor.go
   - pkg/infra/planner_test.go
   - pkg/infra/operation_executor.go
   - pkg/infra/recovery.go
@@ -32,6 +33,8 @@ source_paths:
   - pkg/infra/operation_executor_test.go
   - pkg/infra/recovery_test.go
   - pkg/controller/compute/compute.go
+  - pkg/provider/docker/provider.go
+  - pkg/provider/docker/provider_test.go
   - pkg/service/leader/leader.go
   - docs/model.md
   - docs/architecture-baseline.md
@@ -98,7 +101,7 @@ Each `DesiredResource` has:
 - provider-specific `Properties`, which carry constructs or provider inputs that do not fit the common service fields; and
 - dependency references.
 
-Provider defaults to `docker` when omitted. `EffectiveType()` treats an empty resource type as `container`. `Clone()`/`CanonicalNode()` isolate mutable maps and slices, which matters when planner actions retain a desired-resource copy. `ToNode()` is the shared conversion for translation, execution, and revision hashing; it is why those consumers can agree on identity and definition fields. `ResourceMap`, `DependencyMap`, and `Lookup` provide canonical-key views, with bare-name fallback only when unambiguous.
+Provider defaults to `docker` when omitted. `EffectiveType()` treats an empty resource type as `container`. `Clone()`/`CanonicalNode()` isolate mutable maps and slices, which matters when planner actions retain a desired-resource copy. `ToNode()` builds the canonical model-side node used by `CanonicalNode()` for revision hashing, while provider translation and executor conversion are parallel production paths (Docker `Translate` followed by `mergeDesiredService`) that must be kept aligned by implementation and tests rather than sharing one code path. `ResourceMap`, `DependencyMap`, and `Lookup` provide canonical-key views, with bare-name fallback only when unambiguous.
 
 The two revision functions answer different questions. `ConfigRevision(HCluster)` hashes a canonicalized **whole cluster configuration**: services sorted by name, maps converted to sorted key/value pairs, and order-insensitive string slices and healthchecks. `ResourceRevisionForDesired(DesiredResource)` hashes a **single canonical node**, allowing a change to one resource to leave unrelated resource revisions unchanged. `InfraPlanner` uses the per-resource revision when the cluster revision is a normal `sha256:` revision; synthetic/legacy cluster revisions are retained as-is for comparability during migration.
 
@@ -170,7 +173,7 @@ The two hashes have different, intentional inputs:
 
 The `ToNode` conversion carries `DesiredResource.Properties` into `Node.Properties`, so provider-specific values and reference-shaped values are covered. It uses the build context when `Build` is set, otherwise the image when non-empty; it creates only one `compute.Healthcheck` because `Node` has a singular healthcheck field, even though `ServiceSpec` can hold a list. `ConfigRevision` does normalize all healthchecks, so its whole-cluster hash and the per-resource hash do not have identical coverage.
 
-**Routed discrepancy (Known Issues / HELIOS-265):** the canonical per-resource conversion does not carry the provider name and only converts the first healthcheck. Consequently, changing only `DesiredResource.Provider` does not change `ResourceRevisionForDesired`, and changing only a second or later healthcheck does not change the resource revision, although deployment or provider routing may differ. Do not describe HELIOS-205 as making every deployment-relevant field canonical without this qualification; HELIOS-265 tracks multi-healthcheck/provider-related revision coverage. The existing revision tests establish inclusion of the fields listed above, not these missing inputs. `ConfigRevision` also has no provider field, so changing only provider is not represented there either.
+**Routed discrepancy (Known Issues / HELIOS-265):** the canonical per-resource conversion does not carry the provider name and only converts the first healthcheck. Consequently, changing only `DesiredResource.Provider` does not change `ResourceRevisionForDesired`, and changing only a second or later healthcheck does not change the resource revision, although deployment or provider routing may differ. Do not describe HELIOS-205 as making every deployment-relevant field canonical without this qualification. HELIOS-265 tracks the multi-healthcheck revision-coverage half; provider-only revision coverage is unassigned and belongs in the HELIOS-294 Known Issues handoff rather than being attributed to HELIOS-265. The existing revision tests establish inclusion of the fields listed above, not these missing inputs. `ConfigRevision` also has no provider field, so changing only provider is not represented there either.
 
 **Impact on desired/observed tracking:** `ResourceState.DesiredRev` can therefore match the new desired revision even though provider routing or the effective healthcheck set differs. `ComputeConvergence` does not independently compare those missing revision inputs, so a resource can be reported converged from recorded state while its provider/healthchecks differ from the desired definition. A provider observation may still confirm existence and health; that evidence does not close this revision-coverage gap. The safe reading is therefore "converged according to the recorded revision and observation", not "every deployment-relevant field matches".
 
@@ -254,7 +257,7 @@ Tests that establish important invariants:
 - `pkg/model/compute/node_test.go`: `TestNewNodeDefaults`, `TestNode_EffectiveType_DefaultsToContainer`, `TestResourceType_IsStartable`, `TestResourceType_LifecycleCategory`, `TestValidTransitions_FullLifecycle`, `TestValidTransitions_CreateOnlyLifecycle`, `TestIsValidTransition_ErrorRecovery`, `TestNode_JSONRoundTrip`.
 - `pkg/model/operation_test.go`: `TestOperation_ValidTransitions`, `TestOperation_InvalidTransitions`, `TestOperation_Timestamps`, `TestOpStatus_IsTerminal`, `TestOpStatus_IsRetryable`, task transition tests, and clone tests.
 - `pkg/model/state_test.go`: `TestMigrateStateContextStopsBeforeWritesWhenCancelled`, `TestMigrateStateContextDoesNotRemoveSourceAfterCancelledWrite`, `TestMigrateStateContextRemovesSourceAfterSuccessfulWrite`, `TestMigrateStateUsesDestinationContextStore`; `pkg/model/errors/errors_test.go` covers `InvalidNodeStatus` formatting and the unused `BaseError` helper.
-- `pkg/infra/planner.go` uses the per-resource revision and unknown-observation safeguard; `pkg/infra/observer.go` turns observation failures into `unknown` and `pkg/infra/observer_test.go` covers `TestObserver_ProviderError_RecordsUnknown` and `TestObserver_Timeout`. `pkg/infra/planner_test.go` covers the `InfraOpUnknown` branch, `pkg/infra/operation_executor_test.go` covers failed/interrupted operation recording and resume behavior, `pkg/infra/recovery_test.go` covers `TestRecovery_UncertainTaskNeedsIntervention` and failed-operation resume, and `pkg/infra/operation_executor.go` / `pkg/infra/recovery.go` own those runtime paths. `pkg/controller/compute/compute.go` enforces legacy node action/status guardrails; `pkg/service/leader/leader.go` invokes `ComputeConvergence`.
+- `pkg/infra/planner.go` uses the per-resource revision and unknown-observation safeguard; `pkg/infra/observer.go` turns observation failures into `unknown` and `pkg/infra/observer_test.go` covers `TestObserver_ProviderError_RecordsUnknown` and `TestObserver_Timeout`. `pkg/infra/planner_test.go` covers the `InfraOpUnknown` branch, `pkg/infra/operation_executor_test.go` covers failed/interrupted operation recording and resume behavior, `pkg/infra/recovery_test.go` covers `TestRecovery_UncertainTaskNeedsIntervention` and failed-operation resume, and `pkg/infra/operation_executor.go` / `pkg/infra/recovery.go` own those runtime paths. `pkg/provider/docker/provider.go` independently builds the translated node and `pkg/provider/docker/provider_test.go` covers `TestProviderTranslatePreservesServiceSpec`; `pkg/infra/executor.go` applies the executor's own `mergeDesiredService` alignment copy. These parallel conversion paths, rather than a single shared production conversion, keep runtime input aligned with the canonical revision input. `pkg/controller/compute/compute.go` enforces legacy node action/status guardrails; `pkg/service/leader/leader.go` invokes `ComputeConvergence`.
 
 Verification on 2026-12-22: `go test ./pkg/model/...` passed (`pkg/model`, `pkg/model/compute`, `pkg/model/errors`, `pkg/model/eval`, and `pkg/model/graph`).
 
@@ -275,6 +278,6 @@ The following canonical notes are not present in this HELIOS-270-based branch, s
 | Convergence request/response wire messages | **API and Messaging** — HELIOS-288 | Link the leader convergence boundary only. |
 | Consul key layout, CAS, retention | **Consul KV** — HELIOS-287 | Link the store-contract section. |
 | HCL schema and evaluation | **HCL Schema** — HELIOS-273; **Configuration and HCL Evaluation** — HELIOS-274 | Link the `HCluster` input boundary. |
-| Consolidated source defects | **Known Issues** — HELIOS-294; existing `docs/known-issues.md` | Carry the provider/multi-healthcheck revision discrepancy into the revalidated index and keep HELIOS-265 linkage. |
+| Consolidated source defects | **Known Issues** — HELIOS-294; existing `docs/known-issues.md` | Carry both revision-coverage edges into the revalidated index: keep multi-healthcheck coverage linked to HELIOS-265, and mark provider-only revision coverage as unassigned unless a new tracker is created. |
 
 Legacy sources mined for this note were `docs/model.md` and `docs/architecture-baseline.md`. Current-state claims above were re-checked against the source and tests listed here; stale legacy statements were not treated as authoritative.
