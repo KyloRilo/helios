@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"strings"
 	"sync"
 
 	"github.com/KyloRilo/helios/pkg/model"
@@ -147,7 +148,11 @@ type OperationFSM struct {
 	operations     map[string]*model.Operation     // keyed by operation ID
 	activeOps      map[string]*ActiveOp            // keyed by cluster name
 	activeLeases   map[string]OperationLeaseResult // keyed by cluster name
-	idempotencyIdx map[string]string               // idempotency key → operation ID
+	idempotencyIdx map[string]string               // cluster + "\x00" + idempotency key → operation ID
+}
+
+func idempotencyIndexKey(clusterName, key string) string {
+	return clusterName + "\x00" + key
 }
 
 func NewOperationFSM() *OperationFSM {
@@ -206,7 +211,7 @@ func (f *OperationFSM) applySubmitOperation(data json.RawMessage) interface{} {
 		return fmt.Errorf("submit_operation: %w", err)
 	}
 	if op.IdempotencyKey != "" {
-		if existingID, ok := f.idempotencyIdx[op.IdempotencyKey]; ok {
+		if existingID, ok := f.idempotencyIdx[idempotencyIndexKey(op.ClusterName, op.IdempotencyKey)]; ok {
 			existing := f.operations[existingID]
 			if existing != nil {
 				if existing.PayloadFingerprint() != op.PayloadFingerprint() {
@@ -236,7 +241,7 @@ func (f *OperationFSM) applySubmitOperation(data json.RawMessage) interface{} {
 	clone := op.Clone()
 	f.operations[clone.ID] = clone
 	if clone.IdempotencyKey != "" {
-		f.idempotencyIdx[clone.IdempotencyKey] = clone.ID
+		f.idempotencyIdx[idempotencyIndexKey(clone.ClusterName, clone.IdempotencyKey)] = clone.ID
 	}
 	lease := OperationLeaseResult{
 		OperationID:  clone.ID,
@@ -404,7 +409,7 @@ func (f *OperationFSM) applyCreateOperation(data json.RawMessage) interface{} {
 	}
 
 	if op.IdempotencyKey != "" {
-		if existingID, ok := f.idempotencyIdx[op.IdempotencyKey]; ok {
+		if existingID, ok := f.idempotencyIdx[idempotencyIndexKey(op.ClusterName, op.IdempotencyKey)]; ok {
 			existing := f.operations[existingID]
 			if existing != nil {
 				if existing.PayloadFingerprint() != op.PayloadFingerprint() {
@@ -420,7 +425,7 @@ func (f *OperationFSM) applyCreateOperation(data json.RawMessage) interface{} {
 	}
 
 	if op.IdempotencyKey != "" {
-		f.idempotencyIdx[op.IdempotencyKey] = op.ID
+		f.idempotencyIdx[idempotencyIndexKey(op.ClusterName, op.IdempotencyKey)] = op.ID
 	}
 
 	clone := op.Clone()
@@ -593,10 +598,11 @@ func (f *OperationFSM) Restore(r io.ReadCloser) error {
 		}
 		operations[op.ID] = op.Clone()
 		if op.IdempotencyKey != "" {
-			if existingID, exists := idempotencyIdx[op.IdempotencyKey]; exists && existingID != op.ID {
-				return fmt.Errorf("OperationFSM.Restore: idempotency key %q maps to both %q and %q", op.IdempotencyKey, existingID, op.ID)
+			indexKey := idempotencyIndexKey(op.ClusterName, op.IdempotencyKey)
+			if existingID, exists := idempotencyIdx[indexKey]; exists && existingID != op.ID {
+				return fmt.Errorf("OperationFSM.Restore: idempotency key %q in cluster %q maps to both %q and %q", op.IdempotencyKey, op.ClusterName, existingID, op.ID)
 			}
-			idempotencyIdx[op.IdempotencyKey] = op.ID
+			idempotencyIdx[indexKey] = op.ID
 		}
 	}
 
@@ -748,10 +754,38 @@ func (f *OperationFSM) GetOperation(id string) *model.Operation {
 	return op.Clone()
 }
 
+// GetOperationByIdempotencyKey returns the operation for key only when it is
+// unambiguous across clusters. It returns nil when multiple clusters use key.
+//
+// Deprecated: use GetOperationByClusterIdempotencyKey.
 func (f *OperationFSM) GetOperationByIdempotencyKey(key string) *model.Operation {
 	f.mtx.RLock()
 	defer f.mtx.RUnlock()
-	opID, ok := f.idempotencyIdx[key]
+	var match *model.Operation
+	for indexKey, opID := range f.idempotencyIdx {
+		_, indexedKey, ok := strings.Cut(indexKey, "\x00")
+		if !ok || indexedKey != key {
+			continue
+		}
+		op := f.operations[opID]
+		if op == nil {
+			continue
+		}
+		if match != nil && match.ID != op.ID {
+			return nil
+		}
+		match = op
+	}
+	if match == nil {
+		return nil
+	}
+	return match.Clone()
+}
+
+func (f *OperationFSM) GetOperationByClusterIdempotencyKey(clusterName, key string) *model.Operation {
+	f.mtx.RLock()
+	defer f.mtx.RUnlock()
+	opID, ok := f.idempotencyIdx[idempotencyIndexKey(clusterName, key)]
 	if !ok {
 		return nil
 	}

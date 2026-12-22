@@ -540,6 +540,27 @@ func TestFSM_GetOperationByIdempotencyKey(t *testing.T) {
 	}
 }
 
+func TestFSM_GetOperationByIdempotencyKey_RejectsAmbiguousClusterKey(t *testing.T) {
+	fsm := NewOperationFSM()
+	prod := model.NewOperationWithKey("prod", model.OpTypeApply, "rev1", "shared-key")
+	staging := model.NewOperationWithKey("staging", model.OpTypeApply, "rev1", "shared-key")
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *prod}))
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *staging}))
+	if prod.ID == staging.ID {
+		t.Fatalf("test operations must have distinct IDs: %s", prod.ID)
+	}
+
+	if got := fsm.GetOperationByIdempotencyKey("shared-key"); got != nil {
+		t.Fatalf("key-only lookup across clusters = %#v, want nil", got)
+	}
+	if got := fsm.GetOperationByClusterIdempotencyKey("prod", "shared-key"); got == nil || got.ID != prod.ID {
+		t.Fatalf("prod cluster-scoped lookup = %#v, want %s", got, prod.ID)
+	}
+	if got := fsm.GetOperationByClusterIdempotencyKey("staging", "shared-key"); got == nil || got.ID != staging.ID {
+		t.Fatalf("staging cluster-scoped lookup = %#v, want %s", got, staging.ID)
+	}
+}
+
 func TestFSM_IdempotencyIndex_SurvivesSnapshotRestore(t *testing.T) {
 	fsm := NewOperationFSM()
 	op := model.NewOperation("prod", model.OpTypeApply, "rev1")

@@ -272,8 +272,8 @@ Per-cluster operation serialization and fencing tokens are enforced in the Raft 
 
 Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 - `NewOperation` derives a deterministic `IdempotencyKey` from (clusterName, opType, revision).
-- The FSM maintains an in-memory idempotency index rebuilt from operations on snapshot restore.
-- Duplicate submissions (same key, same payload) return the existing operation. Same key with different payload returns a conflict error.
+- The FSM maintains an in-memory idempotency index keyed by `(cluster name, idempotency key)` and rebuilt from operations on snapshot restore, so caller-supplied keys are independent across clusters.
+- Duplicate submissions (same cluster, key, and payload) return the existing operation. Same cluster/key with different payload returns a conflict error.
 - Duplicate terminal status updates on operations and tasks are no-ops.
 
 **Remaining gaps:**
