@@ -236,7 +236,7 @@ func sanitizeBuildURL(rawURL string) string {
 		return rawURL + fragment
 	}
 
-	query := rawURL[queryStart+1:]
+	query, trailing := splitRedactedBuildargsDiagnostic(rawURL[queryStart+1:])
 	parts := strings.Split(query, "&")
 	kept := make([]string, 0, len(parts))
 	found := false
@@ -261,11 +261,42 @@ func sanitizeBuildURL(rawURL string) string {
 		safeURL.WriteByte('?')
 		safeURL.WriteString(strings.Join(kept, "&"))
 	}
+	safeURL.WriteString(trailing)
 	return safeURL.String()
+}
+
+// splitRedactedBuildargsDiagnostic preserves wrapper text after an unquoted
+// URL only when the buildargs value has already been fully replaced. Otherwise
+// an ambiguous ": " could be part of an unredacted secret.
+func splitRedactedBuildargsDiagnostic(query string) (string, string) {
+	parts := strings.Split(query, "&")
+	for index, part := range parts {
+		key, value, found := strings.Cut(part, "=")
+		if !found || !strings.EqualFold(key, "buildargs") || !strings.HasPrefix(value, "[redacted]") {
+			continue
+		}
+		rest := value[len("[redacted]"):]
+		if !strings.HasPrefix(rest, ": ") {
+			continue
+		}
+
+		prefix := append([]string{}, parts[:index]...)
+		prefix = append(prefix, part[:len(part)-len(value)]+"[redacted]")
+		suffix := rest
+		if index+1 < len(parts) {
+			suffix += "&" + strings.Join(parts[index+1:], "&")
+		}
+		return strings.Join(prefix, "&"), suffix
+	}
+	return query, ""
 }
 
 func redactBuildErrorText(message string, buildArgs map[string]string) string {
 	values := buildArgRedactionCandidates(buildArgs)
+
+	// Replace complete secret values before looking for the daemon marker so a
+	// marker embedded in a secret cannot be mistaken for the real boundary.
+	message = replaceRedactionValues(message, values)
 
 	const daemonMarker = "error response from daemon:"
 	if index := indexASCIIFold(message, daemonMarker); index >= 0 {
@@ -277,14 +308,17 @@ func redactBuildErrorText(message string, buildArgs map[string]string) string {
 	return redactBuildErrorSegment(message, values)
 }
 
+func replaceRedactionValues(message string, values []string) string {
+	for _, value := range values {
+		message = strings.ReplaceAll(message, value, "[redacted]")
+	}
+	return message
+}
+
 func redactBuildErrorSegment(message string, values []string) string {
-	for _, value := range values {
-		message = strings.ReplaceAll(message, value, "[redacted]")
-	}
+	message = replaceRedactionValues(message, values)
 	message = sanitizeURLsInText(message)
-	for _, value := range values {
-		message = strings.ReplaceAll(message, value, "[redacted]")
-	}
+	message = replaceRedactionValues(message, values)
 	if index := indexASCIIFold(message, "buildargs="); index >= 0 {
 		message = message[:index+len("buildargs=")] + "[redacted]"
 	}
@@ -292,17 +326,46 @@ func redactBuildErrorSegment(message string, values []string) string {
 }
 
 func redactDaemonErrorBody(body string, values []string) string {
-	for _, value := range values {
-		body = strings.ReplaceAll(body, value, "[redacted]")
-	}
+	body = replaceRedactionValues(body, values)
 	body = sanitizeURLsInText(body)
-	for _, value := range values {
-		body = strings.ReplaceAll(body, value, "[redacted]")
-	}
+	body = replaceRedactionValues(body, values)
+
 	if index := indexASCIIFold(body, "buildargs="); index >= 0 {
-		body = body[:index] + "[redacted]"
+		if prefix := body[:index]; !hasEncodedOrStructuredPayload(prefix) {
+			return prefix + "[redacted]"
+		}
+		return redactWholeDaemonBody(body)
+	}
+	if len(values) > 0 && hasEncodedOrStructuredPayload(body) {
+		return redactWholeDaemonBody(body)
 	}
 	return body
+}
+
+func redactWholeDaemonBody(body string) string {
+	if strings.TrimSpace(body) == "" {
+		return body
+	}
+	trimmed := strings.TrimLeft(body, " \t\r\n")
+	return body[:len(body)-len(trimmed)] + "[redacted]"
+}
+
+func hasEncodedOrStructuredPayload(value string) bool {
+	for index := 0; index < len(value); index++ {
+		switch value[index] {
+		case '{', '}', '[', ']', '\\', '"':
+			return true
+		case '%':
+			if index+2 < len(value) && isHexDigit(value[index+1]) && isHexDigit(value[index+2]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHexDigit(value byte) bool {
+	return value >= '0' && value <= '9' || value >= 'a' && value <= 'f' || value >= 'A' && value <= 'F'
 }
 
 func buildArgRedactionCandidates(buildArgs map[string]string) []string {
@@ -350,7 +413,14 @@ func sanitizeURLsInText(message string) string {
 		}
 
 		end := start
+		quote := byte(0)
+		if start > 0 && (message[start-1] == '"' || message[start-1] == '\'') {
+			quote = message[start-1]
+		}
 		for end < len(message) && message[end] != '\r' && message[end] != '\n' {
+			if quote != 0 && message[end] == quote {
+				break
+			}
 			end++
 		}
 		safeURL := sanitizeBuildURL(message[start:end])

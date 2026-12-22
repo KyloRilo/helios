@@ -201,6 +201,50 @@ func TestBuildImageWithClientErrorDoesNotLeakBuildArgs(t *testing.T) {
 	}
 }
 
+func TestBuildImageWithClientTransportErrorWithDaemonMarkerDoesNotLeak(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		secret string
+	}{
+		{name: "daemon marker", secret: "prefix Error response from daemon: SECRET_SUFFIX"},
+		{name: "buildargs and daemon markers", secret: "buildargs=prefix Error response from daemon: SECRET_SUFFIX"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := &recordingImageBuilder{err: fmt.Errorf("proxy failed: %s", tc.secret)}
+			n := compute.NewNode(
+				compute.WithName("app"),
+				compute.WithContext(&compute.Context{
+					Path:   dir,
+					File:   "Dockerfile",
+					Args:   map[string]string{"API_TOKEN": tc.secret},
+					Target: "runtime",
+				}),
+			)
+
+			err := buildImageWithClient(t.Context(), builder, n)
+			if err == nil {
+				t.Fatal("expected build error")
+			}
+			message := err.Error()
+			for _, leaked := range []string{tc.secret, "SECRET_SUFFIX"} {
+				if strings.Contains(message, leaked) {
+					t.Fatalf("transport error leaked %q: %q", leaked, message)
+				}
+			}
+			for _, want := range []string{"build image for app", "proxy failed:", "[redacted]"} {
+				if !strings.Contains(message, want) {
+					t.Fatalf("transport error lost %q context: %q", want, message)
+				}
+			}
+		})
+	}
+}
+
 func TestBuildImageWithClientHTTPErrorDoesNotLeakEncodedBuildArgs(t *testing.T) {
 	err := buildImageHTTPError(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -247,6 +291,39 @@ func TestBuildImageWithClientHTTPErrorBodyDoesNotLeakBuildArgs(t *testing.T) {
 			contentType: "text/plain",
 			body: func(buildargs string) string {
 				return "buildargs=" + url.QueryEscape(buildargs)
+			},
+		},
+		{
+			name:        "nested JSON escaped in plain body",
+			contentType: "text/plain",
+			body: func(buildargs string) string {
+				inner, _ := json.Marshal(map[string]string{"buildargs": buildargs})
+				outer, _ := json.Marshal(map[string]string{"message": string(inner)})
+				return string(outer)
+			},
+		},
+		{
+			name:        "nested JSON escaped in JSON body",
+			contentType: "application/json",
+			body: func(buildargs string) string {
+				inner, _ := json.Marshal(map[string]string{"buildargs": buildargs})
+				outer, _ := json.Marshal(map[string]string{"message": string(inner)})
+				return string(outer)
+			},
+		},
+		{
+			name:        "marker-less URL-encoded JSON in plain body",
+			contentType: "text/plain",
+			body: func(buildargs string) string {
+				return url.QueryEscape(buildargs)
+			},
+		},
+		{
+			name:        "marker-less URL-encoded JSON in JSON body",
+			contentType: "application/json",
+			body: func(buildargs string) string {
+				encoded, _ := json.Marshal(map[string]string{"message": url.QueryEscape(buildargs)})
+				return string(encoded)
 			},
 		},
 	}
@@ -435,6 +512,20 @@ func TestSanitizeImageBuildErrorCases(t *testing.T) {
 			wantContext: []string{"Post", "http://docker.example/v1.51/build?target=runtime", "connection refused"},
 		},
 		{
+			name:        "URL query with buildargs as only parameter",
+			message:     `Post "http://docker.example/v1.51/build?buildargs=prefix,SECRET_SUFFIX": connection refused`,
+			args:        map[string]string{"API_TOKEN": "prefix,SECRET_SUFFIX"},
+			leaked:      []string{"SECRET_SUFFIX", "prefix,SECRET_SUFFIX", "buildargs="},
+			wantContext: []string{"Post", `"http://docker.example/v1.51/build": connection refused`},
+		},
+		{
+			name:        "URL query with buildargs as last parameter",
+			message:     `Post "http://docker.example/v1.51/build?target=runtime&buildargs=prefix,SECRET_SUFFIX": connection refused`,
+			args:        map[string]string{"API_TOKEN": "prefix,SECRET_SUFFIX"},
+			leaked:      []string{"SECRET_SUFFIX", "prefix,SECRET_SUFFIX", "buildargs="},
+			wantContext: []string{"Post", `"http://docker.example/v1.51/build?target=runtime": connection refused`},
+		},
+		{
 			name:        "build arg key word in unrelated message",
 			message:     `image pull failed: manifest unknown`,
 			args:        map[string]string{"pull": "latest"},
@@ -454,6 +545,20 @@ func TestSanitizeImageBuildErrorCases(t *testing.T) {
 			args:        map[string]string{"API_TOKEN": secret},
 			leaked:      []string{secret, jsonEscape(t, secret)},
 			wantContext: []string{"request", "Error response from daemon:", "details"},
+		},
+		{
+			name:        "daemon marker inside build argument",
+			message:     `Error response from daemon: buildargs={"API_TOKEN":"prefix Error response from daemon: SECRET_SUFFIX"}`,
+			args:        map[string]string{"API_TOKEN": "prefix Error response from daemon: SECRET_SUFFIX"},
+			leaked:      []string{"prefix Error response from daemon: SECRET_SUFFIX", "SECRET_SUFFIX"},
+			wantContext: []string{"Error response from daemon:", "[redacted]"},
+		},
+		{
+			name:        "daemon marker and buildargs marker inside build argument",
+			message:     `Error response from daemon: buildargs={"API_TOKEN":"buildargs=prefix Error response from daemon: SECRET_SUFFIX"}`,
+			args:        map[string]string{"API_TOKEN": "buildargs=prefix Error response from daemon: SECRET_SUFFIX"},
+			leaked:      []string{"buildargs=prefix Error response from daemon: SECRET_SUFFIX", "SECRET_SUFFIX", "prefix"},
+			wantContext: []string{"Error response from daemon:", "[redacted]"},
 		},
 	}
 
