@@ -3,6 +3,7 @@ package infra
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -333,5 +334,212 @@ func TestInfraGraph_BuildIsDeterministic(t *testing.T) {
 		if first.RenderDOT() != next.RenderDOT() {
 			t.Fatalf("DOT render not deterministic:\n%s\n%s", first.RenderDOT(), next.RenderDOT())
 		}
+	}
+}
+
+func TestFlatten_DeepCopiesArbitraryNestedPropertyShapes(t *testing.T) {
+	shared := NewConstruct("shared")
+	shared.AddResource(compute.NewNode(
+		compute.WithName("worker"),
+		compute.WithResourceType(compute.ResContainer),
+		compute.WithProperties(map[string]any{
+			"quad": [4]any{
+				map[string]any{"nested": "original"},
+				[]map[string]string{{"typed": "original"}},
+				map[string][]string{"items": {"first"}},
+				[2]any{map[string]any{"deep": "original"}, "leaf"},
+			},
+			"typed_maps":         []map[string]string{{"key": "original"}},
+			"typed_nested_maps":  map[string]map[string]string{"outer": {"key": "original"}},
+			"typed_map_slices":   map[string][]map[string]string{"outer": {{"key": "original"}}},
+			"nested_typed_slice": [][]string{{"original"}},
+		}),
+	))
+
+	nodes, err := FlattenWithError(shared, NewScope("prod"))
+	if err != nil {
+		t.Fatalf("flatten: %v", err)
+	}
+	properties := nodes[0].Properties
+
+	properties["quad"].([4]any)[0].(map[string]any)["nested"] = "changed"
+	properties["quad"].([4]any)[1].([]map[string]string)[0]["typed"] = "changed"
+	properties["quad"].([4]any)[2].(map[string][]string)["items"][0] = "changed"
+	properties["quad"].([4]any)[3].([2]any)[0].(map[string]any)["deep"] = "changed"
+	properties["typed_maps"].([]map[string]string)[0]["key"] = "changed"
+	properties["typed_nested_maps"].(map[string]map[string]string)["outer"]["key"] = "changed"
+	properties["typed_map_slices"].(map[string][]map[string]string)["outer"][0]["key"] = "changed"
+	properties["nested_typed_slice"].([][]string)[0][0] = "changed"
+
+	original := shared.Resources()[0].Properties
+	if got := original["quad"].([4]any)[0].(map[string]any)["nested"]; got != "original" {
+		t.Fatalf("shared quad map mutated: %v", got)
+	}
+	if got := original["quad"].([4]any)[1].([]map[string]string)[0]["typed"]; got != "original" {
+		t.Fatalf("shared quad typed slice mutated: %v", got)
+	}
+	if got := original["quad"].([4]any)[2].(map[string][]string)["items"][0]; got != "first" {
+		t.Fatalf("shared quad map slice mutated: %v", got)
+	}
+	if got := original["quad"].([4]any)[3].([2]any)[0].(map[string]any)["deep"]; got != "original" {
+		t.Fatalf("shared nested array mutated: %v", got)
+	}
+	if got := original["typed_maps"].([]map[string]string)[0]["key"]; got != "original" {
+		t.Fatalf("shared typed map slice mutated: %v", got)
+	}
+	if got := original["typed_nested_maps"].(map[string]map[string]string)["outer"]["key"]; got != "original" {
+		t.Fatalf("shared typed nested map mutated: %v", got)
+	}
+	if got := original["typed_map_slices"].(map[string][]map[string]string)["outer"][0]["key"]; got != "original" {
+		t.Fatalf("shared typed map slice value mutated: %v", got)
+	}
+	if got := original["nested_typed_slice"].([][]string)[0][0]; got != "original" {
+		t.Fatalf("shared nested typed slice mutated: %v", got)
+	}
+}
+
+func TestFlatten_PreservesResourceRefPropertyShapes(t *testing.T) {
+	ref := ResourceRef{ResourceName: "vpc", OutputKey: "id", Ref: true}
+	c := NewConstruct("network")
+	c.AddResource(compute.NewNode(
+		compute.WithName("subnet"),
+		compute.WithProperties(map[string]any{
+			"direct": ref,
+			"refs":   []ResourceRef{ref},
+			"decoded": map[string]any{
+				"_ref":          true,
+				"resource_name": "vpc",
+				"output_key":    "id",
+			},
+			"nested": [4]any{ref, []ResourceRef{ref}},
+		}),
+	))
+
+	nodes, err := FlattenWithError(c, NewScope("prod"))
+	if err != nil {
+		t.Fatalf("flatten: %v", err)
+	}
+	properties := nodes[0].Properties
+
+	if got, ok := properties["direct"].(ResourceRef); !ok || got != ref {
+		t.Fatalf("direct ResourceRef changed: %#v", properties["direct"])
+	}
+	refs, ok := properties["refs"].([]ResourceRef)
+	if !ok || len(refs) != 1 || refs[0] != ref {
+		t.Fatalf("ResourceRef slice changed: %#v", properties["refs"])
+	}
+	decoded, ok := properties["decoded"].(map[string]any)
+	if !ok {
+		t.Fatalf("decoded ResourceRef map changed type: %T", properties["decoded"])
+	}
+	if restored, ok := IsResourceRef(decoded); !ok || restored != ref {
+		t.Fatalf("decoded ResourceRef marker not preserved: %#v", properties["decoded"])
+	}
+	nested := properties["nested"].([4]any)
+	if got, ok := nested[0].(ResourceRef); !ok || got != ref {
+		t.Fatalf("nested ResourceRef changed: %#v", nested[0])
+	}
+	if got, ok := nested[1].([]ResourceRef); !ok || len(got) != 1 || got[0] != ref {
+		t.Fatalf("nested ResourceRef slice changed: %#v", nested[1])
+	}
+}
+
+func TestFlatten_UnsupportedPropertyShapeReturnsError(t *testing.T) {
+	c := &testConstruct{name: "bad", resources: []*compute.Node{
+		compute.NewNode(
+			compute.WithName("worker"),
+			compute.WithProperties(map[string]any{
+				"payload": [4]any{1, 2, 3, func() {}},
+			}),
+		),
+	}}
+
+	nodes, err := FlattenWithError(c, NewScope("prod"))
+	if err == nil {
+		t.Fatal("expected unsupported property shape to return an error")
+	}
+	if !strings.Contains(err.Error(), "unsupported property") {
+		t.Fatalf("expected unsupported property error, got %v", err)
+	}
+	if nodes != nil {
+		t.Fatalf("expected no nodes, got %v", nodes)
+	}
+}
+
+func TestTypedNilConstructsReturnErrors(t *testing.T) {
+	var typedNil *BaseConstruct
+
+	t.Run("flatten", func(t *testing.T) {
+		nodes, err := FlattenWithError(typedNil, NewScope("prod"))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "nil construct") {
+			t.Fatalf("expected nil construct error, got %v", err)
+		}
+		if nodes != nil {
+			t.Fatalf("expected no nodes, got %v", nodes)
+		}
+		if got := Flatten(typedNil, NewScope("prod")); got != nil {
+			t.Fatalf("Flatten should return nil for typed-nil construct, got %v", got)
+		}
+	})
+
+	t.Run("validate", func(t *testing.T) {
+		if err := ValidateConstruct(typedNil, NewScope("prod")); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("cluster add", func(t *testing.T) {
+		cluster := NewCluster("prod")
+		cluster.Add(typedNil)
+		if _, err := cluster.Synthesize(); err == nil {
+			t.Fatal("expected error")
+		} else if !strings.Contains(err.Error(), "nil construct") {
+			t.Fatalf("expected nil construct error, got %v", err)
+		}
+	})
+
+	t.Run("add child", func(t *testing.T) {
+		if err := NewConstruct("parent").AddChild(typedNil); err == nil {
+			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("child list", func(t *testing.T) {
+		parent := &testConstruct{name: "parent", children: []Construct{typedNil}}
+		if err := ValidateConstruct(parent, NewScope("prod")); err == nil {
+			t.Fatal("expected validate error")
+		} else if !strings.Contains(err.Error(), "nil child") {
+			t.Fatalf("expected nil child error, got %v", err)
+		}
+		nodes, err := FlattenWithError(parent, NewScope("prod"))
+		if err == nil {
+			t.Fatal("expected flatten error")
+		}
+		if !strings.Contains(err.Error(), "nil child") {
+			t.Fatalf("expected nil child error, got %v", err)
+		}
+		if nodes != nil {
+			t.Fatalf("expected no nodes, got %v", nodes)
+		}
+	})
+
+	t.Run("collect outputs", func(t *testing.T) {
+		if got := CollectOutputs(typedNil, NewScope("prod")); got != nil {
+			t.Fatalf("expected nil outputs, got %v", got)
+		}
+		parent := &testConstruct{name: "parent", children: []Construct{typedNil}}
+		if got := CollectOutputs(parent, NewScope("prod")); len(got) != 0 {
+			t.Fatalf("expected no outputs, got %v", got)
+		}
+	})
+}
+
+func TestCloneNodePropertyValue_UnsupportedShapeIsObservable(t *testing.T) {
+	value := func() {}
+	if got := cloneNodePropertyValue(value); !reflect.ValueOf(got).IsValid() {
+		t.Fatal("expected unsupported value to be returned for compatibility callers")
 	}
 }

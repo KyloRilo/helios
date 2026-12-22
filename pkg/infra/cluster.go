@@ -45,7 +45,7 @@ func (c *ClusterConstruct) WithRegistry(r *Registry) *ClusterConstruct {
 
 func (c *ClusterConstruct) Add(constructs ...Construct) *ClusterConstruct {
 	for _, construct := range constructs {
-		if construct == nil {
+		if isNilConstruct(construct) {
 			c.errors = append(c.errors, fmt.Errorf("cannot add a nil construct to cluster %q", c.name))
 			continue
 		}

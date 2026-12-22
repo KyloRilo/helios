@@ -250,7 +250,7 @@ A `ComputeConstruct` might produce:
 Node{ResourceType: "ec2_instance", Name: "worker-1", Properties: {instance_type: "t3.large"}, DependsOn: ["public-a", "web-sg"]}
 ```
 
-Constructs compose: a `ClusterConstruct` contains a `NetworkConstruct` and a `ComputeConstruct`, and flattens their resources into a single dependency graph. `Flatten` clones each resource before applying scope, so reusing a construct in multiple clusters never mutates shared nodes; `FlattenWithError` additionally reports nil constructs/resources/children as errors.
+Constructs compose: a `ClusterConstruct` contains a `NetworkConstruct` and a `ComputeConstruct`, and flattens their resources into a single dependency graph. `Flatten` clones each resource before applying scope, so reusing a construct in multiple clusters never mutates shared nodes. Property cloning recurses through arbitrary nested maps, slices, arrays, and typed variants while preserving `ResourceRef` markers; unsupported property shapes return an error from `FlattenWithError` rather than silently sharing mutable state. `FlattenWithError`, `ValidateConstruct`, `ClusterConstruct.Add`, `BaseConstruct.AddChild`, and `CollectOutputs` also report nil and typed-nil constructs/children as errors.
 
 **Key constraint:** Constructs never import provider packages. They produce `compute.Node` values with `ResourceType` and `Properties`. The provider translates these into real API calls.
 
