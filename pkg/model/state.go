@@ -94,10 +94,6 @@ func MigrateStateContext(ctx context.Context, clusterName string, src, dst State
 	return nil
 }
 
-// DefaultDesiredStateRetention is the number of desired-state revision
-// snapshots to retain per cluster. Older snapshots are eligible for pruning.
-const DefaultDesiredStateRetention = 10
-
 type DesiredStateStore interface {
 	SaveDesiredState(state *DesiredState) error
 	LoadDesiredState(clusterName string) (*DesiredState, error)

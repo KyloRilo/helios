@@ -210,6 +210,10 @@ func (c *ConsulStateStore) PruneDesiredStateRevisions(clusterName string, keep i
 	return c.store.PruneDesiredRevisions(clusterName, keep)
 }
 
+func (c *ConsulStateStore) PruneDesiredStateRevisionsWithPolicy(clusterName string, policy model.DesiredStateRetentionPolicy, protectedRevisions []string) (int, error) {
+	return c.store.PruneDesiredStateRevisionsWithPolicy(clusterName, policy, protectedRevisions)
+}
+
 func (c *ConsulStateStore) DeleteDesiredState(clusterName string) error {
 	return c.store.DeleteDesiredState(clusterName)
 }

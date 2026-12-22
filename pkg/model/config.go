@@ -215,7 +215,11 @@ type LeaderConfig struct {
 	VaultAddr    string            `hcl:"vault_addr,optional"`
 	VaultToken   string            `hcl:"vault_token,optional"`
 	ManifestPath string            `hcl:"manifest_path,optional"`
-	Healthchecks []Healthcheck     `hcl:"healthcheck,block"`
+
+	// DesiredStateRetention is the number of desired-state revision snapshots
+	// to keep after each successful write. Zero means the safe default (10).
+	DesiredStateRetention int           `hcl:"desired_state_retention,optional"`
+	Healthchecks          []Healthcheck `hcl:"healthcheck,block"`
 }
 
 func (cfg LeaderConfig) IsValid() (bool, error) {
@@ -228,7 +232,22 @@ func (cfg LeaderConfig) IsValid() (bool, error) {
 	if cfg.Port == 0 {
 		return false, fmt.Errorf("leader config: port is required")
 	}
+	if cfg.DesiredStateRetention < 0 {
+		return false, fmt.Errorf("leader config: desired_state_retention must be between %d and %d, got %d", MinDesiredStateRetention, MaxDesiredStateRetention, cfg.DesiredStateRetention)
+	}
+	if cfg.DesiredStateRetention > MaxDesiredStateRetention {
+		return false, fmt.Errorf("leader config: desired_state_retention must be between %d and %d, got %d", MinDesiredStateRetention, MaxDesiredStateRetention, cfg.DesiredStateRetention)
+	}
 	return true, nil
+}
+
+// DesiredStateRetentionPolicy resolves the optional HCL retention setting into
+// a validated policy. Unset (zero) uses DefaultDesiredStateRetention.
+func (cfg LeaderConfig) DesiredStateRetentionPolicy() (DesiredStateRetentionPolicy, error) {
+	if cfg.DesiredStateRetention == 0 {
+		return DefaultDesiredStateRetentionPolicy(), nil
+	}
+	return NewDesiredStateRetentionPolicy(cfg.DesiredStateRetention)
 }
 
 type WorkerConfig struct {

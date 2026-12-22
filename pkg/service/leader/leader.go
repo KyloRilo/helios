@@ -210,6 +210,28 @@ func (l *LeaderService) persistDesiredState(desired *model.DesiredState) error {
 	return store.SaveDesiredState(desired)
 }
 
+// persistDesiredStateWithRetention saves through the leader's selected store
+// and applies retention exactly once for a leader-only logical write.
+func (l *LeaderService) persistDesiredStateWithRetention(desired *model.DesiredState) error {
+	store := l.desiredStateStore()
+	if store == nil {
+		return nil
+	}
+	return l.persistDesiredStateToStoreWithRetention(store, desired)
+}
+
+// persistDesiredStateToStoreWithRetention is the leader-only save+prune
+// sequence used by bootstrap and no-change apply.
+func (l *LeaderService) persistDesiredStateToStoreWithRetention(store model.DesiredStateStore, desired *model.DesiredState) error {
+	if store == nil {
+		return nil
+	}
+	if err := store.SaveDesiredState(desired); err != nil {
+		return err
+	}
+	return l.core.PruneDesiredState(store, desired)
+}
+
 func (l *LeaderService) BootstrapRaft(peers []raft.Server) error {
 	if l.raft == nil {
 		return fmt.Errorf("raft not initialized")
@@ -267,6 +289,21 @@ func (l *LeaderService) handleClusterStatus() *pb.ClusterStatusResponse {
 			Status:    string(n.Status),
 			DependsOn: n.DependsOn,
 		})
+	}
+
+	status := l.core.RetentionStatusFor(l.desiredStateStore(), l.clusterName())
+	resp.DesiredRetention = &pb.DesiredStateRetentionStatus{
+		RetainedRevisions:    int32(status.RetainedRevisions),
+		ConfiguredRetention:  int32(status.ConfiguredRetention),
+		LastDeletedCount:     int32(status.LastPrunedRevisions),
+		PruneRunsTotal:       status.PruneRuns,
+		PruneFailuresTotal:   status.PruneFailures,
+		PrunedRevisionsTotal: status.PrunedRevisions,
+		LastPruneError:       status.LastPruneError,
+		StatusError:          status.StatusError,
+	}
+	if !status.LastPruneTime.IsZero() {
+		resp.DesiredRetention.LastPrunedUnix = status.LastPruneTime.Unix()
 	}
 	return resp
 }
@@ -499,13 +536,12 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("computing plan: %v", err)}
 	}
 
-	if err := l.persistDesiredState(desired); err != nil {
-		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
-	}
-
 	appliedRevision := desired.Revision
 	appliedDigest := snapshotDigestForResponse(msg.DesiredState)
 	if !plan.HasChanges() {
+		if err := l.persistDesiredStateWithRetention(desired); err != nil {
+			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
+		}
 		return &pb.OperationResponse{
 			Success:         true,
 			DesiredRevision: appliedRevision,
@@ -515,12 +551,6 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 
 	if err := l.ApplyPlan(l.ctx, plan, desired); err != nil {
 		return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("applying plan: %v", err)}
-	}
-
-	if store := l.desiredStateStore(); store != nil {
-		if _, err := store.PruneDesiredStateRevisions(desired.ClusterName, model.DefaultDesiredStateRetention); err != nil {
-			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("pruning desired state revisions: %v", err)}
-		}
 	}
 
 	return &pb.OperationResponse{
@@ -694,10 +724,11 @@ func GenServiceMap(l *LeaderService) func() []model.ActorService {
 }
 
 type LeaderArgs struct {
-	Conf     *model.LeaderConfig
-	CoreArgs core.CoreArgs
-	RaftCfg  *heliosRaft.RaftConfig
-	Stub     bool
+	Conf      *model.LeaderConfig
+	CoreArgs  core.CoreArgs
+	RaftCfg   *heliosRaft.RaftConfig
+	Stub      bool
+	Retention model.DesiredStateRetentionPolicy
 }
 
 type consulRegistrarAdapter struct {
@@ -771,7 +802,24 @@ func (a *consulHealthAdapter) ServiceHealth(serviceName string) ([]core.ServiceH
 }
 
 func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
-	cs := core.NewCoreService(ctx, args.CoreArgs)
+	policy := args.Retention
+	if args.Conf != nil {
+		configured, err := args.Conf.DesiredStateRetentionPolicy()
+		if err != nil {
+			return nil, fmt.Errorf("leader: retention config: %w", err)
+		}
+		if args.Conf.DesiredStateRetention != 0 {
+			policy = configured
+		}
+	}
+	if policy.Keep == 0 {
+		policy = model.DefaultDesiredStateRetentionPolicy()
+	}
+	coreArgs := args.CoreArgs
+	if coreArgs.DesiredStateRetention.Keep == 0 {
+		coreArgs.DesiredStateRetention = policy
+	}
+	cs := core.NewCoreService(ctx, coreArgs)
 
 	l := &LeaderService{
 		ActorService: model.NewBaseActorService("Leader"),
@@ -818,6 +866,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 
 	l.core.SetRegistrar(&consulRegistrarAdapter{ctrl: consulCtrl})
 	l.core.SetHealthQuerier(&consulHealthAdapter{ctrl: consulCtrl})
+	l.core.SetRetentionGuard(l.requireLeader)
 
 	if args.RaftCfg != nil {
 		raftSvc, err := heliosRaft.InitRaftService(*args.RaftCfg)
@@ -848,6 +897,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		return nil, fmt.Errorf("leader: actor cluster init: %w", err)
 	}
 	l.clusterCtrl = clusterCtrl
+	l.core.SetRetentionMetrics(infra.NewRetentionMetrics(clusterCtrl.MeterProvider()))
 
 	return l, nil
 }
@@ -878,12 +928,12 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	clstr := manifest.Clusters[0]
 	l.core.SetConfig(&clstr)
 
-	infra, workers, leaders := classifyServices(clstr.Services)
+	infraServices, workers, leaders := classifyServices(clstr.Services)
 	if len(leaders) == 0 {
 		return fmt.Errorf("bootstrap: no leader services found in manifest")
 	}
 	log.Printf("bootstrap: infra=%d, workers=%d, leaders=%d",
-		len(infra), len(workers), len(leaders))
+		len(infraServices), len(workers), len(leaders))
 
 	networkName := "helios-" + clstr.Name
 	if err := l.core.CreateNetwork(ctx, networkName); err != nil {
@@ -910,7 +960,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	var createdNodes []*compute.Node
 
 	// Phase 1: Create infra services (image-based — consul, vault, otel).
-	infraFiltered := filterDeps(infra)
+	infraFiltered := filterDeps(infraServices)
 	if len(infraFiltered) > 0 {
 		cg, err := buildServiceGraph(infraFiltered)
 		if err != nil {
@@ -943,7 +993,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	}
 
 	// Phase 2: Wait for consul, init consul controller, acquire bootstrap lock.
-	consulAddr := l.findConsulAddr(infra)
+	consulAddr := l.findConsulAddr(infraServices)
 	if consulAddr == "" {
 		return fmt.Errorf("bootstrap: no consul service found in manifest")
 	}
@@ -989,7 +1039,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	l.core.SetRegistrar(registrar)
 
 	for _, node := range createdNodes {
-		svc := findServiceByName(infra, node.Name)
+		svc := findServiceByName(infraServices, node.Name)
 		if svc == nil {
 			continue
 		}
@@ -1036,6 +1086,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("bootstrap: actor cluster: %w", err)
 	}
 	l.clusterCtrl = clusterCtrl
+	l.core.SetRetentionMetrics(infra.NewRetentionMetrics(clusterCtrl.MeterProvider()))
 	l.clusterCtrl.Start()
 	log.Printf("bootstrap: proto.actor cluster started")
 
@@ -1087,7 +1138,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	}
 
 	desired := model.NewDesiredState(clstr)
-	if err := consulStateStore.SaveDesiredState(desired); err != nil {
+	if err := l.persistDesiredStateToStoreWithRetention(consulStateStore, desired); err != nil {
 		return fmt.Errorf("bootstrap: save desired state: %w", err)
 	}
 	resourceState := l.core.ResourceState()

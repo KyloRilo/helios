@@ -46,7 +46,7 @@ Internally, infrastructure commands share a pipeline: `loadManifest` → `cluste
 
 `status` and `apply` communicate with the leader via Proto.Actor. The CLI joins the cluster as a read-only client using `ActorSysController.StartClient()` and sends protobuf messages via `cluster.Request()`.
 
-**`status`**: Connects to the cluster, sends `ClusterStatusRequest` to the `"Leader"` grain, prints the response table (node name, container ID, status).
+**`status`**: Connects to the cluster, sends `ClusterStatusRequest` to the `"Leader"` grain, prints the response table (node name, container ID, status), and, when the leader provides it, reports desired revision retention: live retained count, configured retention, prune runs/total deleted, and any last prune or status error. Older leaders that omit the nested retention status remain compatible and show no retention lines.
 
 **`convergence`**: Sends `ConvergenceRequest` to the leader grain. The leader reads desired state and resource state from Consul KV, runs `model.ComputeConvergence`, and returns the report. The CLI renders cluster-level status (converged/drifted/incomplete/unknown), resource summary counts, and a per-resource table with status, provider, health, provider ID, and flags (stale). Observations older than 5 minutes are flagged as stale. Gracefully handles missing desired state, missing resource state, and partial provider failures (unknown observations).
 
