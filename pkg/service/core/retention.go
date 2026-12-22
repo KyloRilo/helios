@@ -93,14 +93,14 @@ func (m *DesiredStateRetentionManager) Prune(store model.DesiredStateStore, clus
 		// production Consul store implements the policy-aware seam.
 		deleted, err = store.PruneDesiredStateRevisions(clusterName, m.policy.Keep)
 	}
-	if err != nil {
-		return deleted, m.record(clusterName, deleted, 0, err)
-	}
-
 	retained := 0
 	if revisions, listErr := store.ListDesiredStateRevisions(clusterName); listErr == nil {
 		retained = len(revisions)
 	}
+	if err != nil {
+		return deleted, m.record(clusterName, deleted, retained, err)
+	}
+
 	m.record(clusterName, deleted, retained, nil)
 	return deleted, nil
 }
@@ -110,13 +110,13 @@ func (m *DesiredStateRetentionManager) record(clusterName string, deleted, retai
 	m.status.ConfiguredRetention = m.policy.Keep
 	m.status.PruneRuns++
 	m.status.LastPruneTime = time.Now().UTC()
+	m.status.PrunedRevisions += int64(deleted)
+	m.status.LastPrunedRevisions = deleted
+	m.status.RetainedRevisions = retained
 	if err != nil {
 		m.status.PruneFailures++
 		m.status.LastPruneError = err.Error()
 	} else {
-		m.status.PrunedRevisions += int64(deleted)
-		m.status.LastPrunedRevisions = deleted
-		m.status.RetainedRevisions = retained
 		m.status.LastPruneError = ""
 	}
 	m.mu.Unlock()

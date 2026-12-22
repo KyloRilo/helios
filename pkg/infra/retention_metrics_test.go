@@ -24,7 +24,33 @@ func TestRetentionMetricsExportsPruneActivityAndFailures(t *testing.T) {
 	}
 
 	metrics.RecordPrune("prod", 2, 5, 10, false)
-	metrics.RecordPrune("prod", 0, 0, 10, true)
+	metrics.RecordPrune("prod", 0, 5, 10, true)
+
+	var resource metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &resource); err != nil {
+		t.Fatalf("collect metrics: %v", err)
+	}
+	got := collectRetentionMetrics(resource)
+	if got["helios.desired_state.revisions_pruned"] != 2 {
+		t.Fatalf("pruned metric = %v, want 2", got)
+	}
+	if got["helios.desired_state.prune_failures"] != 1 {
+		t.Fatalf("failure metric = %v, want 1", got)
+	}
+	if got["helios.desired_state.retained_revisions"] != 5 {
+		t.Fatalf("retained metric = %v, want 5", got)
+	}
+	if got["helios.desired_state.configured_retention"] != 10 {
+		t.Fatalf("configured metric = %v, want 10", got)
+	}
+}
+
+func TestRetentionMetricsFailureExportsPartialPruneAndGauges(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	metrics := NewRetentionMetrics(provider)
+
+	metrics.RecordPrune("prod", 2, 5, 10, true)
 
 	var resource metricdata.ResourceMetrics
 	if err := reader.Collect(context.Background(), &resource); err != nil {

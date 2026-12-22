@@ -181,6 +181,39 @@ func TestCorePruneDefaultProtectorDoesNotClaimDurableOperations(t *testing.T) {
 	}
 }
 
+func TestCorePrunePartialFailurePreservesDeletedAccounting(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{revisions: []string{"rev-current"}}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+
+	store.retentionErr = errors.New("injected prune failure")
+	store.retentionDeleted = 2
+	err := svc.PruneDesiredState(store, store.desired[0])
+	if err == nil {
+		t.Fatal("expected partial prune failure")
+	}
+
+	status := svc.RetentionStatus()
+	if status.PruneRuns != 2 || status.PruneFailures != 1 {
+		t.Fatalf("runs/failures = %d/%d, want 2/1", status.PruneRuns, status.PruneFailures)
+	}
+	if status.PrunedRevisions != 2 {
+		t.Fatalf("pruned revisions = %d, want 2", status.PrunedRevisions)
+	}
+	if status.LastPrunedRevisions != 2 {
+		t.Fatalf("last pruned revisions = %d, want 2", status.LastPrunedRevisions)
+	}
+	if status.RetainedRevisions != 1 {
+		t.Fatalf("retained revisions = %d, want 1", status.RetainedRevisions)
+	}
+	if status.LastPruneError == "" {
+		t.Fatal("last prune error is empty")
+	}
+}
+
 func TestCorePruneFailureUpdatesStatusAndSuccessClearsLastError(t *testing.T) {
 	tp := newTestProvider()
 	store := &recordingStateStore{}

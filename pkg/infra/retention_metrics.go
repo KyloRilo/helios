@@ -58,11 +58,8 @@ func (m *RetentionMetrics) RecordPrune(cluster string, pruned, retained, configu
 	}
 	ctx := context.Background()
 	attrs := metric.WithAttributes(attribute.String("cluster", cluster))
-	if failed {
-		if m.failures != nil {
-			m.failures.Add(ctx, 1, attrs)
-		}
-		return
+	if failed && m.failures != nil {
+		m.failures.Add(ctx, 1, attrs)
 	}
 	if m.pruned != nil {
 		m.pruned.Add(ctx, int64(pruned), attrs)

@@ -763,6 +763,8 @@ type recordingStateStore struct {
 	deleteErr        error
 	retentionErr     error
 	retentionDeleted int
+	revisions        []string
+	listErr          error
 	onSaveDesired    func()
 }
 
@@ -788,7 +790,13 @@ func (s *recordingStateStore) LoadDesiredStateByRevision(string, string) (*model
 }
 
 func (s *recordingStateStore) ListDesiredStateRevisions(string) ([]string, error) {
-	return nil, errors.New("not implemented")
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	if s.revisions == nil {
+		return nil, errors.New("not implemented")
+	}
+	return append([]string(nil), s.revisions...), nil
 }
 
 func (s *recordingStateStore) PruneDesiredStateRevisions(string, int) (int, error) {
