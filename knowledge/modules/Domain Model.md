@@ -109,7 +109,7 @@ The two revision functions answer different questions. `ConfigRevision(HCluster)
 
 `DesiredState` also has store contracts (`DesiredStateStore`) for current and revision-addressed snapshots. Their actual key layout, CAS behavior, and retention rules are not owned here; see the future **Consul KV** (HELIOS-287) and **State Ownership and Consistency** (HELIOS-277) notes. Literal environment values, including any unresolved secret reference strings, are currently serialized as desired state; secret values should not be interpreted as resolved secrets. The existing test `TestDesiredState_SecretValuesNotInSerialization` establishes only that a `vault:...` reference is preserved as-is, not that literal secrets are removed. HELIOS-223 owns removal of secret material from durable state and diagnostics.
 
-**Security warning:** do not place literal secrets or resolved secret values in environment configuration: they would be persisted in desired snapshots and revision history. Only a `vault:...` reference string is preserved by the current serialization path, and preservation of that reference is not secret scrubbing.
+**Security warning:** do not place literal secrets or resolved secret values in environment configuration: they would be persisted in desired snapshots and revision history. Only a `vault:...` reference string is preserved by the current serialization path, and preservation of that reference is not secret scrubbing. The same caution applies to logs and error messages: they are not guaranteed to be free of secret material, and HELIOS-223 owns redaction from logs, metrics, traces, plans, operation records, and errors.
 
 ## Observed state: what a provider reported
 
