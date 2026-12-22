@@ -59,7 +59,33 @@ HCluster ──NewDesiredState──> DesiredState ──DesiredResource.ToNode/
 Operation ──RecordOperation──> ResourceState.LastOperation
 ```
 
+The runtime handoffs connect those model views without implying one transaction:
+
+```text
+DesiredState ───────────┐
+ClusterResourceState ───┼──InfraPlanner──> InfraPlan ──PlanExecutor──> provider mutation
+ObservedState (optional)┘                                              │
+                                                                       └─ recordSuccess ──> DesiredRev/Outputs/LastOperation
+ClusterObserver ──RecordObservation──> ResourceState.LastObservation
+```
+
+The planner reads desired and recorded state plus an optional observation; the executor mutates providers and records resulting metadata, while observation independently refreshes evidence. `ComputeConvergence` is a read-only comparison over desired and recorded state. Cross-store atomicity and hydration belong to HELIOS-277; planning and execution sequencing belong to HELIOS-280.
+
 `ResourceID` joins the views: cluster name plus optional scope plus resource name. Its `Key()` is the scope-qualified per-cluster key (`scope/name`, or bare `name` when unscoped); `String()` additionally prefixes the cluster name. `ClusterID` is a different identity: a deterministic UUID v5 derived from the cluster name. Scope, canonical keys, references, and provider-native identity belong to the canonical **Constructs and Resource Identity** note (HELIOS-276). Graph topology and traversal belong to **Graph and Planning** (HELIOS-275). Durable placement, hydration, and consistency between stores belong to **State Ownership and Consistency** (HELIOS-277); this note does not define those boundaries.
+
+## Terminology and section map
+
+This note uses the following terms as distinct views, not synonyms:
+
+| Term | Short meaning | Canonical section |
+|---|---|---|
+| `DesiredState` / `DesiredResource` | Normalized intended cluster configuration and its per-resource definitions. | [Desired state](#desired-state-the-normalized-intent) |
+| `ObservedState` / `ObservedResource` | Provider-reported evidence, including `found`, `not_found`, and `unknown`. | [Observed state](#observed-state-what-a-provider-reported) |
+| `ResourceState` / `ResourceStatus` | Durable working record and its lifecycle (`pending`, `active`, `failed`, and so on). | [Resource state](#resource-state-the-durable-working-record) |
+| `Operation` / `Task` | Requested mutation and its per-resource units of work. | [Operation state](#operation-state-the-record-of-requested-mutation) |
+| `ConvergenceReport` | Read-only comparison of desired state with recorded resource state. | [Convergence](#convergence-comparing-desired-with-recorded-state) |
+| `ResourceRevision` | Hash of one canonical node definition, used to detect per-resource change. | [Revision inputs](#revision-inputs-and-exclusions) |
+| `InfraPlan` / `InfraOpUnknown` | Planner action list / an inconclusive-observation action that execution must not treat as permission to mutate. | [Errors and failure representation](#errors-and-failure-representation) |
 
 ## Desired state: the normalized intent
 
@@ -145,6 +171,8 @@ The two hashes have different, intentional inputs:
 The `ToNode` conversion carries `DesiredResource.Properties` into `Node.Properties`, so provider-specific values and reference-shaped values are covered. It uses the build context when `Build` is set, otherwise the image when non-empty; it creates only one `compute.Healthcheck` because `Node` has a singular healthcheck field, even though `ServiceSpec` can hold a list. `ConfigRevision` does normalize all healthchecks, so its whole-cluster hash and the per-resource hash do not have identical coverage.
 
 **Routed discrepancy (Known Issues / HELIOS-265):** the canonical per-resource conversion does not carry the provider name and only converts the first healthcheck. Consequently, changing only `DesiredResource.Provider` does not change `ResourceRevisionForDesired`, and changing only a second or later healthcheck does not change the resource revision, although deployment or provider routing may differ. Do not describe HELIOS-205 as making every deployment-relevant field canonical without this qualification; HELIOS-265 tracks multi-healthcheck/provider-related revision coverage. The existing revision tests establish inclusion of the fields listed above, not these missing inputs. `ConfigRevision` also has no provider field, so changing only provider is not represented there either.
+
+**Impact on desired/observed tracking:** `ResourceState.DesiredRev` can therefore match the new desired revision even though provider routing or the effective healthcheck set differs. `ComputeConvergence` does not independently compare those missing revision inputs, so a resource can be reported converged from recorded state while its provider/healthchecks differ from the desired definition. A provider observation may still confirm existence and health; that evidence does not close this revision-coverage gap. The safe reading is therefore "converged according to the recorded revision and observation", not "every deployment-relevant field matches".
 
 ## Operation state: the record of requested mutation
 
