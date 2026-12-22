@@ -2,15 +2,16 @@ package infra
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
 )
 
-// durableCompletionTimeout bounds post-execution coordinator writes. Cancellation
-// of provider work must not prevent the terminal outcome from being committed,
-// but cleanup must not hang forever either.
+// durableCompletionTimeout bounds post-execution coordinator writes and Start
+// cleanup. Cancellation of provider work must not prevent terminal outcomes or
+// startup cleanup from being committed, but cleanup must not hang forever.
 const durableCompletionTimeout = 10 * time.Second
 
 // OperationExecutor wraps PlanExecutor and integrates with the Operation/Task
@@ -79,6 +80,35 @@ func (oe *OperationExecutor) completeOperation(op *model.Operation, result *Exec
 	return op.Transition(status)
 }
 
+func (oe *OperationExecutor) abortBeforeExecution(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	lease OperationLease,
+	op *model.Operation,
+	cause error,
+) (*ExecutionResult, *model.Operation, error) {
+	result := &ExecutionResult{ClusterName: op.ClusterName, Interrupted: true}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+	defer cancel()
+
+	cancelled := errors.Is(cause, context.Canceled) || ctx.Err() != nil
+	if cancelled {
+		op.SetError("execution canceled before start completed")
+		_ = op.Transition(model.OpInterrupted)
+		if err := coordinator.Complete(cleanupCtx, lease, model.OpInterrupted, op.Error); err == nil {
+			return result, op, coordinatorError("start operation", ErrOperationInterrupted)
+		}
+	}
+
+	if err := coordinator.Clear(cleanupCtx, lease); err != nil {
+		return result, op, errors.Join(
+			coordinatorError("start operation", cause),
+			coordinatorError("clear operation ownership", err),
+		)
+	}
+	return result, op, coordinatorError("start operation", cause)
+}
+
 // ExecuteDurable submits the operation to the coordinator before any provider
 // mutation, executes with the allocated fencing lease, and persists progress
 // and completion through the coordinator. Duplicate submissions return the
@@ -109,7 +139,7 @@ func (oe *OperationExecutor) ExecuteDurable(
 
 	op = submitted.Operation.Clone()
 	if err := coordinator.Start(ctx, submitted.Lease); err != nil {
-		return result, op, coordinatorError("start operation", err)
+		return oe.abortBeforeExecution(ctx, coordinator, submitted.Lease, op, err)
 	}
 	if err := op.Transition(model.OpRunning); err != nil {
 		return result, op, coordinatorError("start operation", err)

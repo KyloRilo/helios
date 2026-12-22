@@ -296,6 +296,130 @@ func durableState(names ...string) *model.ClusterResourceState {
 	return state
 }
 
+type cancelAfterSubmitCoordinator struct {
+	*OperationCoordinator
+	cancel context.CancelFunc
+	start  func(context.Context, infra.OperationLease) error
+}
+
+func (c *cancelAfterSubmitCoordinator) Submit(ctx context.Context, op *model.Operation) (*infra.SubmittedOperation, error) {
+	submitted, err := c.OperationCoordinator.Submit(ctx, op)
+	if err == nil {
+		c.cancel()
+	}
+	return submitted, err
+}
+
+func (c *cancelAfterSubmitCoordinator) Start(ctx context.Context, lease infra.OperationLease) error {
+	if c.start != nil {
+		return c.start(ctx, lease)
+	}
+	return c.OperationCoordinator.Start(ctx, lease)
+}
+
+type failingStartCoordinator struct {
+	*OperationCoordinator
+	startErr    error
+	completeErr error
+}
+
+func (c *failingStartCoordinator) Start(context.Context, infra.OperationLease) error {
+	return c.startErr
+}
+
+func (c *failingStartCoordinator) Complete(ctx context.Context, lease infra.OperationLease, status model.OpStatus, errMsg string) error {
+	if c.completeErr != nil {
+		return c.completeErr
+	}
+	return c.OperationCoordinator.Complete(ctx, lease, status, errMsg)
+}
+
+func TestOperationCoordinator_CancelAfterSubmitCleansUpBeforeStart(t *testing.T) {
+	coord, svc := newTestOperationCoordinator(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	wrapped := &cancelAfterSubmitCoordinator{OperationCoordinator: coord, cancel: cancel}
+	provider := &durableTestProvider{
+		create: func(context.Context, *compute.Node) (string, error) {
+			return "id-web", nil
+		},
+	}
+	plan := durablePlan(durableAction("web"))
+
+	result, op, err := newRealDurableExecutor(provider).ExecuteDurable(
+		ctx, wrapped, plan, durableState("web"), model.OpTypeApply,
+	)
+	if !errors.Is(err, infra.ErrOperationInterrupted) {
+		t.Fatalf("error = %v, want ErrOperationInterrupted", err)
+	}
+	if result == nil || !result.Interrupted {
+		t.Fatalf("execution result = %#v, want interrupted", result)
+	}
+	if op == nil || op.Status != model.OpInterrupted {
+		t.Fatalf("operation = %#v, want interrupted", op)
+	}
+	stored := svc.FSM().GetOperation(op.ID)
+	if stored == nil || stored.Status != model.OpInterrupted {
+		t.Fatalf("stored operation = %#v, want interrupted", stored)
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active != nil {
+		t.Fatalf("start cleanup left active ownership: %#v", active)
+	}
+
+	followUp, err := coord.Submit(context.Background(), model.NewOperation("prod", model.OpTypeApply, "rev2"))
+	if err != nil {
+		t.Fatalf("follow-up Submit after start cleanup: %v", err)
+	}
+	if followUp.Existing {
+		t.Fatal("follow-up submission must be new")
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active == nil || active.OperationID != followUp.Operation.ID {
+		t.Fatalf("follow-up did not acquire ownership: %#v", active)
+	}
+}
+
+func TestOperationCoordinator_StartFailureReleasesOwnership(t *testing.T) {
+	coord, svc := newTestOperationCoordinator(t)
+	wrapped := &failingStartCoordinator{
+		OperationCoordinator: coord,
+		startErr:             infra.ErrCoordinatorNotLeader,
+		completeErr:          infra.ErrCoordinatorNotLeader,
+	}
+	provider := &durableTestProvider{
+		create: func(context.Context, *compute.Node) (string, error) {
+			return "id-web", nil
+		},
+	}
+	plan := durablePlan(durableAction("web"))
+
+	_, op, err := newRealDurableExecutor(provider).ExecuteDurable(
+		context.Background(), wrapped, plan, durableState("web"), model.OpTypeApply,
+	)
+	if !errors.Is(err, infra.ErrCoordinatorNotLeader) {
+		t.Fatalf("error = %v, want ErrCoordinatorNotLeader", err)
+	}
+	if op == nil || op.Status != model.OpAccepted {
+		t.Fatalf("operation = %#v, want persisted accepted record", op)
+	}
+	stored := svc.FSM().GetOperation(op.ID)
+	if stored == nil || stored.Status != model.OpAccepted {
+		t.Fatalf("stored operation = %#v, want accepted for recovery", stored)
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active != nil {
+		t.Fatalf("start failure left active ownership: %#v", active)
+	}
+
+	followUp, err := coord.Submit(context.Background(), model.NewOperation("prod", model.OpTypeApply, "rev2"))
+	if err != nil {
+		t.Fatalf("follow-up Submit after start failure: %v", err)
+	}
+	if followUp.Existing {
+		t.Fatal("follow-up submission must be new")
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active == nil || active.OperationID != followUp.Operation.ID {
+		t.Fatalf("follow-up did not acquire ownership: %#v", active)
+	}
+}
+
 func TestOperationCoordinator_CanceledExecutionCommitsInterruptedAndReleasesOwnership(t *testing.T) {
 	coord, svc := newTestOperationCoordinator(t)
 	ctx, cancel := context.WithCancel(context.Background())
