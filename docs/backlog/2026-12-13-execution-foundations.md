@@ -415,7 +415,7 @@ Introduce the coordinator primitives through which mutation workflows submit ope
 - [x] Active-op fencing tokens are allocated and enforced without read-then-propose races. (Per-cluster generation allocated inside `submit_operation`/`acquire_operation`; task and operation writes require the exact active operation ID and token.)
 - [x] Stale leaders cannot commit operation outcomes or provider changes under an older generation. (Executor validates the lease before each provider action; FSM rejects stale outcome writes. HELIOS-213/256 still cover worker enforcement and observation of already-dispatched side effects.)
 - [x] Terminal operations clear active ownership only with the matching operation and token. (`complete_operation` applies terminal status and exact-match ownership release in one FSM apply.)
-- [ ] Concurrent submission tests pass with `-race`. (Concurrent submission tests exist; local race execution requires cgo/gcc, which is unavailable in the Windows workspace. Verify in CI.)
+- [x] Concurrent submission tests pass with `-race`. (Concurrent submission tests pass in the race-enabled CI job; local race execution in the Windows workspace remains unavailable because cgo/gcc is not installed.)
 
 ---
 

@@ -8,6 +8,11 @@ import (
 	"github.com/KyloRilo/helios/pkg/model"
 )
 
+// durableCompletionTimeout bounds post-execution coordinator writes. Cancellation
+// of provider work must not prevent the terminal outcome from being committed,
+// but cleanup must not hang forever either.
+const durableCompletionTimeout = 10 * time.Second
+
 // OperationExecutor wraps PlanExecutor and integrates with the Operation/Task
 // model for durable execution tracking and recovery from partial failures.
 type OperationExecutor struct {
@@ -120,6 +125,13 @@ func (oe *OperationExecutor) ExecuteDurable(
 	}
 	result = oe.executor.execute(ctx, plan, clusterState, opCtx)
 
+	// Provider execution observes the caller's cancellation, but terminal
+	// bookkeeping must still be committed when that cancellation interrupts the
+	// operation. Detach only the post-execution coordinator writes and bound them
+	// so a failed coordinator cannot hang the caller forever.
+	completionCtx, cancelCompletion := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+	defer cancelCompletion()
+
 	for _, ar := range result.Results {
 		if ar.FencingError {
 			continue
@@ -132,20 +144,20 @@ func (oe *OperationExecutor) ExecuteDurable(
 			return result, op, coordinatorError("record task", err)
 		}
 		if ar.Success {
-			err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
+			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
 			if err == nil {
-				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskRunning, "", "")
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
 			}
 			if err == nil {
-				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
 			}
 		} else {
-			err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
+			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
 			if err == nil {
-				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskRunning, "", "")
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
 			}
 			if err == nil {
-				err = coordinator.UpdateTask(ctx, submitted.Lease, task.ID, model.TaskFailed, "", ar.Error)
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskFailed, "", ar.Error)
 			}
 		}
 		if err != nil {
@@ -160,7 +172,7 @@ func (oe *OperationExecutor) ExecuteDurable(
 	if err := oe.completeOperation(op, result); err != nil {
 		return result, op, coordinatorError("complete operation", err)
 	}
-	completeErr := coordinator.Complete(ctx, submitted.Lease, op.Status, op.Error)
+	completeErr := coordinator.Complete(completionCtx, submitted.Lease, op.Status, op.Error)
 	if completeErr != nil {
 		return result, op, coordinatorError("complete operation", completeErr)
 	}

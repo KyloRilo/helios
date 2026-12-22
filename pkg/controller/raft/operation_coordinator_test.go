@@ -8,6 +8,7 @@ import (
 
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
 )
 
 func newTestOperationCoordinator(t *testing.T) (*OperationCoordinator, *RaftService) {
@@ -229,6 +230,163 @@ func TestOperationCoordinator_ConcurrentDuplicateSubmission(t *testing.T) {
 	}
 	if len(svc.FSM().ListOperations("prod")) != 1 {
 		t.Fatalf("concurrent duplicates persisted %d operations", len(svc.FSM().ListOperations("prod")))
+	}
+}
+
+type durableTestProvider struct {
+	create func(context.Context, *compute.Node) (string, error)
+}
+
+func (p *durableTestProvider) Name() string { return "docker" }
+func (p *durableTestProvider) SupportedTypes() []compute.ResourceType {
+	return []compute.ResourceType{compute.ResContainer}
+}
+func (p *durableTestProvider) Supports(rt compute.ResourceType) bool {
+	return rt == compute.ResContainer
+}
+func (p *durableTestProvider) Capabilities() []infra.ResourceCapability {
+	return []infra.ResourceCapability{infra.DefaultCapabilities(compute.ResContainer)}
+}
+func (p *durableTestProvider) Create(ctx context.Context, n *compute.Node) (string, error) {
+	return p.create(ctx, n)
+}
+func (p *durableTestProvider) Start(context.Context, *compute.Node) error { return nil }
+func (p *durableTestProvider) Stop(context.Context, *compute.Node) error  { return nil }
+func (p *durableTestProvider) Remove(context.Context, *compute.Node) error {
+	return nil
+}
+func (p *durableTestProvider) Inspect(context.Context, *compute.Node) (*model.ObservedResource, error) {
+	obs := model.NewFoundResource("test", "web", "docker", "id-web", "test")
+	return &obs, nil
+}
+func (p *durableTestProvider) List(context.Context, compute.ResourceType) ([]*compute.Node, error) {
+	return nil, nil
+}
+
+func newRealDurableExecutor(provider infra.Provider) *infra.OperationExecutor {
+	reg := infra.NewRegistry()
+	_ = reg.Register(provider)
+	return infra.NewOperationExecutor(infra.NewPlanExecutor(
+		infra.NewResourceController(reg),
+		infra.WithConcurrency(1),
+	))
+}
+
+func durableAction(name string) infra.InfraAction {
+	return infra.InfraAction{
+		ResourceName: name,
+		ResourceID:   model.ResourceID{Cluster: "prod", Name: name},
+		ResourceType: compute.ResContainer,
+		Provider:     "docker",
+		Op:           infra.InfraOpCreate,
+	}
+}
+
+func durablePlan(actions ...infra.InfraAction) *infra.InfraPlan {
+	return &infra.InfraPlan{ClusterName: "prod", DesiredRev: "rev1", Actions: actions}
+}
+
+func durableState(names ...string) *model.ClusterResourceState {
+	state := &model.ClusterResourceState{ClusterName: "prod"}
+	for _, name := range names {
+		state.Resources = append(state.Resources, *model.NewResourceState(
+			model.ResourceID{Cluster: "prod", Name: name}, "docker", compute.ResContainer, "rev1",
+		))
+	}
+	return state
+}
+
+func TestOperationCoordinator_CanceledExecutionCommitsInterruptedAndReleasesOwnership(t *testing.T) {
+	coord, svc := newTestOperationCoordinator(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	provider := &durableTestProvider{
+		create: func(ctx context.Context, n *compute.Node) (string, error) {
+			cancel()
+			return "id-" + n.Name, nil
+		},
+	}
+	plan := durablePlan(
+		durableAction("web"),
+		infra.InfraAction{
+			ResourceName: "api",
+			ResourceID:   model.ResourceID{Cluster: "prod", Name: "api"},
+			ResourceType: compute.ResContainer,
+			Provider:     "docker",
+			Op:           infra.InfraOpCreate,
+			DependsOn:    []string{"web"},
+		},
+	)
+
+	result, op, err := newRealDurableExecutor(provider).ExecuteDurable(
+		ctx, coord, plan, durableState("web", "api"), model.OpTypeApply,
+	)
+	if !errors.Is(err, infra.ErrOperationInterrupted) {
+		t.Fatalf("error = %v, want ErrOperationInterrupted", err)
+	}
+	if result == nil || !result.Interrupted {
+		t.Fatalf("execution result = %#v, want interrupted", result)
+	}
+	if op == nil || op.Status != model.OpInterrupted {
+		t.Fatalf("operation = %#v, want interrupted", op)
+	}
+	stored := svc.FSM().GetOperation(op.ID)
+	if stored == nil || stored.Status != model.OpInterrupted {
+		t.Fatalf("stored operation = %#v, want interrupted", stored)
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active != nil {
+		t.Fatalf("interrupted completion left active ownership: %#v", active)
+	}
+
+	followUp, err := coord.Submit(context.Background(), model.NewOperation("prod", model.OpTypeApply, "rev2"))
+	if err != nil {
+		t.Fatalf("follow-up Submit after interrupted completion: %v", err)
+	}
+	if followUp.Existing {
+		t.Fatal("follow-up submission must be new")
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active == nil || active.OperationID != followUp.Operation.ID {
+		t.Fatalf("follow-up did not acquire ownership: %#v", active)
+	}
+}
+
+func TestOperationCoordinator_ProviderFailureCompletesAndAllowsFollowUp(t *testing.T) {
+	coord, svc := newTestOperationCoordinator(t)
+	provider := &durableTestProvider{
+		create: func(context.Context, *compute.Node) (string, error) {
+			return "", errors.New("provider exploded")
+		},
+	}
+	plan := durablePlan(durableAction("web"))
+
+	result, op, err := newRealDurableExecutor(provider).ExecuteDurable(
+		context.Background(), coord, plan, durableState("web"), model.OpTypeApply,
+	)
+	if !errors.Is(err, infra.ErrOperationFailed) {
+		t.Fatalf("error = %v, want ErrOperationFailed", err)
+	}
+	if result == nil || !result.HasFailures() {
+		t.Fatalf("execution result = %#v, want provider failure", result)
+	}
+	if op == nil || op.Status != model.OpFailed {
+		t.Fatalf("operation = %#v, want failed", op)
+	}
+	stored := svc.FSM().GetOperation(op.ID)
+	if stored == nil || stored.Status != model.OpFailed {
+		t.Fatalf("stored operation = %#v, want failed", stored)
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active != nil {
+		t.Fatalf("failed completion left active ownership: %#v", active)
+	}
+
+	followUp, err := coord.Submit(context.Background(), model.NewOperation("prod", model.OpTypeApply, "rev2"))
+	if err != nil {
+		t.Fatalf("follow-up Submit after provider failure: %v", err)
+	}
+	if followUp.Existing {
+		t.Fatal("follow-up submission must be new")
+	}
+	if active := svc.FSM().GetActiveOp("prod"); active == nil || active.OperationID != followUp.Operation.ID {
+		t.Fatalf("follow-up did not acquire ownership: %#v", active)
 	}
 }
 
