@@ -4,12 +4,12 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -209,63 +209,97 @@ func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
 		return nil
 	}
 
-	message := redactBuildErrorText(err.Error(), buildArgs)
-	return &sanitizedBuildError{message: message}
+	message := err.Error()
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		safeURL := *urlErr
+		safeURL.URL = sanitizeBuildURL(urlErr.URL)
+		message = safeURL.Error()
+	}
+
+	return &sanitizedBuildError{message: redactBuildErrorText(message, buildArgs)}
+}
+
+func sanitizeBuildURL(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.RawQuery == "" {
+		return rawURL
+	}
+	query := parsed.Query()
+	if !query.Has("buildargs") {
+		return rawURL
+	}
+	query.Del("buildargs")
+	parsed.RawQuery = query.Encode()
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	parsed.RawFragment = ""
+	return parsed.String()
 }
 
 func redactBuildErrorText(message string, buildArgs map[string]string) string {
-	message = redactBuildargsQuery(message)
+	message = sanitizeURLsInText(message)
 
-	seen := make(map[string]bool)
-	var values []string
-	add := func(value string) {
-		if value == "" || seen[value] {
-			return
-		}
-		seen[value] = true
-		values = append(values, value)
+	if index := indexASCIIFold(message, "error response from daemon:"); index >= 0 {
+		return message[:index+len("error response from daemon:")] + " [redacted]"
 	}
-	for _, value := range buildArgs {
-		if value == "" {
+
+	const key = "buildargs="
+	if index := indexASCIIFold(message, key); index >= 0 {
+		return message[:index+len(key)] + "[redacted]"
+	}
+
+	cut := len(message)
+	for key := range buildArgs {
+		if key == "" {
 			continue
 		}
-		add(value)
-		add(url.QueryEscape(value))
-		add(url.PathEscape(value))
-		add(strings.ReplaceAll(value, `"`, `\"`))
-		add(strings.ReplaceAll(value, `\`, `\\`))
-	}
-	sort.Slice(values, func(i, j int) bool {
-		if len(values[i]) != len(values[j]) {
-			return len(values[i]) > len(values[j])
+		if index := indexASCIIFold(message, key); index >= 0 && index < cut {
+			cut = index
 		}
-		return values[i] < values[j]
-	})
-	for _, value := range values {
-		message = strings.ReplaceAll(message, value, "[redacted]")
+	}
+	for _, value := range buildArgs {
+		for _, candidate := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
+			if candidate != "" {
+				if index := strings.Index(message, candidate); index >= 0 && index < cut {
+					cut = index
+				}
+			}
+		}
+	}
+	if cut < len(message) {
+		return message[:cut] + "[redacted]"
 	}
 	return message
 }
 
-func redactBuildargsQuery(message string) string {
-	const key = "buildargs="
-	lower := asciiLower(message)
+func sanitizeURLsInText(message string) string {
 	searchFrom := 0
-	for searchFrom <= len(lower)-len(key) {
-		index := strings.Index(lower[searchFrom:], key)
-		if index < 0 {
+	for searchFrom < len(message) {
+		start := -1
+		for _, scheme := range []string{"https://", "http://"} {
+			index := strings.Index(message[searchFrom:], scheme)
+			if index >= 0 && (start < 0 || searchFrom+index < start) {
+				start = searchFrom + index
+			}
+		}
+		if start < 0 {
 			break
 		}
-		valueStart := searchFrom + index + len(key)
-		valueEnd := valueStart
-		for valueEnd < len(message) && !isBuildargsDelimiter(message[valueEnd]) {
-			valueEnd++
+
+		end := start
+		for end < len(message) && !strings.ContainsRune(" \t\r\n,;'\"<>()", rune(message[end])) {
+			end++
 		}
-		message = message[:valueStart] + "[redacted]" + message[valueEnd:]
-		lower = asciiLower(message)
-		searchFrom = valueStart + len("[redacted]")
+		safeURL := sanitizeBuildURL(message[start:end])
+		message = message[:start] + safeURL + message[end:]
+		searchFrom = start + len(safeURL)
 	}
 	return message
+}
+
+func indexASCIIFold(message, needle string) int {
+	return strings.Index(asciiLower(message), asciiLower(needle))
 }
 
 func asciiLower(value string) string {
@@ -276,15 +310,6 @@ func asciiLower(value string) string {
 		}
 	}
 	return string(bytes)
-}
-
-func isBuildargsDelimiter(c byte) bool {
-	switch c {
-	case '&', '\'', '"', '<', '>', '(', ')', '[', ']', '{', '}', ' ', '\t', '\r', '\n':
-		return true
-	default:
-		return false
-	}
 }
 
 type sanitizedBuildError struct {

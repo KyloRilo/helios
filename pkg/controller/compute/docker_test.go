@@ -3,6 +3,7 @@ package compute
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -201,15 +202,118 @@ func TestBuildImageWithClientErrorDoesNotLeakBuildArgs(t *testing.T) {
 }
 
 func TestBuildImageWithClientHTTPErrorDoesNotLeakEncodedBuildArgs(t *testing.T) {
+	err := buildImageHTTPError(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}), map[string]string{"API_TOKEN": "HELIOS+TEST/SECRET=USER@example.com"})
+
+	message := err.Error()
+	for _, leaked := range []string{"HELIOS+TEST/SECRET=USER@example.com", "buildargs=", "API_TOKEN", "%7B%22API_TOKEN%22"} {
+		if strings.Contains(message, leaked) {
+			t.Fatalf("build error leaked build argument data %q: %q", leaked, message)
+		}
+	}
+	for _, want := range []string{"build image for app", "500", "target=runtime"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("build error lost %q context: %q", want, message)
+		}
+	}
+}
+
+func TestBuildImageWithClientHTTPErrorBodyDoesNotLeakBuildArgs(t *testing.T) {
+	secret := "line\nbreak\ttab\rreturn <tag>&value \"quoted\" \\slash"
+	jsonEscaped := jsonEscape(t, secret)
+	cases := []struct {
+		name        string
+		contentType string
+		body        func(string) string
+	}{
+		{
+			name:        "plain decoded buildargs body",
+			contentType: "text/plain",
+			body: func(buildargs string) string {
+				return "buildargs=" + buildargs
+			},
+		},
+		{
+			name:        "JSON daemon error body",
+			contentType: "application/json",
+			body: func(buildargs string) string {
+				encoded, _ := json.Marshal(map[string]string{"message": "buildargs=" + buildargs})
+				return string(encoded)
+			},
+		},
+		{
+			name:        "encoded query echo body",
+			contentType: "text/plain",
+			body: func(buildargs string) string {
+				return "buildargs=" + url.QueryEscape(buildargs)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requestBody string
+			err := buildImageHTTPError(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requestBody = r.URL.Query().Get("buildargs")
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, tc.body(requestBody))
+			}), map[string]string{"API_TOKEN": secret})
+			if requestBody == "" {
+				t.Fatal("server did not receive buildargs")
+			}
+
+			message := err.Error()
+			for _, leaked := range []string{
+				secret,
+				jsonEscaped,
+				url.QueryEscape(secret),
+				"line\\nbreak",
+				`\u003ctag\u003e`,
+				"prefix SECRET_SUFFIX",
+				"buildargs=",
+			} {
+				if strings.Contains(message, leaked) {
+					t.Fatalf("build error leaked %q: %q", leaked, message)
+				}
+			}
+			if !strings.Contains(message, "Error response from daemon:") {
+				t.Fatalf("build error lost daemon context: %q", message)
+			}
+		})
+	}
+}
+
+func TestBuildImageWithClientHTTPWhitespaceBodyDoesNotLeakSuffix(t *testing.T) {
+	const secret = "prefix SECRET_SUFFIX"
+	err := buildImageHTTPError(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "buildargs="+r.URL.Query().Get("buildargs"))
+	}), map[string]string{"API_TOKEN": secret})
+
+	message := err.Error()
+	for _, leaked := range []string{"prefix", "SECRET_SUFFIX", "target=runtime", "buildargs="} {
+		if strings.Contains(message, leaked) {
+			t.Fatalf("build error leaked %q: %q", leaked, message)
+		}
+	}
+	if !strings.Contains(message, "Error response from daemon:") {
+		t.Fatalf("build error lost daemon context: %q", message)
+	}
+}
+
+func buildImageHTTPError(t *testing.T, handler http.Handler, buildArgs map[string]string) error {
+	t.Helper()
+
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
 
 	client, err := apiClient.New(
 		apiClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
@@ -219,15 +323,14 @@ func TestBuildImageWithClientHTTPErrorDoesNotLeakEncodedBuildArgs(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	t.Cleanup(func() { _ = client.Close() })
 
-	const secret = "HELIOS+TEST/SECRET=USER@example.com"
 	n := compute.NewNode(
 		compute.WithName("app"),
 		compute.WithContext(&compute.Context{
 			Path:   dir,
 			File:   "Dockerfile",
-			Args:   map[string]string{"API_TOKEN": secret},
+			Args:   buildArgs,
 			Target: "runtime",
 		}),
 	)
@@ -236,23 +339,19 @@ func TestBuildImageWithClientHTTPErrorDoesNotLeakEncodedBuildArgs(t *testing.T) 
 	if err == nil {
 		t.Fatal("expected build error")
 	}
-	message := err.Error()
-	rawBuildargs := `{"API_TOKEN":"` + secret + `"}`
-	encodedSecret := url.QueryEscape(secret)
-	encodedBuildargs := url.QueryEscape(rawBuildargs)
-	for _, leaked := range []string{secret, encodedSecret, rawBuildargs, encodedBuildargs} {
-		if strings.Contains(message, leaked) {
-			t.Fatalf("build error leaked build argument data %q: %q", leaked, message)
-		}
+	return err
+}
+
+func jsonEscape(t *testing.T, value string) string {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(message, "buildargs=[redacted]") {
-		t.Fatalf("build error did not redact the buildargs query value: %q", message)
+	if len(encoded) < 2 {
+		t.Fatalf("unexpected JSON encoding %q", encoded)
 	}
-	for _, want := range []string{"build image for app", "500", "target=runtime"} {
-		if !strings.Contains(message, want) {
-			t.Fatalf("build error lost %q context: %q", want, message)
-		}
-	}
+	return string(encoded[1 : len(encoded)-1])
 }
 
 func TestSanitizeImageBuildErrorCases(t *testing.T) {
@@ -270,21 +369,21 @@ func TestSanitizeImageBuildErrorCases(t *testing.T) {
 			message:     "İ建 BUILDARGS=" + url.QueryEscape(`{"API_TOKEN":"`+secret+`"}`) + "&target=runtime",
 			args:        map[string]string{"API_TOKEN": secret},
 			leaked:      []string{secret, url.QueryEscape(secret), `{"API_TOKEN":"` + secret + `"}`},
-			wantContext: []string{"BUILDARGS=[redacted]", "target=runtime"},
+			wantContext: []string{"BUILDARGS=[redacted]"},
 		},
 		{
 			name:        "comma inside query payload",
 			message:     "buildargs=%7B%22API_TOKEN%22%3A%22pa%2Css%3Bword%2B%2F%3D%40%22%2C%22OTHER%22%3A%22value%22%7D&target=runtime",
 			args:        map[string]string{"API_TOKEN": secret},
 			leaked:      []string{secret, url.QueryEscape(secret), "value"},
-			wantContext: []string{"buildargs=[redacted]", "target=runtime"},
+			wantContext: []string{"buildargs=[redacted]"},
 		},
 		{
 			name:        "semicolon inside query payload",
 			message:     "buildargs=prefix;still-secret&target=runtime",
 			args:        map[string]string{"API_TOKEN": "still-secret"},
 			leaked:      []string{"still-secret"},
-			wantContext: []string{"buildargs=[redacted]", "target=runtime"},
+			wantContext: []string{"buildargs=[redacted]"},
 		},
 		{
 			name:        "raw JSON escaped value",
@@ -297,8 +396,22 @@ func TestSanitizeImageBuildErrorCases(t *testing.T) {
 			name:        "marker inside value",
 			message:     `buildargs={"API_TOKEN":"prefix buildargs=[redacted] suffix"}&target=runtime`,
 			args:        map[string]string{"API_TOKEN": "prefix buildargs=[redacted] suffix"},
-			leaked:      []string{"prefix buildargs=[redacted] suffix"},
-			wantContext: []string{"buildargs=[redacted]", "target=runtime"},
+			leaked:      []string{"prefix buildargs=[redacted] suffix", "suffix", "target=runtime"},
+			wantContext: []string{"buildargs=[redacted]"},
+		},
+		{
+			name:        "empty buildargs object",
+			message:     `buildargs={&target=runtime`,
+			args:        map[string]string{"API_TOKEN": ""},
+			leaked:      []string{"{", "target=runtime"},
+			wantContext: []string{"buildargs=[redacted]"},
+		},
+		{
+			name:        "whitespace suffix",
+			message:     `buildargs=prefix SECRET_SUFFIX&target=runtime`,
+			args:        map[string]string{"API_TOKEN": "prefix SECRET_SUFFIX"},
+			leaked:      []string{"prefix", "SECRET_SUFFIX", "target=runtime"},
+			wantContext: []string{"buildargs=[redacted]"},
 		},
 	}
 
