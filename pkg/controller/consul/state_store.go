@@ -2,6 +2,7 @@ package consul
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -27,12 +28,27 @@ type kvStore interface {
 	Txn(txn api.KVTxnOps, q *api.QueryOptions) (bool, *api.KVTxnResponse, *api.QueryMeta, error)
 }
 
+type stateWriteFence struct {
+	lockKey string
+	session string
+}
+
 type StateStore struct {
-	kv kvStore
+	kv    kvStore
+	fence *stateWriteFence
+	txn   func(api.KVTxnOps, *api.QueryOptions) (bool, *api.KVTxnResponse, *api.QueryMeta, error)
 }
 
 func NewStateStore(client *api.Client) *StateStore {
-	return &StateStore{kv: client.KV()}
+	store := &StateStore{kv: client.KV()}
+	store.txn = store.kv.Txn
+	return store
+}
+
+func (s *StateStore) withFence(fence *stateWriteFence) *StateStore {
+	clone := *s
+	clone.fence = fence
+	return &clone
 }
 
 func clusterKey(cluster string) string {
@@ -72,9 +88,23 @@ func nodeKey(cluster, nodeName string) string {
 }
 
 func (s *StateStore) put(key string, value interface{}) error {
+	return s.putContext(context.Background(), key, value)
+}
+
+func (s *StateStore) putContext(ctx context.Context, key string, value interface{}) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+
 	data, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("marshaling value: %w", err)
+	}
+	if s.fence != nil {
+		return s.putFenced(ctx, &api.KVPair{Key: key, Value: data})
 	}
 	return s.putBytes(key, data)
 }
@@ -105,6 +135,52 @@ func (s *StateStore) putBytes(key string, data []byte) error {
 	return fmt.Errorf("consul kv cas %q: concurrent modification after %d attempts", key, maxCASRetries)
 }
 
+func (s *StateStore) fencedTxn(ctx context.Context, mutation *api.KVTxnOp) error {
+	ops := api.KVTxnOps{
+		&api.KVTxnOp{
+			Verb:    api.KVCheckSession,
+			Key:     s.fence.lockKey,
+			Session: s.fence.session,
+		},
+		mutation,
+	}
+	ok, resp, _, err := s.txn(ops, (&api.QueryOptions{}).WithContext(ctx))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		detail := "unknown transaction failure"
+		if resp != nil {
+			detail = fmt.Sprint(resp.Errors)
+		}
+		return fmt.Errorf("%w: %s", ErrBootstrapLockLost, detail)
+	}
+	return nil
+}
+
+func (s *StateStore) putFenced(ctx context.Context, pair *api.KVPair) error {
+	return s.fencedTxn(ctx, &api.KVTxnOp{
+		Verb:  api.KVSet,
+		Key:   pair.Key,
+		Value: pair.Value,
+		Flags: pair.Flags,
+	})
+}
+
+func (s *StateStore) deleteFenced(ctx context.Context, key string) error {
+	return s.fencedTxn(ctx, &api.KVTxnOp{
+		Verb: api.KVDelete,
+		Key:  key,
+	})
+}
+
+func (s *StateStore) deleteTreeFenced(ctx context.Context, prefix string) error {
+	return s.fencedTxn(ctx, &api.KVTxnOp{
+		Verb: api.KVDeleteTree,
+		Key:  prefix,
+	})
+}
+
 func casBackoff(attempt int) {
 	d := time.Duration(attempt+1) * time.Millisecond
 	if d > 10*time.Millisecond {
@@ -130,7 +206,23 @@ func (s *StateStore) get(key string, out interface{}) error {
 }
 
 func (s *StateStore) delete(key string) error {
-	_, err := s.kv.Delete(key, nil)
+	return s.deleteContext(context.Background(), key)
+}
+
+func (s *StateStore) deleteContext(ctx context.Context, key string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+
+	var err error
+	if s.fence != nil {
+		err = s.deleteFenced(ctx, key)
+	} else {
+		_, err = s.kv.Delete(key, (&api.WriteOptions{}).WithContext(ctx))
+	}
 	if err != nil {
 		return fmt.Errorf("consul kv delete %q: %w", key, err)
 	}
@@ -138,7 +230,22 @@ func (s *StateStore) delete(key string) error {
 }
 
 func (s *StateStore) deleteTree(prefix string) error {
-	_, err := s.kv.DeleteTree(prefix, nil)
+	return s.deleteTreeContext(context.Background(), prefix)
+}
+
+func (s *StateStore) deleteTreeContext(ctx context.Context, prefix string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	var err error
+	if s.fence != nil {
+		err = s.deleteTreeFenced(ctx, prefix)
+	} else {
+		_, err = s.kv.DeleteTree(prefix, (&api.WriteOptions{}).WithContext(ctx))
+	}
 	if err != nil {
 		return fmt.Errorf("consul kv delete-tree %q: %w", prefix, err)
 	}
@@ -481,7 +588,11 @@ func (s *StateStore) LoadSingleResource(cluster, resourceName string) ([]byte, e
 }
 
 func (s *StateStore) SaveClusterMeta(meta *ClusterMeta) error {
-	return s.put(clusterKey(meta.Cluster), meta)
+	return s.SaveClusterMetaContext(context.Background(), meta)
+}
+
+func (s *StateStore) SaveClusterMetaContext(ctx context.Context, meta *ClusterMeta) error {
+	return s.putContext(ctx, clusterKey(meta.Cluster), meta)
 }
 
 func (s *StateStore) LoadClusterMeta(cluster string) (*ClusterMeta, error) {
@@ -493,7 +604,11 @@ func (s *StateStore) LoadClusterMeta(cluster string) (*ClusterMeta, error) {
 }
 
 func (s *StateStore) SaveNodeState(cluster string, node *NodeState) error {
-	return s.put(nodeKey(cluster, node.Name), node)
+	return s.SaveNodeStateContext(context.Background(), cluster, node)
+}
+
+func (s *StateStore) SaveNodeStateContext(ctx context.Context, cluster string, node *NodeState) error {
+	return s.putContext(ctx, nodeKey(cluster, node.Name), node)
 }
 
 func (s *StateStore) LoadNodeState(cluster, nodeName string) (*NodeState, error) {
@@ -505,7 +620,11 @@ func (s *StateStore) LoadNodeState(cluster, nodeName string) (*NodeState, error)
 }
 
 func (s *StateStore) DeleteNodeState(cluster, nodeName string) error {
-	return s.delete(nodeKey(cluster, nodeName))
+	return s.DeleteNodeStateContext(context.Background(), cluster, nodeName)
+}
+
+func (s *StateStore) DeleteNodeStateContext(ctx context.Context, cluster, nodeName string) error {
+	return s.deleteContext(ctx, nodeKey(cluster, nodeName))
 }
 
 func (s *StateStore) LoadAllNodes(cluster string) ([]NodeState, error) {
@@ -527,8 +646,12 @@ func (s *StateStore) LoadAllNodes(cluster string) ([]NodeState, error) {
 }
 
 func (s *StateStore) DeleteCluster(cluster string) error {
+	return s.DeleteClusterContext(context.Background(), cluster)
+}
+
+func (s *StateStore) DeleteClusterContext(ctx context.Context, cluster string) error {
 	prefix := fmt.Sprintf("%s/%s/", kvPrefix, cluster)
-	return s.deleteTree(prefix)
+	return s.deleteTreeContext(ctx, prefix)
 }
 
 func (s *StateStore) ListClusters() ([]string, error) {
