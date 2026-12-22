@@ -12,6 +12,8 @@ import (
 	boltdb "github.com/hashicorp/raft-boltdb"
 )
 
+var ErrNotLeader = fmt.Errorf("node is not the Raft leader")
+
 type RaftService struct {
 	mtx  sync.Mutex
 	conf raft.Server
@@ -69,23 +71,42 @@ func (m *RaftService) LastIndex() uint64 {
 	return m.raft.AppliedIndex()
 }
 
+// VerifyLeader confirms that this node is still the cluster leader. Callers
+// performing provider mutations use it as a pre-dispatch leadership check;
+// fencing tokens remain the authoritative stale-leader guard.
+func (m *RaftService) VerifyLeader() error {
+	if err := m.raft.VerifyLeader().Error(); err != nil {
+		return fmt.Errorf("%w: %v", ErrNotLeader, err)
+	}
+	return nil
+}
+
 // ApplyCommand proposes a command to the Raft log. Only succeeds on the leader.
 // The timeout controls how long to wait for consensus.
 func (m *RaftService) ApplyCommand(cmd Command, timeout time.Duration) error {
+	_, err := m.ApplyCommandResult(cmd, timeout)
+	return err
+}
+
+// ApplyCommandResult proposes a command and returns the FSM response. Commands
+// that need allocated fencing tokens or durable operation state must use this
+// result rather than reading state before proposing.
+func (m *RaftService) ApplyCommandResult(cmd Command, timeout time.Duration) (interface{}, error) {
 	data, err := json.Marshal(cmd)
 	if err != nil {
-		return fmt.Errorf("marshal command: %w", err)
+		return nil, fmt.Errorf("marshal command: %w", err)
 	}
 	future := m.raft.Apply(data, timeout)
 	if err := future.Error(); err != nil {
-		return fmt.Errorf("raft apply: %w", err)
+		return nil, fmt.Errorf("raft apply: %w", err)
 	}
 	if resp := future.Response(); resp != nil {
 		if err, ok := resp.(error); ok {
-			return err
+			return nil, err
 		}
+		return resp, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // MakeCommand is a helper to build a Command with a typed payload.

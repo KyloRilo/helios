@@ -409,13 +409,13 @@ Introduce the coordinator primitives through which mutation workflows submit ope
 
 ### Acceptance criteria
 
-- [ ] Accepted operations are persisted before provider mutation begins.
-- [ ] Per-cluster mutating operations are serialized through Raft, not only through a process-local mutex.
-- [ ] Duplicate submissions with the same idempotency key return the original operation; conflicting payloads fail.
-- [ ] Active-op fencing tokens are allocated and enforced without read-then-propose races.
-- [ ] Stale leaders cannot commit operation outcomes or provider changes under an older generation.
-- [ ] Terminal operations clear active ownership only with the matching operation and token.
-- [ ] Concurrent submission tests pass with `-race`.
+- [x] Accepted operations are persisted before provider mutation begins. (`OperationExecutor.ExecuteDurable` submits through `CmdSubmitOperation` before starting; tests assert provider calls observe the persisted accepted operation.)
+- [x] Per-cluster mutating operations are serialized through Raft, not only through a process-local mutex. (`submit_operation` installs active ownership inside the FSM apply path; concurrent different submissions get one owner and `ErrClusterBusy` for losers.)
+- [x] Duplicate submissions with the same idempotency key return the original operation; conflicting payloads fail. (Idempotency index checked in the same apply as persistence; `PayloadFingerprint` includes task intents.)
+- [x] Active-op fencing tokens are allocated and enforced without read-then-propose races. (Per-cluster generation allocated inside `submit_operation`/`acquire_operation`; task and operation writes require the exact active operation ID and token.)
+- [x] Stale leaders cannot commit operation outcomes or provider changes under an older generation. (Executor validates the lease before each provider action; FSM rejects stale outcome writes. HELIOS-213/256 still cover worker enforcement and observation of already-dispatched side effects.)
+- [x] Terminal operations clear active ownership only with the matching operation and token. (`complete_operation` applies terminal status and exact-match ownership release in one FSM apply.)
+- [x] Concurrent submission tests pass with `-race`. (Concurrent submission tests pass in the race-enabled CI job; local race execution in the Windows workspace remains unavailable because cgo/gcc is not installed.)
 
 ---
 

@@ -17,6 +17,10 @@ type InfraGraph struct {
 	ClusterName string
 	Resources   []InfraGraphNode
 	Levels      [][]string
+	// Err reports graph-construction failures such as missing dependencies or
+	// dependency cycles. Resources remains populated so callers can still render
+	// diagnostics rather than mistaking an invalid graph for an empty valid one.
+	Err error `json:"-"`
 }
 
 // InfraGraphNode represents a resource in the graph.
@@ -29,8 +33,12 @@ type InfraGraphNode struct {
 	DependsOn    []string             `json:"depends_on,omitempty"`
 }
 
-// BuildInfraGraph constructs an InfraGraph from a DesiredState.
+// BuildInfraGraph constructs an InfraGraph from a DesiredState. Invalid
+// dependency topology is reported through InfraGraph.Err.
 func BuildInfraGraph(state *model.DesiredState) *InfraGraph {
+	if state == nil {
+		return &InfraGraph{Err: fmt.Errorf("cannot build infrastructure graph from nil desired state")}
+	}
 	ig := &InfraGraph{
 		ClusterName: state.ClusterName,
 		Resources:   make([]InfraGraphNode, len(state.Resources)),
@@ -47,7 +55,7 @@ func BuildInfraGraph(state *model.DesiredState) *InfraGraph {
 		}
 	}
 
-	ig.Levels = computeLevels(ig.Resources)
+	ig.Levels, ig.Err = computeLevels(ig.Resources)
 	return ig
 }
 
@@ -76,7 +84,11 @@ func (ig *InfraGraph) ByScope() map[string][]InfraGraphNode {
 // RenderText produces a human-readable text representation of the graph.
 func (ig *InfraGraph) RenderText() string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "cluster %q infrastructure graph (%d resources, %d levels)\n\n", ig.ClusterName, len(ig.Resources), len(ig.Levels))
+	fmt.Fprintf(&sb, "cluster %q infrastructure graph (%d resources, %d levels)\n", ig.ClusterName, len(ig.Resources), len(ig.Levels))
+	if ig.Err != nil {
+		fmt.Fprintf(&sb, "error: %v\n", ig.Err)
+	}
+	sb.WriteString("\n")
 
 	for i, level := range ig.Levels {
 		fmt.Fprintf(&sb, "  level %d:\n", i)
@@ -107,7 +119,11 @@ func (ig *InfraGraph) RenderDOT() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "digraph %q {\n", ig.ClusterName)
 	sb.WriteString("  rankdir=TB;\n")
-	sb.WriteString("  node [shape=box, style=filled];\n\n")
+	sb.WriteString("  node [shape=box, style=filled];\n")
+	if ig.Err != nil {
+		fmt.Fprintf(&sb, "  label=%q;\n", "error: "+ig.Err.Error())
+	}
+	sb.WriteString("\n")
 
 	colors := map[compute.ResourceType]string{
 		compute.ResContainer:     "#e3f2fd",
@@ -145,6 +161,19 @@ func (ig *InfraGraph) RenderDOT() string {
 	return sb.String()
 }
 
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]bool, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	return out
+}
+
 func (ig *InfraGraph) findNode(key string) *InfraGraphNode {
 	for i := range ig.Resources {
 		if ig.Resources[i].Key == key {
@@ -154,17 +183,23 @@ func (ig *InfraGraph) findNode(key string) *InfraGraphNode {
 	return nil
 }
 
-func computeLevels(resources []InfraGraphNode) [][]string {
+func computeLevels(resources []InfraGraphNode) ([][]string, error) {
 	keysByName := make(map[string][]string, len(resources))
 	keys := make(map[string]bool, len(resources))
 	for _, r := range resources {
+		if keys[r.Key] {
+			return nil, fmt.Errorf("duplicate resource identity %q", r.Key)
+		}
 		keys[r.Key] = true
 		keysByName[r.Name] = append(keysByName[r.Name], r.Key)
+	}
+	for name := range keysByName {
+		sort.Strings(keysByName[name])
 	}
 
 	deps := make(map[string][]string, len(resources))
 	for _, r := range resources {
-		var resolved []string
+		resolved := make([]string, 0, len(r.DependsOn))
 		for _, dep := range r.DependsOn {
 			if keys[dep] {
 				resolved = append(resolved, dep)
@@ -174,32 +209,20 @@ func computeLevels(resources []InfraGraphNode) [][]string {
 				resolved = append(resolved, candidates[0])
 				continue
 			}
-			resolved = append(resolved, model.ResolveDependencyKey(
+			candidate := model.ResolveDependencyKey(
 				model.ResourceID{Name: r.Name, Scope: r.Scope}, dep,
-			))
+			)
+			if !keys[candidate] {
+				return nil, &graph.MissingDepError{Node: r.Key, Dependency: candidate}
+			}
+			resolved = append(resolved, candidate)
 		}
-		deps[r.Key] = resolved
+		deps[r.Key] = uniqueStrings(resolved)
 	}
 
 	g, err := graph.New(deps)
 	if err != nil {
-		all := make([]string, 0, len(resources))
-		for _, r := range resources {
-			all = append(all, r.Key)
-		}
-		sort.Strings(all)
-		return [][]string{all}
+		return nil, err
 	}
-
-	levels, err := g.Levels()
-	if err != nil {
-		all := make([]string, 0, len(resources))
-		for _, r := range resources {
-			all = append(all, r.Key)
-		}
-		sort.Strings(all)
-		return [][]string{all}
-	}
-
-	return levels
+	return g.Levels()
 }

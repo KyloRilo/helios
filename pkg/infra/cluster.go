@@ -45,6 +45,10 @@ func (c *ClusterConstruct) WithRegistry(r *Registry) *ClusterConstruct {
 
 func (c *ClusterConstruct) Add(constructs ...Construct) *ClusterConstruct {
 	for _, construct := range constructs {
+		if isNilConstruct(construct) {
+			c.errors = append(c.errors, fmt.Errorf("cannot add a nil construct to cluster %q", c.name))
+			continue
+		}
 		if c.names[construct.Name()] {
 			c.errors = append(c.errors, fmt.Errorf("duplicate construct %q in cluster %q", construct.Name(), c.name))
 			continue
@@ -79,7 +83,11 @@ func (c *ClusterConstruct) Synthesize() ([]*compute.Node, error) {
 			c.errors = append(c.errors, err)
 			continue
 		}
-		nodes := Flatten(construct, scope)
+		nodes, err := FlattenWithError(construct, scope)
+		if err != nil {
+			c.errors = append(c.errors, err)
+			continue
+		}
 		allNodes = append(allNodes, nodes...)
 	}
 

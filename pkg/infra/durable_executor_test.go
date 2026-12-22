@@ -1,0 +1,336 @@
+package infra
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
+)
+
+type recordingCoordinator struct {
+	mu sync.Mutex
+
+	submitFunc    func(context.Context, *model.Operation) (*SubmittedOperation, error)
+	validateFunc  func(context.Context, OperationLease) error
+	submitted     *SubmittedOperation
+	startCalls    int
+	completeCalls int
+	clearCalls    int
+	updateCalls   int
+	lastStatus    model.OpStatus
+}
+
+func (c *recordingCoordinator) Submit(ctx context.Context, op *model.Operation) (*SubmittedOperation, error) {
+	if c.submitFunc != nil {
+		return c.submitFunc(ctx, op)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	op.FencingToken = 1
+	_ = op.Transition(model.OpAccepted)
+	c.submitted = &SubmittedOperation{
+		Operation: *op.Clone(),
+		Lease: OperationLease{
+			ClusterName:  op.ClusterName,
+			OperationID:  op.ID,
+			FencingToken: op.FencingToken,
+		},
+	}
+	return c.submitted, nil
+}
+
+func (c *recordingCoordinator) Acquire(ctx context.Context, clusterName, operationID string) (*OperationLease, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *recordingCoordinator) Start(ctx context.Context, lease OperationLease) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.startCalls++
+	return nil
+}
+
+func (c *recordingCoordinator) Validate(ctx context.Context, lease OperationLease) error {
+	if c.validateFunc != nil {
+		return c.validateFunc(ctx, lease)
+	}
+	return nil
+}
+
+func (c *recordingCoordinator) UpdateTask(ctx context.Context, lease OperationLease, taskID string, status model.TaskStatus, providerID, errMsg string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.updateCalls++
+	return nil
+}
+
+func (c *recordingCoordinator) Complete(ctx context.Context, lease OperationLease, status model.OpStatus, errMsg string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.completeCalls++
+	c.lastStatus = status
+	return nil
+}
+
+func (c *recordingCoordinator) Clear(ctx context.Context, lease OperationLease) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clearCalls++
+	return nil
+}
+
+func durableTestPlan(actions ...InfraAction) *InfraPlan {
+	return &InfraPlan{ClusterName: "prod", DesiredRev: "rev1", Actions: actions}
+}
+
+func durableTestState(names ...string) *model.ClusterResourceState {
+	state := &model.ClusterResourceState{ClusterName: "prod"}
+	for _, name := range names {
+		state.Resources = append(state.Resources,
+			*model.NewResourceState(model.ResourceID{Cluster: "prod", Name: name}, "docker", compute.ResContainer, "rev1"))
+	}
+	return state
+}
+
+func TestDurableExecutor_PersistsBeforeFirstProviderMutation(t *testing.T) {
+	var coord *recordingCoordinator
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			coord.mu.Lock()
+			defer coord.mu.Unlock()
+			if coord.submitted == nil {
+				t.Fatal("provider mutation happened before operation submission")
+			}
+			if coord.submitted.Operation.Status != model.OpAccepted {
+				t.Fatalf("provider saw operation status %s, want accepted", coord.submitted.Operation.Status)
+			}
+			if coord.startCalls != 1 {
+				t.Fatalf("provider saw %d start calls, want 1", coord.startCalls)
+			}
+			return "id-" + n.Name, nil
+		},
+	}
+	exec := NewPlanExecutor(newExecRC(provider))
+	coord = &recordingCoordinator{}
+
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate,
+	})
+	result, op, err := NewOperationExecutor(exec).ExecuteDurable(
+		context.Background(), coord, plan, durableTestState("web"), model.OpTypeApply,
+	)
+	if err != nil {
+		t.Fatalf("ExecuteDurable: %v", err)
+	}
+	if result.HasFailures() {
+		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	}
+	if op.Status != model.OpSucceeded {
+		t.Fatalf("operation status = %s, want succeeded", op.Status)
+	}
+	if coord.completeCalls != 1 || coord.lastStatus != model.OpSucceeded {
+		t.Fatalf("completion = %d/%s, want 1/succeeded", coord.completeCalls, coord.lastStatus)
+	}
+	if coord.updateCalls == 0 {
+		t.Fatal("durable execution must persist task updates")
+	}
+}
+
+func TestDurableExecutor_SubmitFailureSkipsProvider(t *testing.T) {
+	var createCalls atomic.Int32
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			createCalls.Add(1)
+			return "id-" + n.Name, nil
+		},
+	}
+	coord := &recordingCoordinator{
+		submitFunc: func(ctx context.Context, op *model.Operation) (*SubmittedOperation, error) {
+			return nil, ErrClusterBusy
+		},
+	}
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate,
+	})
+
+	_, _, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, durableTestState("web"), model.OpTypeApply,
+	)
+	if !errors.Is(err, ErrClusterBusy) {
+		t.Fatalf("error = %v, want ErrClusterBusy", err)
+	}
+	if createCalls.Load() != 0 {
+		t.Fatalf("provider called %d times after submit failure", createCalls.Load())
+	}
+	if coord.startCalls != 0 || coord.completeCalls != 0 {
+		t.Fatalf("start/complete called after submit failure: %d/%d", coord.startCalls, coord.completeCalls)
+	}
+}
+
+func TestDurableExecutor_StaleLeaseStopsBeforeProvider(t *testing.T) {
+	var createCalls atomic.Int32
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			createCalls.Add(1)
+			return "id-" + n.Name, nil
+		},
+	}
+	coord := &recordingCoordinator{
+		validateFunc: func(ctx context.Context, lease OperationLease) error {
+			return ErrStaleFencingToken
+		},
+	}
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate,
+	})
+
+	result, _, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, durableTestState("web"), model.OpTypeApply,
+	)
+	if err != nil {
+		t.Fatalf("ExecuteDurable returned terminal error for stale action: %v", err)
+	}
+	if createCalls.Load() != 0 {
+		t.Fatalf("provider called %d times with stale lease", createCalls.Load())
+	}
+	if len(result.Results) != 1 || !result.Results[0].FencingError {
+		t.Fatalf("expected a fencing-rejected action, got %#v", result.Results)
+	}
+	if coord.completeCalls != 0 {
+		t.Fatal("stale execution must not commit operation completion")
+	}
+}
+
+func TestDurableExecutor_StaleLeaseStopsLaterLevels(t *testing.T) {
+	var createCalls atomic.Int32
+	var validateCalls atomic.Int32
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			createCalls.Add(1)
+			return "id-" + n.Name, nil
+		},
+	}
+	coord := &recordingCoordinator{
+		validateFunc: func(ctx context.Context, lease OperationLease) error {
+			if validateCalls.Add(1) > 1 {
+				return ErrStaleFencingToken
+			}
+			return nil
+		},
+	}
+	plan := durableTestPlan(
+		InfraAction{ResourceName: "db", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate},
+		InfraAction{ResourceName: "api", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate, DependsOn: []string{"db"}},
+	)
+
+	result, _, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider), WithConcurrency(1))).ExecuteDurable(
+		context.Background(), coord, plan, durableTestState("db", "api"), model.OpTypeApply,
+	)
+	if err != nil {
+		t.Fatalf("ExecuteDurable: %v", err)
+	}
+	if createCalls.Load() != 1 {
+		t.Fatalf("provider calls = %d, want 1 before stale lease", createCalls.Load())
+	}
+	if len(result.Results) != 2 || !result.Results[1].FencingError {
+		t.Fatalf("expected later action to be fencing-rejected: %#v", result.Results)
+	}
+	if coord.completeCalls != 0 {
+		t.Fatal("stale execution must not commit operation completion")
+	}
+}
+
+func TestDurableExecutor_ProviderFailureReleasesOwnershipAndReturnsError(t *testing.T) {
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			return "", errors.New("provider exploded")
+		},
+	}
+	coord := &recordingCoordinator{}
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate,
+	})
+
+	result, op, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, durableTestState("web"), model.OpTypeApply,
+	)
+	if err == nil {
+		t.Fatal("ExecuteDurable returned nil for a provider failure")
+	}
+	if !result.HasFailures() {
+		t.Fatal("execution result must retain provider failure details")
+	}
+	if op.Status != model.OpFailed {
+		t.Fatalf("operation status = %s, want failed", op.Status)
+	}
+	if coord.completeCalls != 1 || coord.lastStatus != model.OpFailed {
+		t.Fatalf("completion = %d/%s, want 1/failed", coord.completeCalls, coord.lastStatus)
+	}
+
+	followUp := model.NewOperation("prod", model.OpTypeApply, "rev2")
+	followUp.FencingToken = 1
+	_ = followUp.Transition(model.OpAccepted)
+	submitted, submitErr := coord.Submit(context.Background(), followUp)
+	if submitErr != nil {
+		t.Fatalf("follow-up submission must not be blocked: %v", submitErr)
+	}
+	if submitted.Existing {
+		t.Fatal("follow-up submission must be new")
+	}
+}
+
+func TestDurableExecutor_DuplicateSubmissionDoesNotReexecute(t *testing.T) {
+	var createCalls atomic.Int32
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			createCalls.Add(1)
+			return "id-" + n.Name, nil
+		},
+	}
+	existing := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	existing.FencingToken = 7
+	_ = existing.Transition(model.OpAccepted)
+	coord := &recordingCoordinator{
+		submitFunc: func(ctx context.Context, op *model.Operation) (*SubmittedOperation, error) {
+			return &SubmittedOperation{
+				Operation: *existing,
+				Lease: OperationLease{
+					ClusterName: "prod", OperationID: existing.ID, FencingToken: 7,
+				},
+				Existing: true,
+			}, nil
+		},
+	}
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate,
+	})
+
+	_, op, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, durableTestState("web"), model.OpTypeApply,
+	)
+	if err != nil {
+		t.Fatalf("ExecuteDurable: %v", err)
+	}
+	if op.ID != existing.ID {
+		t.Fatalf("operation = %s, want original %s", op.ID, existing.ID)
+	}
+	if createCalls.Load() != 0 {
+		t.Fatalf("duplicate submission re-executed provider %d times", createCalls.Load())
+	}
+}

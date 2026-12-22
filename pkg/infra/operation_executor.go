@@ -2,10 +2,17 @@ package infra
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
 )
+
+// durableCompletionTimeout bounds post-execution coordinator writes and Start
+// cleanup. Cancellation of provider work must not prevent terminal outcomes or
+// startup cleanup from being committed, but cleanup must not hang forever.
+const durableCompletionTimeout = 10 * time.Second
 
 // OperationExecutor wraps PlanExecutor and integrates with the Operation/Task
 // model for durable execution tracking and recovery from partial failures.
@@ -20,6 +27,192 @@ func NewOperationExecutor(executor *PlanExecutor) *OperationExecutor {
 
 func NewOperationExecutorWithMetrics(executor *PlanExecutor, m *Metrics) *OperationExecutor {
 	return &OperationExecutor{executor: executor, metrics: m}
+}
+
+func operationForPlan(plan *InfraPlan, clusterState *model.ClusterResourceState, opType model.OpType) *model.Operation {
+	op := model.NewOperation(plan.ClusterName, opType, plan.DesiredRev)
+	for _, action := range plan.Actions {
+		if action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
+			continue
+		}
+		task := model.NewTask(op.ID, action.ResourceName, string(action.Op))
+		op.AddTasks(task)
+	}
+	return op
+}
+
+func ensurePlanResources(plan *InfraPlan, clusterState *model.ClusterResourceState) {
+	for _, action := range plan.Actions {
+		if action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
+			continue
+		}
+		ensureResourceForAction(clusterState, action, plan.DesiredRev)
+	}
+}
+
+func (oe *OperationExecutor) recordTaskResult(op *model.Operation, ar ActionResult) error {
+	task := op.TaskByResource(ar.ResourceName)
+	if task == nil {
+		return nil
+	}
+	if err := task.Transition(model.TaskDispatched); err != nil {
+		return err
+	}
+	if err := task.Transition(model.TaskRunning); err != nil {
+		return err
+	}
+	if ar.Success {
+		task.ProviderID = ar.ProviderID
+		return task.Transition(model.TaskSucceeded)
+	}
+	task.SetError(ar.Error)
+	return task.Transition(model.TaskFailed)
+}
+
+func (oe *OperationExecutor) completeOperation(op *model.Operation, result *ExecutionResult) error {
+	status := model.OpSucceeded
+	if result.Interrupted {
+		status = model.OpInterrupted
+	} else if result.HasFailures() {
+		op.Error = "one or more tasks failed"
+		status = model.OpFailed
+	}
+	return op.Transition(status)
+}
+
+func (oe *OperationExecutor) abortBeforeExecution(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	lease OperationLease,
+	op *model.Operation,
+	cause error,
+) (*ExecutionResult, *model.Operation, error) {
+	result := &ExecutionResult{ClusterName: op.ClusterName, Interrupted: true}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+	defer cancel()
+
+	cancelled := errors.Is(cause, context.Canceled) || ctx.Err() != nil
+	if cancelled {
+		op.SetError("execution canceled before start completed")
+		_ = op.Transition(model.OpInterrupted)
+		if err := coordinator.Complete(cleanupCtx, lease, model.OpInterrupted, op.Error); err == nil {
+			return result, op, coordinatorError("start operation", ErrOperationInterrupted)
+		}
+	}
+
+	if err := coordinator.Clear(cleanupCtx, lease); err != nil {
+		return result, op, errors.Join(
+			coordinatorError("start operation", cause),
+			coordinatorError("clear operation ownership", err),
+		)
+	}
+	return result, op, coordinatorError("start operation", cause)
+}
+
+// ExecuteDurable submits the operation to the coordinator before any provider
+// mutation, executes with the allocated fencing lease, and persists progress
+// and completion through the coordinator. Duplicate submissions return the
+// original operation without re-executing the plan.
+func (oe *OperationExecutor) ExecuteDurable(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	plan *InfraPlan,
+	clusterState *model.ClusterResourceState,
+	opType model.OpType,
+) (*ExecutionResult, *model.Operation, error) {
+	result := &ExecutionResult{ClusterName: plan.ClusterName}
+	if coordinator == nil {
+		return result, nil, ErrInvalidOperationLease
+	}
+
+	op := operationForPlan(plan, clusterState, opType)
+	submitted, err := coordinator.Submit(ctx, op)
+	if err != nil {
+		return result, nil, coordinatorError("submit operation", err)
+	}
+	if submitted == nil {
+		return result, nil, coordinatorError("submit operation", ErrInvalidOperationLease)
+	}
+	if submitted.Existing {
+		return result, submitted.Operation.Clone(), nil
+	}
+
+	op = submitted.Operation.Clone()
+	if err := coordinator.Start(ctx, submitted.Lease); err != nil {
+		return oe.abortBeforeExecution(ctx, coordinator, submitted.Lease, op, err)
+	}
+	if err := op.Transition(model.OpRunning); err != nil {
+		return result, op, coordinatorError("start operation", err)
+	}
+	ensurePlanResources(plan, clusterState)
+
+	opCtx := &operationContext{
+		id:          op.ID,
+		opType:      op.Type,
+		revision:    op.Revision,
+		lease:       &submitted.Lease,
+		coordinator: coordinator,
+	}
+	result = oe.executor.execute(ctx, plan, clusterState, opCtx)
+
+	// Provider execution observes the caller's cancellation, but terminal
+	// bookkeeping must still be committed when that cancellation interrupts the
+	// operation. Detach only the post-execution coordinator writes and bound them
+	// so a failed coordinator cannot hang the caller forever.
+	completionCtx, cancelCompletion := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+	defer cancelCompletion()
+
+	for _, ar := range result.Results {
+		if ar.FencingError {
+			continue
+		}
+		task := op.TaskByResource(ar.ResourceName)
+		if task == nil {
+			continue
+		}
+		if err := oe.recordTaskResult(op, ar); err != nil {
+			return result, op, coordinatorError("record task", err)
+		}
+		if ar.Success {
+			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
+			if err == nil {
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
+			}
+			if err == nil {
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
+			}
+		} else {
+			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
+			if err == nil {
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
+			}
+			if err == nil {
+				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskFailed, "", ar.Error)
+			}
+		}
+		if err != nil {
+			return result, op, coordinatorError("persist task progress", err)
+		}
+	}
+
+	if opCtx.fencingRejected.Load() {
+		return result, op, nil
+	}
+
+	if err := oe.completeOperation(op, result); err != nil {
+		return result, op, coordinatorError("complete operation", err)
+	}
+	completeErr := coordinator.Complete(completionCtx, submitted.Lease, op.Status, op.Error)
+	if completeErr != nil {
+		return result, op, coordinatorError("complete operation", completeErr)
+	}
+	switch op.Status {
+	case model.OpFailed:
+		return result, op, coordinatorError("execute operation", fmt.Errorf("%w: %s", ErrOperationFailed, op.Error))
+	case model.OpInterrupted:
+		return result, op, coordinatorError("execute operation", ErrOperationInterrupted)
+	}
+	return result, op, nil
 }
 
 // ExecuteWithOperation creates an Operation from the plan, executes it,

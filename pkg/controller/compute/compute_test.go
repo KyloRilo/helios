@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -409,6 +410,91 @@ func TestGetExpectedStatusesDefault(t *testing.T) {
 	if statuses != nil {
 		t.Errorf("expected nil for unknown action but got %v", statuses)
 	}
+	if statuses := action.getExpectedStatusesForType(compute.ResContainer); statuses != nil {
+		t.Errorf("expected nil for unknown action and type but got %v", statuses)
+	}
+	if action.isValidStatus(compute.NewNode()) {
+		t.Error("expected unknown action to be invalid for any status")
+	}
+}
+
+func TestNodeActionLifecycleOperation(t *testing.T) {
+	cases := []struct {
+		action NodeAction
+		want   compute.LifecycleOperation
+		ok     bool
+	}{
+		{NodeActionCreate, compute.LifecycleCreate, true},
+		{NodeActionStart, compute.LifecycleStart, true},
+		{NodeActionStop, compute.LifecycleStop, true},
+		{NodeActionRemove, compute.LifecycleRemove, true},
+		{NodeAction("Invalid"), "", false},
+	}
+
+	for _, tc := range cases {
+		got, ok := tc.action.lifecycleOperation()
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("%q lifecycleOperation() = %q, %v; want %q, %v", tc.action, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestNodeActionLifecycleGuardrails(t *testing.T) {
+	cases := []struct {
+		name   string
+		action NodeAction
+		rt     compute.ResourceType
+		status compute.Status
+		valid  bool
+	}{
+		{"create container from ready", NodeActionCreate, compute.ResContainer, compute.Ready, true},
+		{"create container from destroyed", NodeActionCreate, compute.ResContainer, compute.Destroyed, true},
+		{"create container from created", NodeActionCreate, compute.ResContainer, compute.Created, false},
+		{"create VPC from ready", NodeActionCreate, compute.ResVPC, compute.Ready, true},
+		{"create zero type defaults to container", NodeActionCreate, "", compute.Ready, true},
+		{"start container from created", NodeActionStart, compute.ResContainer, compute.Created, true},
+		{"start container from down", NodeActionStart, compute.ResContainer, compute.Down, true},
+		{"start container from ready", NodeActionStart, compute.ResContainer, compute.Ready, false},
+		{"stop container from up", NodeActionStop, compute.ResContainer, compute.Up, true},
+		{"stop container from created", NodeActionStop, compute.ResContainer, compute.Created, false},
+		{"remove container from created", NodeActionRemove, compute.ResContainer, compute.Created, true},
+		{"remove container from down", NodeActionRemove, compute.ResContainer, compute.Down, true},
+		{"remove container from destroyed", NodeActionRemove, compute.ResContainer, compute.Destroyed, false},
+		{"start VPC unsupported", NodeActionStart, compute.ResVPC, compute.Created, false},
+		{"stop VPC unsupported", NodeActionStop, compute.ResVPC, compute.Up, false},
+		{"remove VPC from created", NodeActionRemove, compute.ResVPC, compute.Created, true},
+		{"remove VPC from down", NodeActionRemove, compute.ResVPC, compute.Down, false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := compute.NewNode(
+				compute.WithName("node"),
+				compute.WithResourceType(tc.rt),
+				compute.WithStatus(tc.status),
+			)
+			wantStatuses := compute.LifecycleStatuses(tc.rt, mustLifecycleOperation(t, tc.action))
+			gotStatuses := tc.action.getExpectedStatusesForType(tc.rt)
+			if !slices.Equal(gotStatuses, wantStatuses) {
+				t.Fatalf("getExpectedStatusesForType() = %v, want %v", gotStatuses, wantStatuses)
+			}
+			if got := tc.action.isValidStatus(node); got != tc.valid {
+				t.Fatalf("isValidStatus() = %v, want %v", got, tc.valid)
+			}
+			if err := isValidStatus(node, tc.action); (err == nil) != tc.valid {
+				t.Fatalf("isValidStatus() error = %v, want valid %v", err, tc.valid)
+			}
+		})
+	}
+}
+
+func mustLifecycleOperation(t *testing.T, action NodeAction) compute.LifecycleOperation {
+	t.Helper()
+	op, ok := action.lifecycleOperation()
+	if !ok {
+		t.Fatalf("expected valid lifecycle operation for %q", action)
+	}
+	return op
 }
 
 func TestParseRestartPolicy(t *testing.T) {
