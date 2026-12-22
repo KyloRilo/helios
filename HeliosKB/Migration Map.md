@@ -9,7 +9,7 @@ source_paths:
   - .github/workflows/backlog-issues.yml
   - scripts/backlog/sync_issues.py
   - docs/backlog/2026-12-20-obsidian-documentation.md
-verified: 2026-12-20
+verified: 2026-12-22
 tags:
   - migration
   - navigation
@@ -20,6 +20,12 @@ tags:
 > Working disposition for HELIOS-270. Legacy `docs/` remains authoritative and unchanged until the HELIOS-296 cutover. Final dispositions must be reviewed in HELIOS-295 before any file is removed.
 
 This map accounts for every path tracked under `docs/` as of 2026-12-20. It records where knowledge should live, which repository-owned references need attention, and what must remain intact. The tag comparison baseline and final review state will be filled by HELIOS-295/296.
+
+## Vault-root integration handoff (pending decision)
+
+**HELIOS-295 owns integration of a concrete path conflict; this map does not resolve it.** This PR uses `HeliosKB/`, while the merge target retains `knowledge/Home.md` and `knowledge/Migration Map.md` from the merged HELIOS-270 foundation. The retained backlog and [HELIOS-271 (#87)](https://github.com/KyloRilo/helios/issues/87) name `knowledge/System Architecture.md`; [PR #121](https://github.com/KyloRilo/helios/pull/121) adds `knowledge/modules/Domain Model.md`. The branch's current vault-internal relative links resolve inside `HeliosKB/`, but merging two roots would leave the canonical location ambiguous.
+
+The exact question pending with Sol is: **should PR #114 restore `knowledge/` before merge, or is `HeliosKB/` approved as a global rename requiring owner-approved reconciliation?** If `knowledge/` is selected, restore that root and verify no `HeliosKB/`-only paths remain. If a global rename is approved, reconcile the backlog, merged-foundation references, affected subject branches, links, and automation under owner approval. In either case, do not treat this note as the decision. [HELIOS-295 (#111)](https://github.com/KyloRilo/helios/issues/111) must verify the single root and [HELIOS-296 (#112)](https://github.com/KyloRilo/helios/issues/112) must apply any approved cutover updates together; historical merged backlog text stays unchanged absent an approved migration.
 
 ## Disposition rules
 

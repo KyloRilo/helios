@@ -5,7 +5,7 @@ source_paths:
   - AGENTS.md
   - docs
   - docs/backlog/2026-12-20-obsidian-documentation.md
-verified: 2026-12-20
+verified: 2026-12-22
 tags:
   - navigation
   - governance
@@ -14,6 +14,8 @@ tags:
 # Helios Knowledge Base
 
 > **Migration in progress:** the legacy [`docs/`](../docs/) tree remains the authoritative repository guidance until HELIOS-296 completes cutover. This vault currently contains its foundation only, not the completed subject documentation.
+
+> **Vault-root integration handoff (HELIOS-295):** this PR uses `HeliosKB/`, while the merge target still has `knowledge/Home.md` and `knowledge/Migration Map.md` from HELIOS-270. The retained backlog and [HELIOS-271 (#87)](https://github.com/KyloRilo/helios/issues/87) name `knowledge/System Architecture.md`, and open [PR #121](https://github.com/KyloRilo/helios/pull/121) adds `knowledge/modules/Domain Model.md`. These are parallel roots, not a decision made by this note. The root decision is pending with Sol: either this PR restores `knowledge/` before merge, or an owner-approved global `HeliosKB/` rename reconciles the backlog, merged foundation, affected subject branches, links, and automation. Current vault-internal links resolve within this branch's `HeliosKB/` tree. When the decision lands, [HELIOS-295 (#111)](https://github.com/KyloRilo/helios/issues/111) and [HELIOS-296 (#112)](https://github.com/KyloRilo/helios/issues/112) must verify one final root and update this Home, System Architecture, and Migration Map together.
 
 Helios is a Go proof-of-concept for orchestrating container and compute workloads from HCL manifests. This vault is being built as a source-verified, maintainable map of the implementation. It is designed to work as plain Markdown in GitHub or an ordinary editor; Obsidian graph, backlink, and property views are optional conveniences.
 
@@ -50,7 +52,7 @@ Implementation-oriented notes for the major subsystems.
 - **Reconciliation and Recovery** — observation, drift, report/correction behavior, retry, recovery, and runtime signals.
 - **Compute and Storage Controllers** — the legacy controller delegation chain, Docker implementation, cloud shims, and storage status.
 - **Provider System and Composition** — provider capabilities, Docker/AWS support, registration, translation, expansion, and credentials.
-- **Service Orchestration** — Core, leader, and worker responsibilities, bootstrap, lifecycle, and build delegation.
+- **Service Orchestration** — Core, leader, and worker responsibilities, bootstrap, lifecycle, and the boundary between wired and unwired build handling.
 - **Cluster Coordination** — Proto.Actor, Consul lifecycle, Raft services/FSM, Vault, and coordination topology.
 - **API and Messaging** — protobuf message groups, actor grain contracts, and request/response flows.
 - **CLI and Entrypoints** — commands, flags, CLI composition, leader/worker startup, and execution modes.
