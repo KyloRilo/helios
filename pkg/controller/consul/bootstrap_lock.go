@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -123,6 +124,7 @@ type bootstrapLockManager struct {
 	kv             bootstrapLockKV
 	newLock        func(*api.LockOptions) (bootstrapLock, error)
 	newSession     func(cluster string) (bootstrapSession, error)
+	newSessionCtx  func(context.Context, string) (bootstrapSession, error)
 	acquireTimeout time.Duration
 	retryAttempts  int
 	retryBaseDelay time.Duration
@@ -146,9 +148,9 @@ func newBootstrapLockManager(client *api.Client) *bootstrapLockManager {
 		newLock: func(opts *api.LockOptions) (bootstrapLock, error) {
 			return client.LockOpts(opts)
 		},
-		newSession: func(cluster string) (bootstrapSession, error) {
+		newSessionCtx: func(ctx context.Context, cluster string) (bootstrapSession, error) {
 			entry := bootstrapSessionEntry(cluster)
-			id, _, err := client.Session().Create(entry, nil)
+			id, _, err := client.Session().Create(entry, (&api.WriteOptions{}).WithContext(ctx))
 			if err != nil {
 				return nil, err
 			}
@@ -157,9 +159,26 @@ func newBootstrapLockManager(client *api.Client) *bootstrapLockManager {
 				done: make(chan struct{}),
 				lost: make(chan struct{}),
 			}
+			ttl, err := time.ParseDuration(entry.TTL)
+			if err != nil {
+				session.Stop()
+				return nil, fmt.Errorf("parsing session TTL: %w", err)
+			}
 			go func() {
-				defer session.markLost()
-				err := client.Session().RenewPeriodic(entry.TTL, id, &api.WriteOptions{}, session.done)
+				err := maintainSession(ttl, session.done, func(renewCtx context.Context) error {
+					entry, _, err := client.Session().Renew(id, (&api.WriteOptions{}).WithContext(renewCtx))
+					if err != nil {
+						return err
+					}
+					if entry == nil {
+						return api.ErrSessionExpired
+					}
+					return nil
+				})
+				session.markLost()
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = client.Session().Destroy(id, (&api.WriteOptions{}).WithContext(ctx))
+				cancel()
 				if err != nil && !errors.Is(err, context.Canceled) {
 					log.Printf("bootstrap: consul session %s renewal stopped: %v", id, err)
 				}
@@ -183,6 +202,44 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 		return ctx.Err()
 	case <-timer.C:
 		return nil
+	}
+}
+
+// maintainSession renews before the TTL expires, bounds each renew request so
+// it cannot consume the whole TTL, and retries transient failures every second.
+func maintainSession(ttl time.Duration, done <-chan struct{}, renew func(context.Context) error) error {
+	interval := ttl / 2
+	if interval <= 0 {
+		interval = time.Millisecond
+	}
+	lastRenew := time.Now()
+	var lastErr error
+	for {
+		if time.Since(lastRenew) > ttl {
+			return lastErr
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-timer.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			err := renew(ctx)
+			cancel()
+			if err != nil {
+				lastErr = err
+				interval = time.Second
+				continue
+			}
+			lastRenew = time.Now()
+			interval = ttl / 2
+			if interval <= 0 {
+				interval = time.Millisecond
+			}
+		case <-done:
+			if !timer.Stop() {
+				<-timer.C
+			}
+			return nil
+		}
 	}
 }
 
@@ -232,6 +289,11 @@ func transientConsulError(err error) bool {
 	var statusErr api.StatusError
 	if errors.As(err, &statusErr) {
 		return statusErr.Code == 429 || statusErr.Code >= 500
+	}
+	for _, code := range []int{500, 502, 503, 504} {
+		if strings.Contains(err.Error(), fmt.Sprintf("Unexpected response code: %d", code)) {
+			return true
+		}
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary())
@@ -289,7 +351,7 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 			return nil, fmt.Errorf("acquiring bootstrap lock: %w", err)
 		}
 
-		session, err := m.newSession(cluster)
+		session, err := m.createSession(ctx, cluster)
 		if err != nil {
 			lastErr = fmt.Errorf("creating bootstrap lock session: %w", err)
 			if !transientConsulError(err) || attempt == attempts-1 {
@@ -317,6 +379,16 @@ func (m *bootstrapLockManager) acquire(ctx context.Context, cluster, owner strin
 		}
 	}
 	return nil, lastErr
+}
+
+func (m *bootstrapLockManager) createSession(ctx context.Context, cluster string) (bootstrapSession, error) {
+	if m.newSessionCtx != nil {
+		return m.newSessionCtx(ctx, cluster)
+	}
+	if m.newSession != nil {
+		return m.newSession(cluster)
+	}
+	return nil, fmt.Errorf("bootstrap session factory is not configured")
 }
 
 func (m *bootstrapLockManager) acquireWithSession(ctx context.Context, cluster, owner string, session bootstrapSession) (*BootstrapLockLease, error) {
