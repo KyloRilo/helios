@@ -3,7 +3,6 @@ package compute
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -28,40 +27,43 @@ const (
 	NodeActionRemove NodeAction = "Remove"
 )
 
-func (n NodeAction) getExpectedStatuses() []compute.Status {
+func (n NodeAction) lifecycleOperation() (compute.LifecycleOperation, bool) {
 	switch n {
 	case NodeActionCreate:
-		return []compute.Status{compute.Ready, compute.Destroyed}
+		return compute.LifecycleCreate, true
 	case NodeActionStart:
-		return []compute.Status{compute.Created, compute.Down}
+		return compute.LifecycleStart, true
 	case NodeActionStop:
-		return []compute.Status{compute.Up}
+		return compute.LifecycleStop, true
 	case NodeActionRemove:
-		return []compute.Status{compute.Created, compute.Down}
+		return compute.LifecycleRemove, true
 	default:
+		return "", false
+	}
+}
+
+func (n NodeAction) getExpectedStatuses() []compute.Status {
+	op, ok := n.lifecycleOperation()
+	if !ok {
 		return nil
 	}
+	return compute.LifecycleStatuses(compute.ResContainer, op)
 }
 
 func (n NodeAction) getExpectedStatusesForType(rt compute.ResourceType) []compute.Status {
-	if !rt.IsStartable() {
-		switch n {
-		case NodeActionCreate:
-			return []compute.Status{compute.Ready, compute.Destroyed}
-		case NodeActionStart, NodeActionStop:
-			return nil
-		case NodeActionRemove:
-			return []compute.Status{compute.Created}
-		default:
-			return nil
-		}
+	op, ok := n.lifecycleOperation()
+	if !ok {
+		return nil
 	}
-	return n.getExpectedStatuses()
+	return compute.LifecycleStatuses(rt, op)
 }
 
 func (n NodeAction) isValidStatus(node *compute.Node) bool {
-	expected := n.getExpectedStatusesForType(node.EffectiveType())
-	return slices.Contains(expected, node.Status)
+	op, ok := n.lifecycleOperation()
+	if !ok {
+		return false
+	}
+	return compute.CanPerformLifecycleOperation(node.EffectiveType(), node.Status, op)
 }
 
 func IsValidProvider(p Provider) bool {
