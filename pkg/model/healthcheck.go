@@ -86,6 +86,32 @@ func HealthcheckSpecsToCompute(healthchecks []HealthcheckSpec) []compute.Healthc
 	return result
 }
 
+func HealthcheckSpecsFromCompute(healthchecks []compute.Healthcheck) []HealthcheckSpec {
+	result := make([]HealthcheckSpec, len(healthchecks))
+	for i, hc := range healthchecks {
+		result[i] = HealthcheckSpec{
+			Name:                   hc.Name,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			Test:                   hc.Test,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			Args:                   append([]string(nil), hc.Args...),
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			Retries:                hc.Retries,
+			StartPeriod:            hc.StartPeriod,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
+		}
+	}
+	return result
+}
+
 func healthcheckProbes(healthchecks []Healthcheck) []compute.HealthcheckProbe {
 	probes := make([]compute.HealthcheckProbe, len(healthchecks))
 	for i, hc := range healthchecks {

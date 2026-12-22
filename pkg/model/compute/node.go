@@ -372,7 +372,9 @@ func WithHealthcheck(hc *Healthcheck) NodeOption {
 	return func(node *Node) {
 		node.Healthcheck = hc
 		if hc != nil {
-			node.Healthchecks = []Healthcheck{*hc}
+			healthcheck := *hc
+			healthcheck.Args = append([]string(nil), hc.Args...)
+			node.Healthchecks = []Healthcheck{healthcheck}
 		} else {
 			node.Healthchecks = nil
 		}

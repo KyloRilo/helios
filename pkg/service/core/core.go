@@ -337,17 +337,8 @@ func NodeFromService(svc model.HService) *compute.Node {
 		}(),
 	}
 
-	for _, hc := range svc.Healthchecks {
-		if hc.Test != "" {
-			opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
-				Test:        hc.Test,
-				Interval:    hc.Interval,
-				Timeout:     hc.Timeout,
-				Retries:     hc.Retries,
-				StartPeriod: hc.StartPeriod,
-			}))
-			break
-		}
+	if len(svc.Healthchecks) > 0 {
+		opts = append(opts, compute.WithHealthchecks(model.HealthchecksToCompute(svc.Healthchecks)))
 	}
 
 	if svc.Resources != nil {

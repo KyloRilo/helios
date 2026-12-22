@@ -1,6 +1,7 @@
 package infra
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model"
@@ -349,10 +350,21 @@ func TestDockerExpander_HealthcheckPreserved(t *testing.T) {
 			Image: "myapp:v1",
 			Healthchecks: []model.HealthcheckSpec{
 				{
-					Test:     "curl -f http://localhost/health",
+					Name:     "http",
+					HTTP:     "http://localhost:8080/health",
 					Interval: "10s",
-					Timeout:  "5s",
-					Retries:  3,
+				},
+				{
+					Name:        "cmd",
+					Test:        "curl -f http://localhost/health",
+					Interval:    "10s",
+					Timeout:     "5s",
+					Retries:     3,
+					StartPeriod: "2s",
+				},
+				{
+					Name: "tcp",
+					TCP:  "localhost:9090",
 				},
 			},
 		},
@@ -367,6 +379,68 @@ func TestDockerExpander_HealthcheckPreserved(t *testing.T) {
 
 	if len(expanded.Resources) != 1 {
 		t.Fatalf("expected 1 resource, got %d", len(expanded.Resources))
+	}
+	got := expanded.Resources[0]
+	if len(got.Service.Healthchecks) != 3 {
+		t.Fatalf("healthchecks not preserved: %#v", got.Service.Healthchecks)
+	}
+	for i, want := range resource.Service.Healthchecks {
+		if !reflect.DeepEqual(got.Service.Healthchecks[i], want) {
+			t.Fatalf("healthcheck %d = %#v, want %#v", i, got.Service.Healthchecks[i], want)
+		}
+	}
+}
+
+func TestMergeDesiredServicePreservesAllHealthchecks(t *testing.T) {
+	node := &compute.Node{}
+	resource := model.DesiredResource{
+		Service: model.ServiceSpec{
+			Healthchecks: []model.HealthcheckSpec{
+				{Name: "http", HTTP: "http://localhost:8080/health"},
+				{Name: "cmd", Test: "curl -f localhost", Args: []string{"--retry", "3"}},
+			},
+		},
+	}
+
+	mergeDesiredService(node, resource)
+
+	if len(node.Healthchecks) != 2 {
+		t.Fatalf("merged healthchecks = %#v, want 2", node.Healthchecks)
+	}
+	if node.Healthcheck == nil || node.Healthcheck.Name != "cmd" {
+		t.Fatalf("legacy healthcheck = %#v, want cmd", node.Healthcheck)
+	}
+	resource.Service.Healthchecks[1].Args[0] = "--changed"
+	if node.Healthchecks[1].Args[0] != "--retry" {
+		t.Fatal("merged healthchecks must not alias source args")
+	}
+}
+
+func TestFlattenDeepCopiesHealthchecks(t *testing.T) {
+	resource := compute.NewNode(
+		compute.WithName("api"),
+		compute.WithHealthchecks([]compute.Healthcheck{
+			{Name: "cmd", Test: "curl -f localhost", Args: []string{"--retry", "3"}},
+			{Name: "script", Args: []string{"/bin/check", "--ready"}},
+		}),
+	)
+	construct := &testConstruct{name: "app", resources: []*compute.Node{resource}}
+
+	nodes := Flatten(construct, NewScope("prod"))
+	if len(nodes) != 1 || len(nodes[0].Healthchecks) != 2 {
+		t.Fatalf("flattened healthchecks = %#v, want 2", nodes)
+	}
+	resource.Healthchecks[0].Args[0] = "--changed"
+	resource.Healthchecks[1].Args[0] = "/bin/changed"
+	resource.Healthcheck.Args[0] = "--legacy-changed"
+	if nodes[0].Healthchecks[0].Args[0] != "--retry" {
+		t.Fatal("flattened runtime healthcheck must not alias the source args")
+	}
+	if nodes[0].Healthchecks[1].Args[0] != "/bin/check" {
+		t.Fatal("flattened healthchecks must not alias the source slice")
+	}
+	if nodes[0].Healthcheck.Args[0] != "--retry" {
+		t.Fatal("flattened legacy healthcheck must not alias the source args")
 	}
 }
 

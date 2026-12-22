@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	dockerProvider "github.com/KyloRilo/helios/pkg/provider/docker"
@@ -41,6 +42,31 @@ func (agreementTestController) NodeStatus(context.Context, *compute.Node) (compu
 	return compute.Ready, nil
 }
 
+func TestNodeFromServicePreservesAllHealthchecks(t *testing.T) {
+	svc := model.HService{
+		Name:  "api",
+		Image: "nginx:alpine",
+		Healthchecks: []model.Healthcheck{
+			{Name: "http", HTTP: "http://localhost:8080/health"},
+			{Name: "cmd", Test: "curl -f localhost"},
+			{Name: "script", Args: []string{"/bin/check", "--ready"}},
+		},
+	}
+
+	node := NodeFromService(svc)
+	if len(node.Healthchecks) != len(svc.Healthchecks) {
+		t.Fatalf("node lost healthchecks: %#v", node.Healthchecks)
+	}
+	if node.Healthcheck == nil || node.Healthcheck.Name != "cmd" {
+		t.Fatalf("runtime healthcheck = %#v, want cmd", node.Healthcheck)
+	}
+
+	svc.Healthchecks[2].Args[0] = "/bin/changed"
+	if node.Healthchecks[2].Args[0] != "/bin/check" {
+		t.Fatal("node must not alias the source healthcheck args")
+	}
+}
+
 func TestDockerConsulHealthcheckAgreement(t *testing.T) {
 	svc := model.HService{
 		Name:     "api",
@@ -72,36 +98,17 @@ func TestDockerConsulHealthcheckAgreement(t *testing.T) {
 			},
 		},
 	}
-	resource := model.DesiredResource{
-		ID:       model.ResourceID{Cluster: "prod", Name: "api"},
-		Provider: "docker",
-		Service: model.ServiceSpec{
-			Image: svc.Image,
-			Healthchecks: []model.HealthcheckSpec{
-				{
-					Name:          "http",
-					HTTP:          "http://localhost:8080/health",
-					Method:        "GET",
-					Interval:      "10s",
-					Timeout:       "2s",
-					TLSSkipVerify: true,
-				},
-				{
-					Name:        "cmd",
-					Test:        "curl -f localhost",
-					Interval:    "5s",
-					Timeout:     "1s",
-					Retries:     3,
-					StartPeriod: "2s",
-				},
-				{
-					Name:     "tcp",
-					TCP:      "localhost:9090",
-					Interval: "15s",
-					Timeout:  "3s",
-				},
-			},
-		},
+	desired := model.NewDesiredState(model.HCluster{Name: "prod", Services: []model.HService{svc}})
+	expanded, err := infra.ExpandServices(desired, infra.NewDefaultExpanderRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(expanded.Resources) != 1 {
+		t.Fatalf("expanded resources = %d, want 1", len(expanded.Resources))
+	}
+	resource := expanded.Resources[0]
+	if len(resource.Service.Healthchecks) != 3 {
+		t.Fatalf("expanded resource lost healthchecks: %#v", resource.Service.Healthchecks)
 	}
 	provider, err := dockerProvider.NewWithController(agreementTestController{newTestProvider()})
 	if err != nil {
