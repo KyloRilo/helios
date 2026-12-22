@@ -18,7 +18,7 @@ Checked against `origin/master` at `0fa4d3e`, the canonical backlog, all GitHub 
 
 ### Validation and environment limits
 
-This batch requires source-level verification before the story can be marked complete. CI parsing checks batch structure and dependencies; it does not verify the story's source-behavior claims. The current Windows workspace has no usable Python launcher: `python3` and `py` do not run `scripts/backlog/sync_issues.py`. Local parser validation therefore remains unrun here and must be performed elsewhere or after Python installation. No unrun check may be reported as passing.
+This batch requires source-level verification before the story can be marked complete. CI parsing checks batch structure and dependencies; it does not verify the story's source-behavior claims or render diagrams. Passing CI is not evidence that a behavioral claim, rollback guarantee, or Mermaid diagram has been validated. The current Windows workspace has no usable Python launcher: `python3` and `py` do not run `scripts/backlog/sync_issues.py`. Local parser validation therefore remains unrun here and must be performed elsewhere or after Python installation. No unrun check may be reported as passing.
 
 ### Definition of done for this batch
 
@@ -75,8 +75,10 @@ This story is documentation-only. It does not implement missing wiring, recovery
 ### Deliverables
 
 - `knowledge/concepts/Operations and Fencing.md` additions owned with HELIOS-278, or a distinctly scoped canonical transition note under `knowledge/operations/` if the vault ownership review assigns it there
-- A concise "Supported and unsupported paths" section near the top of the guide, visible before the detailed diagrams, explicitly covering in-memory-only Core workflows, durable primitives without end-to-end wiring, automatic migration, mixed-path coordination, downgrade/rollback, and any compatibility guarantee not established by source
+- A concise "Supported and unsupported paths" section near the top of the guide, visible before the detailed diagrams, explicitly covering in-memory-only Core workflows, durable primitives without end-to-end wiring, automatic migration, mixed-path coordination, downgrade/rollback, and any compatibility guarantee not established by source. Include concrete supported examples and explicitly unsupported examples, including "no provider side-effect rollback by fencing" and "no automatic mixed-path coordination"
+- A compact story/dependency table for HELIOS-210, 212, 213, 214, 255, 256, 222, 271, 277, 278, 280, 288, and 224 with each owner’s role, linked from the transition section for navigability
 - Mermaid submit-to-completion, cancellation/failure, and acquisition/leadership-recovery diagrams kept deliberately small, plus an explicit transition/compatibility matrix
+- A "Common transition pitfalls and recovery" section covering deployment/switching considerations, backward compatibility, unexpected operation states, and recovery/error handling, linked to the relevant owner instead of duplicating implementation details
 - Links from the relevant architecture/operations notes without duplicating their canonical content
 - The two source-feedback links and a source-revision note separating merged behavior, PR #116 behavior, and future wiring
 
@@ -86,7 +88,7 @@ This story is documentation-only. It does not implement missing wiring, recovery
 - [ ] Cancellation and retryable failure paths show when accepted or running records remain, when ownership is released, and which terminal outcomes are committed; unpersisted or uncertain outcomes are labeled rather than implied.
 - [ ] A leadership-change/recovery diagram distinguishes leader verification, stale-token rejection, already-dispatched provider effects, snapshot restoration, `acquire_operation`, and the observation/resume work still owned by HELIOS-212/213/256.
 - [ ] Every arrow identifies the actual caller and callee, and claims distinguish Raft log/proposal behavior, FSM apply behavior, in-memory queries, provider side effects, and Consul desired/resource state.
-- [ ] A transition matrix identifies which current workflows call `ExecuteWithOperation`, which callers can invoke `ExecuteDurable`, what prerequisites each path has, and which paths remain unwired on the source revision. It explicitly separates Core apply/teardown and reconciliation integration from direct executor callers, and links each divergence to its implementation owner.
+- [ ] A transition matrix identifies which current workflows call `ExecuteWithOperation`, which callers can invoke `ExecuteDurable`, what prerequisites each path has, and which paths remain unwired on the source revision. It explicitly separates Core apply/teardown and reconciliation integration from direct executor callers, links each divergence to its implementation owner, and gives concrete migration/placeholder guidance until the follow-on wiring lands.
 - [ ] Coexistence and rollback/fallback guidance states what is actually supported and explicitly lists unsupported guarantees, including the absence of automatic migration or mixed-path coordination unless source establishes it; it never implies that an in-memory operation becomes durable by changing only its display status. Unknown downgrade, mixed-version, and rollback behavior is labeled unsupported or undecided rather than left implicit.
 - [ ] Operation-record and snapshot compatibility notes cover supported schema versions, generation counters, idempotency keys/payload fingerprints, exact completion retries, terminal records, and unknown/future versions using only source-backed behavior.
 - [ ] Operator and developer guidance identifies which follow-on story owns each missing transition: Core apply/teardown and history (HELIOS-255), reconciliation (HELIOS-222), leader recovery (HELIOS-212), resume/observation (HELIOS-256), worker fencing (HELIOS-213), and timeout/retry/intervention policy (HELIOS-214).
