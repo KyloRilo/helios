@@ -71,6 +71,8 @@ func (a AwsCtrl) waitForExit(_ context.Context, _ *compute.Node) (int64, error) 
 	return 0, legacyAWSUnsupported("waitForExit")
 }
 
+// newAwsCtrl performs local credential-shape and context validation only; it
+// does not create an AWS client or verify credentials over the network.
 func newAwsCtrl(ctx context.Context, creds AwsCreds) (CtrlShim, error) {
 	hasAccessKey := creds.AccessKeyID != ""
 	hasSecretKey := creds.SecretAccessKey != ""
