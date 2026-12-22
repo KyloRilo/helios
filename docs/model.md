@@ -137,7 +137,6 @@ The legacy `graph.Diff` path still only diffs 5 fields: image, command, entrypoi
 
 ## Known Issues
 
-- **`AddTags` value receiver** (`compute/node.go`) — operates on a copy; tag mutations silently lost
 - **`OptionsApplier` interface mismatch** (`compute/node.go`) — interface signature doesn't match `NodeOption.Apply`; never satisfied
 - **Limited plan diff** (`graph/plan.go`) — only compares 5 of 20+ node fields
 - **`WorkerConfig` minimal** (`config.go`) — has `Name`, `ClusterName`, `Host`, `Port`, `ProjectDir` but no custom validation
