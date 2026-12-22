@@ -754,19 +754,32 @@ func (f *OperationFSM) GetOperation(id string) *model.Operation {
 	return op.Clone()
 }
 
+// GetOperationByIdempotencyKey returns the operation for key only when it is
+// unambiguous across clusters. It returns nil when multiple clusters use key.
+//
+// Deprecated: use GetOperationByClusterIdempotencyKey.
 func (f *OperationFSM) GetOperationByIdempotencyKey(key string) *model.Operation {
 	f.mtx.RLock()
 	defer f.mtx.RUnlock()
+	var match *model.Operation
 	for indexKey, opID := range f.idempotencyIdx {
 		_, indexedKey, ok := strings.Cut(indexKey, "\x00")
 		if !ok || indexedKey != key {
 			continue
 		}
-		if op := f.operations[opID]; op != nil {
-			return op.Clone()
+		op := f.operations[opID]
+		if op == nil {
+			continue
 		}
+		if match != nil && match.ID != op.ID {
+			return nil
+		}
+		match = op
 	}
-	return nil
+	if match == nil {
+		return nil
+	}
+	return match.Clone()
 }
 
 func (f *OperationFSM) GetOperationByClusterIdempotencyKey(clusterName, key string) *model.Operation {
