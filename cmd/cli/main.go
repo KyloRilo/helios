@@ -297,16 +297,15 @@ func runInfraGraph(cluster *model.HCluster, dot bool) error {
 	}
 
 	ig := infra.BuildInfraGraph(expanded)
+	if ig.Err != nil {
+		return fmt.Errorf("infrastructure graph is invalid: %w", ig.Err)
+	}
 
 	if dot {
 		fmt.Print(ig.RenderDOT())
 	} else {
 		fmt.Print(ig.RenderText())
 	}
-	if ig.Err != nil {
-		return fmt.Errorf("infrastructure graph is invalid: %w", ig.Err)
-	}
-
 	return nil
 }
 
