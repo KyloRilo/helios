@@ -84,7 +84,7 @@ These are deployment profiles for Helios itself. They are not a separate HCL sch
 |---|---|
 | `bin/helios/bootstrap.cluster.hcl` | Defines the ephemeral bootstrap service that mounts a user/cluster manifest, leader config, host project directory, and Docker socket. It sets `HELIOS_BOOTSTRAP=true`. |
 | `bin/helios/local-dev.cluster.hcl` | Defines Vault, an OTel collector, Consul servers, leader services, and worker services using variables, locals, objects, and dynamic service blocks. |
-| `bin/helios/local.cluster.hcl` | An older/smaller local profile with Consul, LocalStack, a leader-like `core`, a worker, and an `api` service. Some paths referenced by this file are historical and must be checked before use. |
+| `bin/helios/local.cluster.hcl` | A local profile with Consul, LocalStack, a leader-like `core`, and a worker. Its current Dockerfiles are `bin/docker/leader.Dockerfile` and `bin/docker/worker.Dockerfile`. |
 
 The bootstrap manifest is consumed by the **CLI**. The internal cluster manifest is mounted at `/helios/manifest/cluster.hcl` and consumed by the **ephemeral leader process** started from the bootstrap service. The `LeaderConfig` mounted alongside it is a separate HCL type, not an `HCluster` manifest.
 
