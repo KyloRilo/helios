@@ -311,12 +311,37 @@ func (f *OperationFSM) applyCompleteOperation(data json.RawMessage) interface{} 
 	if err := json.Unmarshal(data, &p); err != nil {
 		return fmt.Errorf("unmarshal complete_operation: %w", err)
 	}
+	op := f.operations[p.OperationID]
+	if op == nil {
+		return fmt.Errorf("%w: %s", ErrOperationNotFound, p.OperationID)
+	}
+	if op.ClusterName != p.ClusterName {
+		return fmt.Errorf("%w: operation %s belongs to cluster %s", ErrInvalidOperationLease, op.ID, op.ClusterName)
+	}
+	if p.FencingToken == 0 {
+		return fmt.Errorf("%w: mutation for operation %s requires a fencing token", ErrInvalidOperationLease, p.OperationID)
+	}
+	if op.FencingToken != p.FencingToken {
+		return fmt.Errorf("%w: operation %s has token %d", ErrStaleFencingToken, p.OperationID, op.FencingToken)
+	}
+
+	// A completion command may be retried after it already committed. Accept
+	// only the exact operation/token/status replay, and only when it does not
+	// conflict with a newer active owner.
+	if op.Status == p.Status {
+		active := f.activeOps[p.ClusterName]
+		if active != nil && (active.OperationID != p.OperationID || active.FencingToken != p.FencingToken) {
+			return fmt.Errorf("%w: cluster %s is owned by operation %s", ErrStaleFencingToken, p.ClusterName, active.OperationID)
+		}
+		if p.Status.IsTerminal() || p.Status.IsRetryable() {
+			return f.clearActiveLease(p.ClusterName, p.OperationID, p.FencingToken)
+		}
+		return nil
+	}
+
 	op, err := f.operationForMutation(p.ClusterName, p.OperationID, p.FencingToken)
 	if err != nil {
 		return err
-	}
-	if op.Status == p.Status && p.Status.IsTerminal() {
-		return f.clearActiveLease(p.ClusterName, p.OperationID, p.FencingToken)
 	}
 	if err := op.Transition(p.Status); err != nil {
 		return err
@@ -324,7 +349,7 @@ func (f *OperationFSM) applyCompleteOperation(data json.RawMessage) interface{} 
 	if p.Error != "" {
 		op.SetError(p.Error)
 	}
-	if p.Status.IsTerminal() {
+	if p.Status.IsTerminal() || p.Status.IsRetryable() {
 		return f.clearActiveLease(p.ClusterName, p.OperationID, p.FencingToken)
 	}
 	return nil
@@ -487,8 +512,8 @@ func (f *OperationFSM) applySetActiveOp(data json.RawMessage) interface{} {
 		return fmt.Errorf("stale fencing token: current %d >= proposed %d", current.FencingToken, p.FencingToken)
 	}
 	lease := f.activeLeases[p.ClusterName]
-	if lease.FencingToken > p.FencingToken {
-		return fmt.Errorf("stale fencing token: current %d >= proposed %d", lease.FencingToken, p.FencingToken)
+	if lease.FencingToken >= p.FencingToken {
+		return fmt.Errorf("%w: current %d >= proposed %d", ErrStaleFencingToken, lease.FencingToken, p.FencingToken)
 	}
 	lease.OperationID = p.OperationID
 	lease.ClusterName = p.ClusterName
@@ -775,9 +800,5 @@ func (f *OperationFSM) NonTerminalOperations() []model.Operation {
 func (f *OperationFSM) CurrentFencingToken(clusterName string) uint64 {
 	f.mtx.RLock()
 	defer f.mtx.RUnlock()
-	a := f.activeOps[clusterName]
-	if a == nil {
-		return 0
-	}
-	return a.FencingToken
+	return f.activeLeases[clusterName].FencingToken
 }

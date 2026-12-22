@@ -2,6 +2,7 @@ package infra
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
@@ -162,6 +163,12 @@ func (oe *OperationExecutor) ExecuteDurable(
 	completeErr := coordinator.Complete(ctx, submitted.Lease, op.Status, op.Error)
 	if completeErr != nil {
 		return result, op, coordinatorError("complete operation", completeErr)
+	}
+	switch op.Status {
+	case model.OpFailed:
+		return result, op, coordinatorError("execute operation", fmt.Errorf("%w: %s", ErrOperationFailed, op.Error))
+	case model.OpInterrupted:
+		return result, op, coordinatorError("execute operation", ErrOperationInterrupted)
 	}
 	return result, op, nil
 }

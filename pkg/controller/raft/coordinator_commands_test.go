@@ -378,6 +378,168 @@ func TestDurable_ConcurrentDifferentSubmissionsSerialize(t *testing.T) {
 	}
 }
 
+func TestDurable_FailedCompletionReleasesOwnership(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token,
+	}))
+
+	mustApply(t, fsm, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token, Status: model.OpFailed, Error: "boom",
+	}))
+
+	stored := fsm.GetOperation(op.ID)
+	if stored.Status != model.OpFailed {
+		t.Fatalf("status = %s, want failed", stored.Status)
+	}
+	if stored.Error != "boom" {
+		t.Fatalf("error = %q, want boom", stored.Error)
+	}
+	if active := fsm.GetActiveOp("prod"); active != nil {
+		t.Fatalf("failed completion must release ownership: %#v", active)
+	}
+	if got := fsm.CurrentFencingToken("prod"); got != token {
+		t.Fatalf("current fencing token = %d, want %d", got, token)
+	}
+
+	second := model.NewOperation("prod", model.OpTypeApply, "rev2")
+	next := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *second})).(SubmitOperationResult)
+	if next.Existing {
+		t.Fatal("new submission must not be marked existing")
+	}
+	if next.Operation.FencingToken <= token {
+		t.Fatalf("follow-up token = %d, want > %d", next.Operation.FencingToken, token)
+	}
+}
+
+func TestDurable_CompleteOperationRetryIsIdempotent(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token,
+	}))
+	complete := makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token, Status: model.OpSucceeded,
+	})
+	mustApply(t, fsm, complete)
+	mustApply(t, fsm, complete)
+
+	if got := fsm.GetOperation(op.ID); got.Status != model.OpSucceeded {
+		t.Fatalf("status = %s, want succeeded", got.Status)
+	}
+
+	resp := applyCmd(t, fsm, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token + 1, Status: model.OpSucceeded,
+	}))
+	if !errors.Is(respAsError(resp), ErrStaleFencingToken) {
+		t.Fatalf("stale retry error = %v, want ErrStaleFencingToken", resp)
+	}
+}
+
+func TestDurable_SetActiveOpRejectsPreviouslyUsedEqualToken(t *testing.T) {
+	fsm := NewOperationFSM()
+	first := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *first})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdClearActiveOp, ClearActiveOpPayload{
+		ClusterName: "prod", OperationID: first.ID, FencingToken: token,
+	}))
+	if got := fsm.CurrentFencingToken("prod"); got != token {
+		t.Fatalf("current token after clear = %d, want %d", got, token)
+	}
+
+	resp := applyCmd(t, fsm, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: "next-op", FencingToken: token,
+	}))
+	if !errors.Is(respAsError(resp), ErrStaleFencingToken) {
+		t.Fatalf("expected ErrStaleFencingToken, got %v", resp)
+	}
+	if active := fsm.GetActiveOp("prod"); active != nil {
+		t.Fatalf("rejected SetActiveOp changed ownership: %#v", active)
+	}
+
+	next := mustApply(t, fsm, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: "next-op", FencingToken: token + 1,
+	}))
+	if next != nil {
+		t.Fatalf("SetActiveOp response = %v", next)
+	}
+	if active := fsm.GetActiveOp("prod"); active == nil || active.FencingToken != token+1 {
+		t.Fatalf("active after newer token = %#v", active)
+	}
+}
+
+func TestDurable_CurrentFencingTokenAfterClearAndRestore(t *testing.T) {
+	fsm := NewOperationFSM()
+	first := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *first})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdClearActiveOp, ClearActiveOpPayload{
+		ClusterName: "prod", OperationID: first.ID, FencingToken: token,
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	restored := NewOperationFSM()
+	if err := restored.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := restored.CurrentFencingToken("prod"); got != token {
+		t.Fatalf("restored current token = %d, want %d", got, token)
+	}
+	resp := applyCmd(t, restored, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: "reused", FencingToken: token,
+	}))
+	if !errors.Is(respAsError(resp), ErrStaleFencingToken) {
+		t.Fatalf("expected ErrStaleFencingToken after restore, got %v", resp)
+	}
+}
+
+func TestDurable_ActiveLeasesRetainGenerationAfterRestore(t *testing.T) {
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	submitted := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *op})).(SubmitOperationResult)
+	token := submitted.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token,
+	}))
+	mustApply(t, fsm, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName: "prod", OperationID: op.ID, FencingToken: token, Status: model.OpFailed,
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	restored := NewOperationFSM()
+	if err := restored.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if got := restored.CurrentFencingToken("prod"); got != token {
+		t.Fatalf("restored token after failed completion = %d, want %d", got, token)
+	}
+	second := model.NewOperation("prod", model.OpTypeApply, "rev2")
+	next := mustApply(t, restored, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *second})).(SubmitOperationResult)
+	if next.Operation.FencingToken <= token {
+		t.Fatalf("post-restore token = %d, want > %d", next.Operation.FencingToken, token)
+	}
+}
+
 func respAsError(resp interface{}) error {
 	if resp == nil {
 		return nil

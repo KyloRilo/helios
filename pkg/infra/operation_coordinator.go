@@ -16,6 +16,8 @@ var (
 	ErrActiveOpMismatch      = errors.New("active operation mismatch")
 	ErrInvalidOperationLease = errors.New("invalid operation lease")
 	ErrCoordinatorNotLeader  = errors.New("operation coordinator is not the Raft leader")
+	ErrOperationFailed       = errors.New("durable operation failed")
+	ErrOperationInterrupted  = errors.New("durable operation interrupted")
 )
 
 // OperationLease identifies the exclusive per-cluster mutation lease held by

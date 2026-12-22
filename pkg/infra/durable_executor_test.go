@@ -252,6 +252,47 @@ func TestDurableExecutor_StaleLeaseStopsLaterLevels(t *testing.T) {
 	}
 }
 
+func TestDurableExecutor_ProviderFailureReleasesOwnershipAndReturnsError(t *testing.T) {
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			return "", errors.New("provider exploded")
+		},
+	}
+	coord := &recordingCoordinator{}
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceType: compute.ResContainer, Provider: "docker", Op: InfraOpCreate,
+	})
+
+	result, op, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, durableTestState("web"), model.OpTypeApply,
+	)
+	if err == nil {
+		t.Fatal("ExecuteDurable returned nil for a provider failure")
+	}
+	if !result.HasFailures() {
+		t.Fatal("execution result must retain provider failure details")
+	}
+	if op.Status != model.OpFailed {
+		t.Fatalf("operation status = %s, want failed", op.Status)
+	}
+	if coord.completeCalls != 1 || coord.lastStatus != model.OpFailed {
+		t.Fatalf("completion = %d/%s, want 1/failed", coord.completeCalls, coord.lastStatus)
+	}
+
+	followUp := model.NewOperation("prod", model.OpTypeApply, "rev2")
+	followUp.FencingToken = 1
+	_ = followUp.Transition(model.OpAccepted)
+	submitted, submitErr := coord.Submit(context.Background(), followUp)
+	if submitErr != nil {
+		t.Fatalf("follow-up submission must not be blocked: %v", submitErr)
+	}
+	if submitted.Existing {
+		t.Fatal("follow-up submission must be new")
+	}
+}
+
 func TestDurableExecutor_DuplicateSubmissionDoesNotReexecute(t *testing.T) {
 	var createCalls atomic.Int32
 	provider := &execProvider{
