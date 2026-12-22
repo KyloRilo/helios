@@ -114,6 +114,20 @@ Only used when `test` is set:
 - **All other types** (HTTP, TCP, gRPC, UDP, script) are registered with Consul's agent, which performs the checks natively. They do not affect the Docker container configuration.
 - A service with multiple healthcheck blocks gets multiple Consul checks — all must pass for the service to be considered healthy.
 
+## Leader Configuration
+
+The leader binary reads a separate top-level `leader` config file (not the `cluster` manifest). It accepts an optional desired-state revision retention setting:
+
+```hcl
+desired_state_retention = 10
+```
+
+| Attribute | Type | Default | Bounds | Description |
+|---|---|---|---|---|
+| `desired_state_retention` | int | `10` | 1–100 | Desired-state revision snapshots to retain per cluster; protected revisions are retained in addition to this bound |
+
+Omitted or explicit `0` uses the default; negative and over-100 values fail validation. Retention runs after each successful desired-state write. Canonical storage, protection, and pruning semantics are in [Consul KV State Store](clustering.md#consul-kv-state-store).
+
 ## Variables
 
 Declare with `variable` blocks at the top level. Access via `var.<name>`.

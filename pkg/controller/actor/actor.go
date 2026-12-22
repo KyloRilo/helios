@@ -14,6 +14,7 @@ import (
 	"github.com/asynkron/protoactor-go/cluster/clusterproviders/consul"
 	"github.com/asynkron/protoactor-go/cluster/identitylookup/disthash"
 	"github.com/asynkron/protoactor-go/remote"
+	"go.opentelemetry.io/otel/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
@@ -32,6 +33,17 @@ type ActorSysController struct {
 	ctx            *actor.RootContext
 	cluster        *cluster.Cluster
 	tracerProvider *sdktrace.TracerProvider
+	meterProvider  metric.MeterProvider
+}
+
+// MeterProvider returns the OTel meter provider created for this actor system.
+// It is nil for client-only controllers and may be used to wire application
+// instruments to the same Prometheus/OTLP pipeline as Proto.Actor.
+func (cc *ActorSysController) MeterProvider() metric.MeterProvider {
+	if cc == nil {
+		return nil
+	}
+	return cc.meterProvider
 }
 
 func (cc ActorSysController) Shutdown() {
@@ -148,5 +160,6 @@ func NewActorSysController(cfg *ClusterConfig) (*ActorSysController, error) {
 		id:             id,
 		cluster:        c,
 		tracerProvider: providers.TracerProvider,
+		meterProvider:  providers.MeterProvider,
 	}, nil
 }
