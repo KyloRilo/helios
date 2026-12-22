@@ -1,0 +1,217 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/KyloRilo/helios/pkg/controller/consul"
+	"github.com/KyloRilo/helios/pkg/model"
+)
+
+var (
+	ErrNotHydrated   = errors.New("leader state is not hydrated")
+	ErrStateNotFound = errors.New("leader state is missing")
+	ErrStateCorrupt  = errors.New("leader state is corrupt")
+)
+
+type HydrationError struct {
+	Reason  string
+	Message string
+	Err     error
+}
+
+func (e *HydrationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Reason
+}
+
+func (e *HydrationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (cs *CoreService) SetDesiredState(desired *model.DesiredState) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.desired = desired
+}
+
+func (cs *CoreService) configStore() model.LeaderConfigStore {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	if cs.leaderConfigStore != nil {
+		return cs.leaderConfigStore
+	}
+	if store, ok := cs.desiredStore.(model.LeaderConfigStore); ok {
+		return store
+	}
+	if store, ok := cs.resourceStore.(model.LeaderConfigStore); ok {
+		return store
+	}
+	return nil
+}
+
+// Hydrate loads and validates all durable state before atomically exposing it
+// to callers. It is read-only: missing or corrupt state is never repaired by
+// overwriting or deleting it.
+func (cs *CoreService) Hydrate(ctx context.Context, clusterName string) error {
+	fail := func(err error) error {
+		cs.setHydrationError(err)
+		return err
+	}
+	fail(ErrNotHydrated)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return fail(err)
+	}
+	if clusterName == "" {
+		clusterName = "helios"
+	}
+
+	cs.mu.RLock()
+	desiredStore := cs.desiredStore
+	resourceStore := cs.resourceStore
+	cs.mu.RUnlock()
+	configStore := cs.configStore()
+
+	if desiredStore == nil {
+		return fail(&HydrationError{Reason: "missing desired state", Message: "desired state store is not configured", Err: ErrStateNotFound})
+	}
+	desired, err := desiredStore.LoadDesiredState(clusterName)
+	if err != nil {
+		return fail(hydrationLoadError("desired", err))
+	}
+	if desired == nil {
+		return fail(&HydrationError{Reason: "missing desired state", Message: fmt.Sprintf("desired state for cluster %q is missing", clusterName), Err: ErrStateNotFound})
+	}
+	if err := validateHydratedDesired(clusterName, desired); err != nil {
+		return fail(err)
+	}
+
+	if resourceStore == nil {
+		return fail(&HydrationError{Reason: "missing resource state", Message: "resource state store is not configured", Err: ErrStateNotFound})
+	}
+	resources, err := resourceStore.LoadResourceState(clusterName)
+	if err != nil {
+		return fail(hydrationLoadError("resource", err))
+	}
+	if resources == nil {
+		return fail(&HydrationError{Reason: "missing resource state", Message: fmt.Sprintf("resource state for cluster %q is missing", clusterName), Err: ErrStateNotFound})
+	}
+	if err := validateHydratedResources(clusterName, desired, resources); err != nil {
+		return fail(err)
+	}
+
+	if configStore == nil {
+		return fail(&HydrationError{Reason: "missing config", Message: "leader config store is not configured", Err: ErrStateNotFound})
+	}
+	config, err := configStore.LoadLeaderConfigSnapshot(clusterName)
+	if err != nil {
+		return fail(hydrationLoadError("config", err))
+	}
+	if config == nil {
+		return fail(&HydrationError{Reason: "missing config", Message: fmt.Sprintf("leader config snapshot for cluster %q is missing", clusterName), Err: ErrStateNotFound})
+	}
+	if err := config.Validate(clusterName); err != nil {
+		return fail(&HydrationError{Reason: "invalid config", Message: fmt.Sprintf("invalid leader config snapshot: %v", err), Err: ErrStateCorrupt})
+	}
+	if config.ClusterID != "" && desired.ClusterID != "" && config.ClusterID != desired.ClusterID {
+		return fail(&HydrationError{
+			Reason:  "identity mismatch",
+			Message: fmt.Sprintf("leader config cluster ID %q does not match desired state cluster ID %q", config.ClusterID, desired.ClusterID),
+			Err:     ErrStateCorrupt,
+		})
+	}
+	if desired.Revision == "" {
+		return fail(&HydrationError{Reason: "invalid desired state", Message: fmt.Sprintf("desired state for cluster %q has no revision", clusterName), Err: ErrStateCorrupt})
+	}
+	if config.Revision == "" {
+		return fail(&HydrationError{Reason: "invalid config", Message: fmt.Sprintf("leader config snapshot for cluster %q has no revision", clusterName), Err: ErrStateCorrupt})
+	}
+	if config.Revision != desired.Revision {
+		return fail(&HydrationError{
+			Reason:  "revision mismatch",
+			Message: fmt.Sprintf("leader config revision %q does not match desired state revision %q", config.Revision, desired.Revision),
+			Err:     ErrStateCorrupt,
+		})
+	}
+
+	effective := config.Cluster
+	cs.mu.Lock()
+	cs.conf = &effective
+	cs.desired = desired
+	cs.desiredSnapshot = cloneDesiredState(desired)
+	cs.state = resources
+	cs.markHydratedLocked()
+	cs.mu.Unlock()
+	return nil
+}
+
+func hydrationLoadError(kind string, err error) *HydrationError {
+	if consul.IsKeyNotFound(err) {
+		return &HydrationError{
+			Reason:  "missing " + kind + " state",
+			Message: fmt.Sprintf("%s state is missing: %v", kind, err),
+			Err:     ErrStateNotFound,
+		}
+	}
+	return &HydrationError{
+		Reason:  "invalid " + kind + " state",
+		Message: fmt.Sprintf("loading %s state: %v", kind, err),
+		Err:     errors.Join(ErrStateCorrupt, err),
+	}
+}
+
+func validateHydratedDesired(clusterName string, desired *model.DesiredState) error {
+	if desired.ClusterName != clusterName {
+		return &HydrationError{
+			Reason:  "identity mismatch",
+			Message: fmt.Sprintf("desired state cluster %q does not match configured cluster %q", desired.ClusterName, clusterName),
+			Err:     ErrStateCorrupt,
+		}
+	}
+	expectedID := model.ClusterID(clusterName)
+	if desired.ClusterID != "" && desired.ClusterID != expectedID {
+		return &HydrationError{
+			Reason:  "identity mismatch",
+			Message: fmt.Sprintf("desired state cluster ID %q does not match configured cluster ID %q", desired.ClusterID, expectedID),
+			Err:     ErrStateCorrupt,
+		}
+	}
+	if len(desired.Resources) == 0 {
+		return &HydrationError{
+			Reason:  "invalid desired state",
+			Message: fmt.Sprintf("desired state for cluster %q contains no resources", clusterName),
+			Err:     ErrStateCorrupt,
+		}
+	}
+	return nil
+}
+
+func validateHydratedResources(clusterName string, desired *model.DesiredState, resources *model.ClusterResourceState) error {
+	if resources.ClusterName != clusterName {
+		return &HydrationError{
+			Reason:  "identity mismatch",
+			Message: fmt.Sprintf("resource state cluster %q does not match configured cluster %q", resources.ClusterName, clusterName),
+			Err:     ErrStateCorrupt,
+		}
+	}
+	if resources.ClusterID != "" && desired.ClusterID != "" && resources.ClusterID != desired.ClusterID {
+		return &HydrationError{
+			Reason:  "identity mismatch",
+			Message: fmt.Sprintf("resource state cluster ID %q does not match desired state cluster ID %q", resources.ClusterID, desired.ClusterID),
+			Err:     ErrStateCorrupt,
+		}
+	}
+	return nil
+}

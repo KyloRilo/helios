@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -60,6 +61,77 @@ func (l *LeaderService) requireLeader() error {
 	return nil
 }
 
+// Ready reports whether the normal leader has successfully hydrated durable
+// state. Stub/bootstrap leaders with an explicitly supplied config remain
+// usable for tests and bootstrap flows.
+func (l *LeaderService) Ready() bool {
+	ready, _, _ := l.Readiness()
+	return ready
+}
+
+func (l *LeaderService) Readiness() (bool, string, string) {
+	l.mtx.RLock()
+	defer l.mtx.RUnlock()
+	return l.readinessLocked()
+}
+
+func (l *LeaderService) readinessLocked() (bool, string, string) {
+	if l.core != nil {
+		if l.core.Hydrated() {
+			return true, "ready", "leader state hydrated"
+		}
+		if err := l.core.HydrationError(); err != nil {
+			reason := "not ready"
+			message := err.Error()
+			var hydrationErr *core.HydrationError
+			if errors.As(err, &hydrationErr) {
+				if hydrationErr.Reason != "" {
+					reason = hydrationErr.Reason
+				}
+				if hydrationErr.Message != "" {
+					message = hydrationErr.Message
+				}
+			}
+			return false, reason, message
+		}
+	}
+	if l.core != nil && l.core.GetConfig() != nil {
+		return true, "ready", "leader config initialized"
+	}
+	return false, "not hydrated", "leader state has not been hydrated"
+}
+
+func (l *LeaderService) requireReady() error {
+	if ready, reason, message := l.Readiness(); !ready {
+		if reason == "" {
+			reason = "not ready"
+		}
+		if message == "" {
+			message = reason
+		}
+		return fmt.Errorf("leader not ready (%s): %s", reason, message)
+	}
+	return nil
+}
+
+// Hydrate loads durable desired, resource, and effective config state before
+// the leader serves planning or mutating requests. Status reads stay available
+// while hydration is blocked and report not-ready until it completes.
+func (l *LeaderService) Hydrate(ctx context.Context) error {
+	clusterName := "helios"
+	if l.conf != nil && l.conf.ClusterName != "" {
+		clusterName = l.conf.ClusterName
+	}
+	if l.core == nil {
+		return fmt.Errorf("leader core is not initialized")
+	}
+	if err := l.core.Hydrate(ctx, clusterName); err != nil {
+		return err
+	}
+	l.core.RegisterActiveNodes()
+	return nil
+}
+
 func (l *LeaderService) SpinUp() {
 	if l.clusterCtrl != nil {
 		l.clusterCtrl.Start()
@@ -70,6 +142,8 @@ func (l *LeaderService) SpinUp() {
 		core.WithGraphMutex(&l.mtx),
 	}
 	if l.consulCtrl != nil {
+		// Re-wire the same Consul-backed stores after actor startup. Hydration
+		// has already used these stores; do not replace hydrated Core state.
 		l.core.SetStateStore(l.consulCtrl.StateStore())
 		opts = append(opts, core.WithStatePersister(
 			&consulNodePersister{ctrl: l.consulCtrl, clusterName: l.clusterName()},
@@ -77,6 +151,8 @@ func (l *LeaderService) SpinUp() {
 	}
 
 	l.healthMonitor = core.NewHealthMonitor(l.core, 30*time.Second, opts...)
+	// The monitor may run in degraded mode, but it must not mutate state until
+	// hydration succeeds.
 	l.healthMonitor.Start(l.ctx)
 }
 
@@ -142,6 +218,9 @@ func (l *LeaderService) CreateCluster(ctx context.Context) error {
 	if err := l.requireLeader(); err != nil {
 		return err
 	}
+	if err := l.requireReady(); err != nil {
+		return err
+	}
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 	return l.core.CreateCluster(ctx)
@@ -149,6 +228,9 @@ func (l *LeaderService) CreateCluster(ctx context.Context) error {
 
 func (l *LeaderService) StartCluster(ctx context.Context) error {
 	if err := l.requireLeader(); err != nil {
+		return err
+	}
+	if err := l.requireReady(); err != nil {
 		return err
 	}
 	l.mtx.Lock()
@@ -160,6 +242,9 @@ func (l *LeaderService) StopCluster(ctx context.Context) error {
 	if err := l.requireLeader(); err != nil {
 		return err
 	}
+	if err := l.requireReady(); err != nil {
+		return err
+	}
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
 	return l.core.StopCluster(ctx)
@@ -167,6 +252,9 @@ func (l *LeaderService) StopCluster(ctx context.Context) error {
 
 func (l *LeaderService) TeardownCluster(ctx context.Context) error {
 	if err := l.requireLeader(); err != nil {
+		return err
+	}
+	if err := l.requireReady(); err != nil {
 		return err
 	}
 	l.mtx.Lock()
@@ -178,6 +266,9 @@ func (l *LeaderService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPla
 	if err := l.requireLeader(); err != nil {
 		return nil, err
 	}
+	if err := l.requireReady(); err != nil {
+		return nil, err
+	}
 	l.mtx.RLock()
 	defer l.mtx.RUnlock()
 	return l.core.PlanUpdate(desired)
@@ -185,6 +276,9 @@ func (l *LeaderService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPla
 
 func (l *LeaderService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, desired *model.DesiredState) error {
 	if err := l.requireLeader(); err != nil {
+		return err
+	}
+	if err := l.requireReady(); err != nil {
 		return err
 	}
 	l.mtx.Lock()
@@ -275,11 +369,17 @@ func (l *LeaderService) Receive(actx protoActor.Context) {
 }
 
 func (l *LeaderService) handleClusterStatus() *pb.ClusterStatusResponse {
+	l.mtx.RLock()
+	defer l.mtx.RUnlock()
+
 	resp := &pb.ClusterStatusResponse{}
+	resp.Ready, resp.ReadinessReason, resp.ReadinessMessage = l.readinessLocked()
 	conf := l.core.GetConfig()
 	if conf != nil {
 		resp.ClusterName = conf.Name
 		resp.Network = "helios-" + conf.Name
+	} else {
+		resp.ClusterName = l.clusterName()
 	}
 	nodes := l.core.GetNodes()
 	for _, n := range nodes {
@@ -491,6 +591,9 @@ func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpda
 	if err := l.requireLeader(); err != nil {
 		return &pb.PlanUpdateResponse{Error: err.Error()}
 	}
+	if err := l.requireReady(); err != nil {
+		return &pb.PlanUpdateResponse{Error: err.Error()}
+	}
 	desired, err := l.desiredForRequest(msg.ManifestPath, msg.DesiredState, msg.DesiredRevision, msg.SnapshotSha256)
 	if err != nil {
 		return &pb.PlanUpdateResponse{Error: err.Error()}
@@ -522,6 +625,9 @@ func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpda
 
 func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationResponse {
 	if err := l.requireLeader(); err != nil {
+		return &pb.OperationResponse{Success: false, Error: err.Error()}
+	}
+	if err := l.requireReady(); err != nil {
 		return &pb.OperationResponse{Success: false, Error: err.Error()}
 	}
 	desired, err := l.desiredForRequest(msg.ManifestPath, msg.DesiredState, msg.DesiredRevision, msg.SnapshotSha256)
@@ -642,6 +748,9 @@ func (l *LeaderService) handleGetOperation(msg *pb.GetOperationRequest) *pb.GetO
 }
 
 func (l *LeaderService) handleConvergence(msg *pb.ConvergenceRequest) *pb.ConvergenceResponse {
+	if err := l.requireReady(); err != nil {
+		return &pb.ConvergenceResponse{Error: err.Error()}
+	}
 	clusterName := msg.ClusterName
 	if clusterName == "" {
 		clusterName = l.clusterName()
@@ -651,26 +760,10 @@ func (l *LeaderService) handleConvergence(msg *pb.ConvergenceRequest) *pb.Conver
 		return &pb.ConvergenceResponse{Error: "consul not available"}
 	}
 
-	store := l.consulCtrl.StateStore()
-
-	var desired *model.DesiredState
-	ds, err := store.LoadDesiredState(clusterName)
-	if err != nil {
-		if !consul.IsKeyNotFound(err) {
-			return &pb.ConvergenceResponse{Error: fmt.Sprintf("loading desired state: %v", err)}
-		}
-	} else {
-		desired = ds
-	}
-
-	var resources *model.ClusterResourceState
-	rs, err := store.LoadResourceState(clusterName)
-	if err != nil {
-		if !consul.IsKeyNotFound(err) {
-			return &pb.ConvergenceResponse{Error: fmt.Sprintf("loading resource state: %v", err)}
-		}
-	} else {
-		resources = rs
+	desired := l.core.DesiredState()
+	resources := l.core.ResourceState()
+	if desired == nil || resources == nil {
+		return &pb.ConvergenceResponse{Error: "leader state is not hydrated"}
 	}
 
 	report := model.ComputeConvergence(clusterName, desired, resources, time.Now())
@@ -877,7 +970,8 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 	}
 
 	// Normal (non-bootstrap) leaders use Consul for durable desired/resource
-	// state and hydrate that state before serving requests.
+	// state. Hydration happens after bootstrap handoff/Raft organization and
+	// before SpinUp so the readiness gate exists before requests are served.
 	l.core.SetStateStore(consulCtrl.StateStore())
 
 	clusterName := args.Conf.ClusterName
@@ -1138,16 +1232,13 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	}
 
 	desired := model.NewDesiredState(clstr)
-	if err := l.persistDesiredStateToStoreWithRetention(consulStateStore, desired); err != nil {
-		return fmt.Errorf("bootstrap: save desired state: %w", err)
-	}
 	resourceState := l.core.ResourceState()
 	if resourceState == nil {
 		resourceState = bootstrapResourceState(clstr, desired, createdNodes)
 		l.core.SetResourceState(resourceState)
 	}
-	if err := consulStateStore.SaveResourceState(resourceState); err != nil {
-		return fmt.Errorf("bootstrap: save resource state: %w", err)
+	if err := l.persistBootstrapState(consulStateStore, clstr, desired, resourceState); err != nil {
+		return err
 	}
 
 	if err := consulCtrl.ReleaseBootstrapLock(clstr.Name); err != nil {
@@ -1158,6 +1249,38 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 
 	l.clusterCtrl.Shutdown()
 	log.Printf("bootstrap: complete — cluster %s is running, ephemeral leader exiting", clstr.Name)
+	return nil
+}
+
+type bootstrapStateStore interface {
+	model.DesiredStateStore
+	model.ResourceStateStore
+	model.LeaderConfigStore
+}
+
+// persistBootstrapState writes the complete handoff artifact set. The config
+// snapshot is persisted before the bootstrap lock is released so a normal
+// leader never has to guess effective config from normalized desired state.
+func (l *LeaderService) persistBootstrapState(store bootstrapStateStore, cluster model.HCluster, desired *model.DesiredState, resources *model.ClusterResourceState) error {
+	if store == nil {
+		return fmt.Errorf("bootstrap: state store is not configured")
+	}
+	if desired == nil {
+		return fmt.Errorf("bootstrap: desired state is nil")
+	}
+	if resources == nil {
+		return fmt.Errorf("bootstrap: resource state is nil")
+	}
+	if err := l.persistDesiredStateToStoreWithRetention(store, desired); err != nil {
+		return fmt.Errorf("bootstrap: save desired state: %w", err)
+	}
+	if err := store.SaveResourceState(resources); err != nil {
+		return fmt.Errorf("bootstrap: save resource state: %w", err)
+	}
+	config := model.NewLeaderConfigSnapshot(cluster, desired.Revision)
+	if err := store.SaveLeaderConfigSnapshot(config); err != nil {
+		return fmt.Errorf("bootstrap: save leader config: %w", err)
+	}
 	return nil
 }
 

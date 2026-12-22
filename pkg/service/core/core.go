@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/infra"
@@ -98,15 +99,21 @@ type CoreService struct {
 	observer   *infra.ClusterObserver
 	expanders  *infra.ExpanderRegistry
 
-	// Runtime state
+	// Runtime state. The mutex is held by pointer so CoreService can continue
+	// to be returned and passed by value by existing callers; go vet would
+	// otherwise reject those copies after first use.
+	mu              *sync.RWMutex
 	desired         *model.DesiredState
 	desiredSnapshot *model.DesiredState
 	state           *model.ClusterResourceState
+	hydrated        bool
+	hydrationErr    error
 
-	desiredStore     model.DesiredStateStore
-	resourceStore    model.ResourceStateStore
-	desiredRetention *DesiredStateRetentionManager
-	retentionGuard   func() error
+	desiredStore      model.DesiredStateStore
+	resourceStore     model.ResourceStateStore
+	leaderConfigStore model.LeaderConfigStore
+	desiredRetention  *DesiredStateRetentionManager
+	retentionGuard    func() error
 }
 
 func (cs *CoreService) SetRegistrar(r ServiceRegistrar) {
@@ -118,30 +125,50 @@ func (cs *CoreService) SetHealthQuerier(q HealthQuerier) {
 }
 
 func (cs *CoreService) SetConfig(conf *model.HCluster) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 	cs.conf = conf
 }
 
 func (cs *CoreService) GetConfig() *model.HCluster {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
 	return cs.conf
 }
 
 func (cs *CoreService) DesiredState() *model.DesiredState {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
 	return cs.desired
 }
 
+func (cs *CoreService) DesiredStateSnapshot() *model.DesiredState {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.desiredSnapshot
+}
+
 func (cs *CoreService) ResourceState() *model.ClusterResourceState {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
 	return cs.state
 }
 
 func (cs *CoreService) SetResourceState(state *model.ClusterResourceState) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 	cs.state = state
 }
 
 func (cs *CoreService) SetDesiredStateStore(store model.DesiredStateStore) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 	cs.desiredStore = store
 }
 
 func (cs *CoreService) SetResourceStateStore(store model.ResourceStateStore) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 	cs.resourceStore = store
 }
 
@@ -189,8 +216,93 @@ func (cs *CoreService) SetStateStore(store interface {
 	model.DesiredStateStore
 	model.ResourceStateStore
 }) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 	cs.desiredStore = store
 	cs.resourceStore = store
+	if configStore, ok := store.(model.LeaderConfigStore); ok {
+		cs.leaderConfigStore = configStore
+	}
+}
+
+func (cs *CoreService) SetLeaderConfigStore(store model.LeaderConfigStore) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.leaderConfigStore = store
+}
+
+// Hydrated reports whether Core has completed a successful hydration.
+func (cs *CoreService) Hydrated() bool {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.hydrated
+}
+
+func (cs *CoreService) HydrationError() error {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	return cs.hydrationErr
+}
+
+// HydrationReadiness exposes Core's hydration gate to callers that need to
+// distinguish "hydrating" from "not started".
+func (cs *CoreService) HydrationReadiness() (bool, string, error) {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	if cs.hydrated {
+		return true, "ready", nil
+	}
+	if cs.hydrationErr != nil {
+		return false, "not ready", cs.hydrationErr
+	}
+	return false, "not hydrated", ErrNotHydrated
+}
+
+func (cs *CoreService) setHydrationError(err error) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.setHydrationErrorLocked(err)
+}
+
+func (cs *CoreService) setHydrationErrorLocked(err error) {
+	cs.conf = nil
+	cs.desired = nil
+	cs.desiredSnapshot = nil
+	cs.state = nil
+	cs.hydrated = false
+	cs.hydrationErr = err
+}
+
+func (cs *CoreService) markHydrated() {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	cs.markHydratedLocked()
+}
+
+func (cs *CoreService) markHydratedLocked() {
+	cs.hydrated = true
+	cs.hydrationErr = nil
+}
+
+// requireHydrated fails closed for normal leaders until Hydrate succeeds. A
+// non-nil conf is the legacy/stub construction path and remains usable.
+func (cs *CoreService) requireHydrated() error {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	if cs.hydrated {
+		return nil
+	}
+	if cs.hydrationErr != nil {
+		return cs.hydrationErr
+	}
+	if cs.conf != nil {
+		return nil
+	}
+	return ErrNotHydrated
+}
+
+func (cs *CoreService) ensureHydrated() error {
+	return cs.requireHydrated()
 }
 
 func (cs *CoreService) persistDesiredState() error {
@@ -216,6 +328,28 @@ func (cs *CoreService) persistResourceState() error {
 	}
 	if err := cs.resourceStore.SaveResourceState(cs.state); err != nil {
 		return fmt.Errorf("saving resource state: %w", err)
+	}
+	return nil
+}
+
+// persistLeaderConfigSnapshot keeps the effective config artifact on the same
+// revision as desired state. A failure is fail-closed: later mutations must not
+// run with an in-memory config that a restarted leader cannot reproduce.
+func (cs *CoreService) persistLeaderConfigSnapshot() error {
+	store := cs.configStore()
+	if store == nil || cs.conf == nil {
+		return nil
+	}
+	desired := cs.desiredSnapshot
+	if desired == nil {
+		desired = cs.desired
+	}
+	if desired == nil {
+		return nil
+	}
+	snapshot := model.NewLeaderConfigSnapshot(*cs.conf, desired.Revision)
+	if err := store.SaveLeaderConfigSnapshot(snapshot); err != nil {
+		return fmt.Errorf("saving leader config snapshot: %w", err)
 	}
 	return nil
 }
@@ -511,6 +645,9 @@ func (cs *CoreService) expandAndPrepare(desired *model.DesiredState) (*model.Des
 // CreateCluster builds desired state from the config, then runs the reconciler
 // to create all resources in dependency order.
 func (cs *CoreService) CreateCluster(ctx context.Context) error {
+	if err := cs.ensureHydrated(); err != nil {
+		return err
+	}
 	if err := cs.ValidateCluster(); err != nil {
 		return err
 	}
@@ -529,6 +666,10 @@ func (cs *CoreService) CreateCluster(ctx context.Context) error {
 	desiredPersistErr := cs.persistDesiredState()
 	if desiredPersistErr != nil {
 		return errors.Join(fmt.Errorf("persisting desired state before create: %w", desiredPersistErr), desiredPersistErr)
+	}
+	if err := cs.persistLeaderConfigSnapshot(); err != nil {
+		cs.setHydrationError(err)
+		return err
 	}
 	pruneErr := cs.pruneDesiredState()
 
@@ -560,6 +701,9 @@ func (cs *CoreService) CreateCluster(ctx context.Context) error {
 
 // StartCluster starts all created resources in dependency order.
 func (cs *CoreService) StartCluster(ctx context.Context) error {
+	if err := cs.ensureHydrated(); err != nil {
+		return err
+	}
 	if err := cs.ValidateCluster(); err != nil {
 		return err
 	}
@@ -606,6 +750,9 @@ func (cs *CoreService) StartCluster(ctx context.Context) error {
 
 // StopCluster stops all resources in reverse dependency order.
 func (cs *CoreService) StopCluster(ctx context.Context) error {
+	if err := cs.ensureHydrated(); err != nil {
+		return err
+	}
 	if err := cs.ValidateCluster(); err != nil {
 		return err
 	}
@@ -671,6 +818,9 @@ func transitionResource(rs *model.ResourceState, target model.ResourceStatus) {
 
 // TeardownCluster tears down all resources using the destroy plan + executor.
 func (cs *CoreService) TeardownCluster(ctx context.Context) error {
+	if err := cs.ensureHydrated(); err != nil {
+		return err
+	}
 	if err := cs.ValidateCluster(); err != nil {
 		return err
 	}
@@ -728,6 +878,9 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 // PlanUpdate generates an infra plan by comparing the new desired state against
 // the current cluster resource state.
 func (cs *CoreService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPlan, error) {
+	if err := cs.ensureHydrated(); err != nil {
+		return nil, err
+	}
 	if desired == nil {
 		return nil, fmt.Errorf("desired state is nil")
 	}
@@ -770,6 +923,9 @@ func (cs *CoreService) validateDesiredProviders(desired *model.DesiredState) err
 
 // ApplyPlan executes a previously generated plan and updates internal state.
 func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, desired *model.DesiredState) error {
+	if err := cs.ensureHydrated(); err != nil {
+		return err
+	}
 	if plan == nil || !plan.HasChanges() {
 		return nil
 	}
@@ -787,6 +943,10 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 	// Persist desired intent before any provider mutation so convergence sees
 	// the requested revision and a leader crash cannot lose it.
 	if err := cs.persistDesiredState(); err != nil {
+		return err
+	}
+	if err := cs.persistLeaderConfigSnapshot(); err != nil {
+		cs.setHydrationError(err)
 		return err
 	}
 
@@ -862,6 +1022,14 @@ func (cs *CoreService) registerNode(node *compute.Node) {
 
 	reg := RegistrationFromService(*svc, node, cs.conf.Name)
 	_ = cs.registrar.RegisterService(reg)
+}
+
+// RegisterActiveNodes publishes active hydrated resources to service
+// discovery. It must only be called after hydration succeeds.
+func (cs *CoreService) RegisterActiveNodes() {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	cs.registerAllActiveNodes()
 }
 
 func (cs *CoreService) registerAllActiveNodes() {
@@ -951,7 +1119,7 @@ func (cs *CoreService) networkManager() (infra.NetworkManager, bool) {
 	return nil, false
 }
 
-func (cs CoreService) Receive(actx actor.Context) {
+func (cs *CoreService) Receive(actx actor.Context) {
 	switch actx.Message().(type) {
 	case *actor.Started:
 		fmt.Println("Started Core ActorService")
@@ -965,6 +1133,7 @@ type CoreArgs struct {
 	Expanders          *infra.ExpanderRegistry
 	DesiredStateStore  model.DesiredStateStore
 	ResourceStateStore model.ResourceStateStore
+	LeaderConfigStore  model.LeaderConfigStore
 	StateStore         interface {
 		model.DesiredStateStore
 		model.ResourceStateStore
@@ -997,9 +1166,13 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 
 	desiredStore := args.DesiredStateStore
 	resourceStore := args.ResourceStateStore
+	leaderConfigStore := args.LeaderConfigStore
 	if args.StateStore != nil {
 		desiredStore = args.StateStore
 		resourceStore = args.StateStore
+		if store, ok := args.StateStore.(model.LeaderConfigStore); ok {
+			leaderConfigStore = store
+		}
 	}
 
 	policy := args.DesiredStateRetention
@@ -1009,20 +1182,22 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 	retention := NewDesiredStateRetentionManager(policy, args.RevisionProtector, args.RetentionMetrics)
 
 	return CoreService{
-		ActorService:     model.NewBaseActorService("Core"),
-		conf:             args.Conf,
-		registrar:        args.Registrar,
-		registry:         reg,
-		controller:       controller,
-		observer:         observer,
-		planner:          planner,
-		executor:         executor,
-		opExecutor:       opExecutor,
-		reconciler:       reconciler,
-		expanders:        expanders,
-		desiredStore:     desiredStore,
-		resourceStore:    resourceStore,
-		desiredRetention: retention,
+		ActorService:      model.NewBaseActorService("Core"),
+		mu:                &sync.RWMutex{},
+		conf:              args.Conf,
+		registrar:         args.Registrar,
+		registry:          reg,
+		controller:        controller,
+		observer:          observer,
+		planner:           planner,
+		executor:          executor,
+		opExecutor:        opExecutor,
+		reconciler:        reconciler,
+		expanders:         expanders,
+		desiredStore:      desiredStore,
+		resourceStore:     resourceStore,
+		leaderConfigStore: leaderConfigStore,
+		desiredRetention:  retention,
 	}
 }
 
