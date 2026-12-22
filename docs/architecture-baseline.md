@@ -115,12 +115,12 @@ The CLI `down` command:
 |---|---|
 | **Storage** | Two BoltDB files per node: `logs.dat` (Raft log store) and `stable.dat` (term, vote). Plus file-based snapshots (retain 3). |
 | **What is replicated** | Election metadata (term, vote, cluster config) **plus operation records and per-cluster active-operation ownership** (HELIOS-020/021/023). |
-| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `update_operation`, `update_task`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes all operations and active-op assignments. Create rejects invalid operation/task state and duplicate operation IDs; active-op commands reject empty cluster/operation IDs. |
+| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `submit_operation`, `acquire_operation`, `start_operation`, `update_operation`, `update_task`, `complete_operation`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes operations, active-op assignments, and per-cluster fencing generations. Create rejects invalid operation/task state and duplicate operation IDs; active-op commands reject empty cluster/operation IDs. |
 | **What is NOT replicated** | Cluster infrastructure state (node IDs, container status), observed state, health data — these remain in Consul KV or in-memory. |
-| **Fencing** | `set_active_op` enforces monotonically increasing fencing tokens per cluster. A stale token is rejected by the FSM. `RaftService.LastIndex()` provides a monotonic base for token generation. |
-| **Per-cluster serialization** | Only one active operation per cluster can exist in the FSM. `set_active_op` replaces only with a higher fencing token. `clear_active_op` requires matching operation ID and token. |
+| **Fencing** | `submit_operation` / `acquire_operation` allocate a monotonically increasing per-cluster fencing generation inside the FSM apply path and return it in the command response; there is no read-then-propose allocation. `start_operation`, fenced `update_operation` / `update_task`, and `complete_operation` require the exact active operation ID and token. |
+| **Per-cluster serialization** | `submit_operation` persists at most one new active operation per cluster; another active mutation returns `ErrClusterBusy` and is not persisted. `clear_active_op` requires matching operation ID and token. `complete_operation` applies the outcome and releases ownership atomically for terminal and retryable failure statuses; exact retries are idempotent, while stale/mismatched tokens are rejected. `SetActiveOp` rejects tokens equal to a previously allocated generation. |
 | **Read queries** | `GetOperation`, `ListOperations`, `NonTerminalOperations`, `GetActiveOp`, `CurrentFencingToken` — served from FSM in-memory state (not through Raft log). Operation results and snapshots deep-copy tasks and pointer timestamps so callers cannot mutate FSM state. |
-| **Snapshot/restore safety** | `Snapshot()` clones operations under the FSM read lock and releases it before persistence, so `Persist` writes an immutable point-in-time copy without blocking mutations. `Restore` rejects unsupported schema versions, malformed JSON, inconsistent operation/task IDs and statuses, and duplicate idempotency keys, then swaps state atomically only after full validation. |
+| **Snapshot/restore safety** | `Snapshot()` clones operations under the FSM read lock and releases it before persistence, so `Persist` writes an immutable point-in-time copy without blocking mutations. `Restore` rejects unsupported schema versions, malformed JSON, inconsistent operation/task IDs and statuses, and duplicate idempotency keys, then swaps state atomically only after full validation. Per-cluster generation counters survive restore so a completed operation's token cannot be reused. |
 | **Operation history retention** | **Currently unbounded.** All operations and idempotency entries are retained indefinitely in memory and included in every Raft snapshot. Monitor memory/snapshot growth; retention/compaction is not yet implemented. |
 
 ### 3.2 Consul KV
@@ -261,12 +261,12 @@ NewNode() → Ready
 
 ### 7.1 Operation serialization via Raft FSM (partially mitigated)
 
-Per-cluster operation serialization and fencing tokens are now enforced in the Raft FSM (`pkg/controller/raft/fsm.go`). The `set_active_op` command rejects stale fencing tokens; `clear_active_op` requires matching operation ID and token. This prevents concurrent operations on the same cluster at the Raft consensus level.
+Per-cluster operation serialization and fencing tokens are enforced in the Raft FSM (`pkg/controller/raft/fsm.go`). HELIOS-210 adds atomic submit/acquire/complete commands and a consumer-side `infra.OperationCoordinator` adapter. Fencing generations are allocated inside the FSM apply path, persisted across snapshots, and required for operation/task updates and completion. `clear_active_op` requires matching operation ID and token.
 
 **Remaining gaps:**
-- The `requireLeader()` check is still a point-in-time poll, not a lease. There is a window between Raft leadership change and the old leader discovering it lost leadership. During this window, the old leader could attempt to dispatch tasks — though the FSM will reject stale fencing tokens on the next Raft write.
+- The `requireLeader()` / `VerifyLeader()` checks are point-in-time, not leases. There is a window between leadership loss and an in-flight provider call returning. The executor validates the lease before each provider action and the FSM rejects stale outcome writes, but an already-dispatched provider side effect cannot be undone; worker-side fencing and recovery-time observation remain HELIOS-213/256.
 - Fencing tokens are not yet propagated to workers. Workers execute any request from any cluster member without validating the coordinator's fencing token.
-- Operation records exist in the FSM but are not yet submitted/persisted through Raft from the apply/teardown paths — CoreService currently creates only in-memory operations.
+- CoreService apply/teardown and reconciliation still use the in-memory `ExecuteWithOperation` path. Durable execution is available through `ExecuteDurable` but is not wired into those workflows until HELIOS-255/222.
 
 ### 7.2 Idempotency (partially mitigated)
 
@@ -279,6 +279,8 @@ Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 **Remaining gaps:**
 - CoreService does not yet submit operations through the FSM, so idempotency is not wired into actual apply/teardown paths.
 - Worker builds are not deduplicated. `delegateBuild()` sends a build request with no dedup key.
+
+**HELIOS-210 primitive behavior:** `submit_operation` performs idempotency deduplication in the same Raft apply that persists the operation, allocates its fencing token, and records active ownership. `PayloadFingerprint` now covers the operation's cluster, type, revision, and sorted task resource/action intents, so reusing a key for a different plan with the same revision conflicts.
 
 ### 7.3 Bootstrap lock ownership and recovery
 
@@ -309,6 +311,7 @@ Workers respond to any request from any cluster member. They have no concept of 
 - Bootstrap lifecycle (ephemeral leader → infra → Raft bootstrap → permanent leaders)
 - Raft leader election with `requireLeader()` gate
 - Raft FSM for operation records, task progress, per-cluster active-op serialization, and fencing token enforcement (HELIOS-020/021/023)
+- Durable operation coordinator primitives: atomic submit/deduplicate, fencing-generation allocation, lease validation, fenced task/operation writes, and atomic terminal ownership release (HELIOS-210). `ExecuteDurable` is the available executor path; Core/reconciliation wiring is tracked by HELIOS-255/222.
 - CoreService: CreateCluster, StartCluster, StopCluster, TeardownCluster, PlanUpdate, ApplyPlan
 - Topological ordering for create (forward) and destroy (reverse)
 - Plan/diff engine (`graph.Diff`)
@@ -335,11 +338,11 @@ Workers respond to any request from any cluster member. They have no concept of 
 
 ### Not implemented
 
+- Wiring durable operation submission, idempotency, and operation records into the apply/teardown paths (coordinator primitives and `ExecuteDurable` exist but CoreService only uses in-memory operations today)
 - Observed state persistence as a separately queryable Consul record (observation snapshots are embedded in resource state; not yet stored as an independent observation history or wired into a reconciliation loop)
 - Reconciliation loop (beyond the health monitor)
 - Normal leader hydration from persisted state before serving requests (HELIOS-221)
 - Leader recovery of interrupted operations
-- Wiring operation records into apply/teardown paths (FSM exists but CoreService only creates in-memory operations today)
 - Fencing token propagation to workers
 - Operation timeout, retry, or manual-intervention policies
 

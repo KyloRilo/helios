@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -19,6 +20,7 @@ type ActionResult struct {
 	ProviderID   string  `json:"provider_id,omitempty"`
 	Success      bool    `json:"success"`
 	Error        string  `json:"error,omitempty"`
+	FencingError bool    `json:"fencing_error,omitempty"`
 }
 
 // ExecutionResult holds the aggregate outcome of executing a plan.
@@ -68,9 +70,12 @@ type PlanExecutor struct {
 }
 
 type operationContext struct {
-	id       string
-	opType   model.OpType
-	revision string
+	id              string
+	opType          model.OpType
+	revision        string
+	lease           *OperationLease
+	coordinator     OperationCoordinator
+	fencingRejected atomic.Bool
 }
 
 const stateLockStripes = 64
@@ -186,6 +191,9 @@ func (e *PlanExecutor) execute(
 	for _, level := range levels {
 		if ctx.Err() != nil {
 			result.Interrupted = true
+			break
+		}
+		if opCtx != nil && opCtx.fencingRejected.Load() {
 			break
 		}
 
@@ -370,6 +378,25 @@ func (e *PlanExecutor) executeAction(
 	ar := ActionResult{
 		ResourceName: action.ResourceName,
 		Op:           action.Op,
+	}
+
+	if opCtx != nil && opCtx.coordinator != nil {
+		if opCtx.fencingRejected.Load() {
+			ar.Error = ErrStaleFencingToken.Error()
+			ar.FencingError = true
+			return ar
+		}
+		if opCtx.lease == nil {
+			ar.Error = ErrInvalidOperationLease.Error()
+			ar.FencingError = true
+			return ar
+		}
+		if err := opCtx.coordinator.Validate(ctx, *opCtx.lease); err != nil {
+			ar.Error = err.Error()
+			ar.FencingError = true
+			opCtx.fencingRejected.Store(true)
+			return ar
+		}
 	}
 
 	// Serialize lifecycle operations for this resource only. Provider calls

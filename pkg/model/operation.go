@@ -3,6 +3,7 @@ package model
 import (
 	"crypto/sha256"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -138,6 +139,20 @@ func (op *Operation) PayloadFingerprint() string {
 	h.Write([]byte(string(op.Type)))
 	h.Write([]byte{0})
 	h.Write([]byte(op.Revision))
+	h.Write([]byte{0})
+	tasks := append([]Task(nil), op.Tasks...)
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].ResourceName == tasks[j].ResourceName {
+			return tasks[i].Action < tasks[j].Action
+		}
+		return tasks[i].ResourceName < tasks[j].ResourceName
+	})
+	for _, task := range tasks {
+		h.Write([]byte(task.ResourceName))
+		h.Write([]byte{0})
+		h.Write([]byte(task.Action))
+		h.Write([]byte{0})
+	}
 	return fmt.Sprintf("%x", h.Sum(nil)[:16])
 }
 
