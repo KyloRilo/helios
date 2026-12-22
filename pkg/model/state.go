@@ -121,6 +121,12 @@ type LeaderConfigStore interface {
 	LoadLeaderConfigSnapshot(clusterName string) (*LeaderConfigSnapshot, error)
 }
 
+// LeaderConfigDeleter is implemented by config stores that can remove the
+// effective config artifact when a cluster is torn down.
+type LeaderConfigDeleter interface {
+	DeleteLeaderConfigSnapshot(clusterName string) error
+}
+
 func MigrateState(clusterName string, src, dst StateStore) error {
 	return MigrateStateContext(context.Background(), clusterName, src, dst)
 }

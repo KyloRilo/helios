@@ -377,6 +377,29 @@ func (cs *CoreService) persistResourceState() error {
 	return nil
 }
 
+// PersistLeaderConfigSnapshotForDesired updates the effective service-level
+// config to the accepted desired state and persists it at the same revision.
+// It is used by no-change applies, where the leader must still advance the
+// config revision even though no resource mutation is needed.
+func (cs *CoreService) PersistLeaderConfigSnapshotForDesired(desired *model.DesiredState) error {
+	if desired == nil {
+		return nil
+	}
+	cs.mutex().Lock()
+	cs.conf = &model.HCluster{
+		Name:     desired.ClusterName,
+		Services: desired.ToHServices(),
+	}
+	cs.desiredSnapshot = cloneDesiredState(desired)
+	cs.mutex().Unlock()
+
+	if err := cs.persistLeaderConfigSnapshot(); err != nil {
+		cs.setHydrationError(err)
+		return err
+	}
+	return nil
+}
+
 // persistLeaderConfigSnapshot keeps the effective config artifact on the same
 // revision as desired state. A failure is fail-closed: later mutations must not
 // run with an in-memory config that a restarted leader cannot reproduce.
@@ -922,6 +945,11 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	}
 	if cs.desiredStore != nil {
 		cleanupErr = errors.Join(cleanupErr, cs.desiredStore.DeleteDesiredState(cs.state.ClusterName))
+	}
+	if configStore := cs.configStore(); configStore != nil {
+		if deleter, ok := configStore.(model.LeaderConfigDeleter); ok {
+			cleanupErr = errors.Join(cleanupErr, deleter.DeleteLeaderConfigSnapshot(cs.state.ClusterName))
+		}
 	}
 	return cleanupErr
 }

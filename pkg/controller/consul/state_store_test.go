@@ -301,8 +301,8 @@ func TestStateStoreLeaderConfigRoundTripAndNotFound(t *testing.T) {
 	if decoded.Cluster.Name != "prod" || decoded.Revision != "sha256:rev1" {
 		t.Fatalf("decoded snapshot = %#v", decoded)
 	}
-	if decoded.Cluster.Services[0].Environment["LOG_LEVEL"] != "info" {
-		t.Fatal("leader config lost effective service fields")
+	if decoded.Cluster.Services[0].Environment["LOG_LEVEL"] != model.RedactedEnvValue() {
+		t.Fatal("leader config must redact literal environment values")
 	}
 	if _, ok := fake.data[leaderConfigKey("prod")]; !ok {
 		t.Fatalf("expected config key %q", leaderConfigKey("prod"))
@@ -310,6 +310,13 @@ func TestStateStoreLeaderConfigRoundTripAndNotFound(t *testing.T) {
 
 	if _, err := store.LoadLeaderConfig("missing"); !IsKeyNotFound(err) {
 		t.Fatalf("expected key-not-found, got %v", err)
+	}
+
+	if err := store.DeleteLeaderConfig("prod"); err != nil {
+		t.Fatalf("delete leader config: %v", err)
+	}
+	if _, err := store.LoadLeaderConfig("prod"); !IsKeyNotFound(err) {
+		t.Fatalf("expected key-not-found after delete, got %v", err)
 	}
 }
 

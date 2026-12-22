@@ -262,3 +262,7 @@ func (c *ConsulStateStore) LoadLeaderConfigSnapshot(clusterName string) (*model.
 	}
 	return model.UnmarshalLeaderConfigSnapshot(data)
 }
+
+func (c *ConsulStateStore) DeleteLeaderConfigSnapshot(clusterName string) error {
+	return c.store.DeleteLeaderConfig(clusterName)
+}

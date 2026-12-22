@@ -652,6 +652,9 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 		if err := l.persistDesiredStateWithRetention(desired); err != nil {
 			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
 		}
+		if err := l.core.PersistLeaderConfigSnapshotForDesired(desired); err != nil {
+			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting leader config snapshot: %v", err)}
+		}
 		return &pb.OperationResponse{
 			Success:         true,
 			DesiredRevision: appliedRevision,
@@ -980,9 +983,12 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 	}
 
 	// Normal (non-bootstrap) leaders use Consul for durable desired/resource
-	// state. Hydration happens after bootstrap handoff/Raft organization and
-	// before SpinUp so the readiness gate exists before requests are served.
-	l.core.SetStateStore(consulCtrl.StateStore())
+	// state unless a store was explicitly supplied. Hydration happens after
+	// bootstrap handoff/Raft organization and before SpinUp so the readiness
+	// gate exists before requests are served.
+	if coreArgs.StateStore == nil && coreArgs.DesiredStateStore == nil && coreArgs.ResourceStateStore == nil && coreArgs.LeaderConfigStore == nil {
+		l.core.SetStateStore(consulCtrl.StateStore())
+	}
 
 	clusterName := args.Conf.ClusterName
 	if clusterName == "" {
@@ -1247,12 +1253,10 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		resourceState = bootstrapResourceState(clstr, desired, createdNodes)
 		l.core.SetResourceState(resourceState)
 	}
-	if err := l.persistBootstrapState(consulStateStore, clstr, desired, resourceState); err != nil {
+	if err := l.persistBootstrapHandoff(consulStateStore, clstr, desired, resourceState, func() error {
+		return consulCtrl.ReleaseBootstrapLock(clstr.Name)
+	}); err != nil {
 		return err
-	}
-
-	if err := consulCtrl.ReleaseBootstrapLock(clstr.Name); err != nil {
-		return fmt.Errorf("bootstrap: releasing lock: %w", err)
 	}
 	lockReleased = true
 	log.Printf("bootstrap: lock released")
@@ -1290,6 +1294,22 @@ func (l *LeaderService) persistBootstrapState(store bootstrapStateStore, cluster
 	config := model.NewLeaderConfigSnapshot(cluster, desired.Revision)
 	if err := store.SaveLeaderConfigSnapshot(config); err != nil {
 		return fmt.Errorf("bootstrap: save leader config: %w", err)
+	}
+	return nil
+}
+
+// persistBootstrapHandoff persists all state required by a normal leader and
+// only then releases the bootstrap lock. This keeps a normal leader from
+// observing a partial handoff if any write fails.
+func (l *LeaderService) persistBootstrapHandoff(store bootstrapStateStore, cluster model.HCluster, desired *model.DesiredState, resources *model.ClusterResourceState, release func() error) error {
+	if release == nil {
+		return fmt.Errorf("bootstrap: release function is nil")
+	}
+	if err := l.persistBootstrapState(store, cluster, desired, resources); err != nil {
+		return err
+	}
+	if err := release(); err != nil {
+		return fmt.Errorf("bootstrap: releasing lock: %w", err)
 	}
 	return nil
 }

@@ -3,14 +3,65 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
 const leaderConfigSnapshotSchemaVersion = 1
 
+const redactedEnvValue = "[REDACTED]"
+
+// RedactedEnvValue is the marker persisted in place of literal env/build-arg
+// values in leader config snapshots.
+func RedactedEnvValue() string {
+	return redactedEnvValue
+}
+
+func isSecretReference(value string) bool {
+	return strings.HasPrefix(value, "vault:")
+}
+
+// redactSensitiveEnvironment keeps references usable but never persists a
+// second copy of literal environment or build-arg values. Runtime values are
+// restored from desired state, the existing durable source, during hydration.
+// This is deliberately conservative: the new snapshot must not duplicate the
+// secret surface already present in desired state.
+func redactSensitiveEnvironment(environment map[string]string) map[string]string {
+	if environment == nil {
+		return nil
+	}
+	redacted := make(map[string]string, len(environment))
+	for key, value := range environment {
+		if !isSecretReference(value) {
+			redacted[key] = redactedEnvValue
+			continue
+		}
+		redacted[key] = value
+	}
+	return redacted
+}
+
+func redactClusterSecrets(cluster HCluster) HCluster {
+	redacted := cluster
+	redacted.Services = make([]HService, len(cluster.Services))
+	for i, service := range cluster.Services {
+		redacted.Services[i] = service
+		redacted.Services[i].Environment = redactSensitiveEnvironment(service.Environment)
+		if service.Build != nil {
+			build := *service.Build
+			build.Args = redactSensitiveEnvironment(service.Build.Args)
+			redacted.Services[i].Build = &build
+		}
+	}
+	return redacted
+}
+
 // LeaderConfigSnapshot is the effective, evaluated cluster configuration a
 // normal leader needs to resume planning and status after restart. It is not
 // the original HCL source and does not include evaluator variables/locals.
+// Sensitive environment and build-arg values are replaced with redaction markers
+// before persistence so this artifact does not add a second durable copy of
+// literal secret material.
 type LeaderConfigSnapshot struct {
 	SchemaVersion int       `json:"schema_version"`
 	Cluster       HCluster  `json:"cluster"`
@@ -26,7 +77,7 @@ func NewLeaderConfigSnapshot(cluster HCluster, revision ...string) *LeaderConfig
 	}
 	return &LeaderConfigSnapshot{
 		SchemaVersion: leaderConfigSnapshotSchemaVersion,
-		Cluster:       cluster,
+		Cluster:       redactClusterSecrets(cluster),
 		ClusterID:     ClusterID(cluster.Name),
 		Revision:      rev,
 		RecordedAt:    time.Now().UTC(),

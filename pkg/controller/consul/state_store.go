@@ -657,6 +657,10 @@ func (s *StateStore) LoadLeaderConfig(cluster string) ([]byte, error) {
 	return pair.Value, nil
 }
 
+func (s *StateStore) DeleteLeaderConfig(cluster string) error {
+	return s.delete(leaderConfigKey(cluster))
+}
+
 // SaveSingleResource writes a single resource state entry. New entries use
 // create-only CAS; concurrent updates retry against the latest ModifyIndex.
 func (s *StateStore) SaveSingleResource(cluster, resourceName string, data []byte) error {

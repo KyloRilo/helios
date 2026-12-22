@@ -22,6 +22,7 @@ type leaderHydrationStore struct {
 	configErr     error
 	savedConfig   *model.LeaderConfigSnapshot
 	saveConfigErr error
+	onSaveConfig  func()
 	configSaves   int
 }
 
@@ -55,6 +56,9 @@ func (s *leaderHydrationStore) SaveSingleResourceState(string, *model.ResourceSt
 func (s *leaderHydrationStore) DeleteResourceState(string) error { return nil }
 func (s *leaderHydrationStore) SaveLeaderConfigSnapshot(config *model.LeaderConfigSnapshot) error {
 	s.configSaves++
+	if s.onSaveConfig != nil {
+		s.onSaveConfig()
+	}
 	if s.saveConfigErr != nil {
 		return s.saveConfigErr
 	}
@@ -288,8 +292,8 @@ func TestBootstrapPersistsConfigAlongsideDesiredAndResourceState(t *testing.T) {
 	if store.savedConfig.Revision != desired.Revision {
 		t.Fatalf("config revision = %q, want %q", store.savedConfig.Revision, desired.Revision)
 	}
-	if store.savedConfig.Cluster.Services[0].Environment["LOG_LEVEL"] != "info" {
-		t.Fatal("persisted config lost service fields")
+	if store.savedConfig.Cluster.Services[0].Environment["LOG_LEVEL"] != model.RedactedEnvValue() {
+		t.Fatal("persisted config must redact literal environment values")
 	}
 	if store.desired == nil || store.resources == nil {
 		t.Fatal("desired and resource state must be persisted")

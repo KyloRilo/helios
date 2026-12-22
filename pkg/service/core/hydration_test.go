@@ -166,7 +166,7 @@ func TestCoreHydrateLoadsDesiredResourceAndConfig(t *testing.T) {
 		t.Fatal("resource state was not loaded")
 	}
 	if svc.GetConfig().Services[0].Environment["LOG_LEVEL"] != "info" {
-		t.Fatal("effective config lost service fields")
+		t.Fatal("effective config must restore runtime environment values from desired state")
 	}
 	if config.Revision == "" {
 		t.Fatal("config revision is empty")

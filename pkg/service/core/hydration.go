@@ -155,7 +155,10 @@ func (cs *CoreService) Hydrate(ctx context.Context, clusterName string) error {
 		})
 	}
 
-	effective := config.Cluster
+	// The config snapshot validates identity and revision and carries the
+	// effective service configuration. Literal environment and build-arg values
+	// are restored from desired state, the existing durable runtime source.
+	effective := mergeRuntimeConfig(config.Cluster, desired)
 	cs.mutex().Lock()
 	cs.conf = &effective
 	cs.desired = desired
@@ -164,6 +167,43 @@ func (cs *CoreService) Hydrate(ctx context.Context, clusterName string) error {
 	cs.markHydratedLocked()
 	cs.mutex().Unlock()
 	return nil
+}
+
+func mergeRuntimeConfig(stored model.HCluster, desired *model.DesiredState) model.HCluster {
+	effective := stored
+	byName := make(map[string]model.HService, len(stored.Services))
+	for _, service := range stored.Services {
+		byName[service.Name] = service
+	}
+	for _, service := range desired.ToHServices() {
+		current, ok := byName[service.Name]
+		if !ok {
+			continue
+		}
+		current.Environment = cloneStringMap(service.Environment)
+		if service.Build != nil {
+			build := *service.Build
+			build.Args = cloneStringMap(service.Build.Args)
+			current.Build = &build
+		}
+		byName[service.Name] = current
+	}
+	effective.Services = make([]model.HService, len(stored.Services))
+	for i, service := range stored.Services {
+		effective.Services[i] = byName[service.Name]
+	}
+	return effective
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]string, len(values))
+	for key, value := range values {
+		cloned[key] = value
+	}
+	return cloned
 }
 
 func hydrationLoadError(kind string, err error) *HydrationError {
