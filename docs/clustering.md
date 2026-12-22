@@ -158,11 +158,12 @@ The token flow on startup:
 
 ## Dockerfiles
 
-**`bin/docker/`** contains three Dockerfiles (Go 1.26.0 base):
+**`bin/docker/`** contains two Dockerfiles (Go 1.26.0 base):
 
 - **leader.Dockerfile** — the canonical `helios:local` image. Multi-stage build copying `consul` binary from `hashicorp/consul:latest`, builds both `cmd/leader` and `cmd/worker`, copies both entrypoint scripts. Used for bootstrap, leader, and worker containers — differentiated by entrypoint and config mounts. Exposes 6330 (Raft), 6331 (Proto.Actor), 8301 (Consul Serf LAN), 8500 (Consul HTTP), 2222 (Prometheus metrics)
 - **worker.Dockerfile** — standalone worker build (Go 1.26.0), used for isolated worker-only images if needed
-- **api.dockerfile** — **broken**: references `cmd/api/` which doesn't exist
+
+The API image was removed because no API server exists. `bin/helios/local.cluster.hcl` no longer defines an `api` service.
 
 ## Proto Definition
 
@@ -199,4 +200,3 @@ The `Migrator` converts legacy Consul KV records (v0: `ClusterMeta` + `NodeState
 - No interfaces for actor/raft controllers — prevents mocking and testing
 - No test coverage for actor or raft controllers
 - Storage controller fully dormant (all commented out)
-- `api.dockerfile` references nonexistent `cmd/api/`
