@@ -405,6 +405,15 @@ func TestProviderCreateBuildValidateImageSource(t *testing.T) {
 	if len(fake.built) != 1 {
 		t.Fatalf("build-only build calls = %d, want 1", len(fake.built))
 	}
+
+	createFake := newFakeController()
+	createProvider, _ := NewWithController(createFake)
+	if _, err := createProvider.Create(t.Context(), buildOnly); err != nil {
+		t.Fatalf("build-only create: %v", err)
+	}
+	if len(createFake.created) != 1 {
+		t.Fatalf("build-only create calls = %d, want 1", len(createFake.created))
+	}
 }
 
 func TestProviderValidateResourceRejectsInvalidHealthchecks(t *testing.T) {

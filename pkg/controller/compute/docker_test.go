@@ -3,8 +3,9 @@ package compute
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
-	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 type recordingImageBuilder struct {
 	options apiClient.ImageBuildOptions
 	body    string
+	err     error
 }
 
 func (r *recordingImageBuilder) ImageBuild(_ context.Context, buildContext io.Reader, options apiClient.ImageBuildOptions) (apiClient.ImageBuildResult, error) {
@@ -24,6 +26,9 @@ func (r *recordingImageBuilder) ImageBuild(_ context.Context, buildContext io.Re
 		return apiClient.ImageBuildResult{}, context.Canceled
 	}
 	r.options = options
+	if r.err != nil {
+		return apiClient.ImageBuildResult{}, r.err
+	}
 	body := r.body
 	if body == "" {
 		body = "build output"
@@ -124,49 +129,10 @@ func TestBuildImageWithClientUsesOptionsAndDoesNotLeakBuildArgs(t *testing.T) {
 		}),
 	)
 
-	var logs bytes.Buffer
-	oldLog := log.Writer()
-	log.SetOutput(&logs)
-	defer log.SetOutput(oldLog)
-
-	oldStdout, oldStderr := os.Stdout, os.Stderr
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.Stdout, os.Stderr = stdoutW, stderrW
-	defer func() {
-		os.Stdout, os.Stderr = oldStdout, oldStderr
-		stdoutW.Close()
-		stderrW.Close()
-		stdoutR.Close()
-		stderrR.Close()
-	}()
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	stdoutDone := make(chan struct{})
-	stderrDone := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(&stdoutBuf, stdoutR)
-		close(stdoutDone)
-	}()
-	go func() {
-		_, _ = io.Copy(&stderrBuf, stderrR)
-		close(stderrDone)
-	}()
-
-	if err := buildImageWithClient(t.Context(), builder, n); err != nil {
+	var output bytes.Buffer
+	if err := buildImageWithClient(t.Context(), builder, n, &output); err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	stdoutW.Close()
-	stderrW.Close()
-	<-stdoutDone
-	<-stderrDone
-	os.Stdout, os.Stderr = oldStdout, oldStderr
 
 	if builder.options.Target != "runtime" {
 		t.Fatalf("target = %q, want runtime", builder.options.Target)
@@ -177,17 +143,57 @@ func TestBuildImageWithClientUsesOptionsAndDoesNotLeakBuildArgs(t *testing.T) {
 	if n.Image != "helios:local" {
 		t.Fatalf("build-only image = %q, want helios:local", n.Image)
 	}
-	for name, output := range map[string]string{
-		"log":    logs.String(),
-		"stdout": stdoutBuf.String(),
-		"stderr": stderrBuf.String(),
-	} {
-		if strings.Contains(output, secret) {
-			t.Fatalf("%s leaked build argument data: %q", name, output)
-		}
-		if strings.Contains(output, "daemon output must not be printed") {
-			t.Fatalf("%s should not contain daemon build output: %q", name, output)
-		}
+	if strings.Contains(output.String(), secret) {
+		t.Fatalf("build output leaked build argument data: %q", output.String())
+	}
+	if output.String() != "daemon output must not be printed" {
+		t.Fatalf("build output writer did not receive daemon output: %q", output.String())
+	}
+
+	defaultNode := compute.NewNode(
+		compute.WithName("app"),
+		compute.WithContext(&compute.Context{
+			Path:   dir,
+			File:   "Dockerfile",
+			Args:   map[string]string{"API_TOKEN": secret},
+			Target: "runtime",
+		}),
+	)
+	builder.body = "unused"
+	if err := buildImageWithClient(t.Context(), builder, defaultNode); err != nil {
+		t.Fatalf("default build: %v", err)
+	}
+}
+
+func TestBuildImageWithClientErrorDoesNotLeakBuildArgs(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const secret = "HELIOS_TEST_SECRET_DO_NOT_LEAK"
+	rawURL := "http://docker.example/v1.51/build?buildargs=" + url.QueryEscape(`{"API_TOKEN":"`+secret+`"}`) + "&target=runtime"
+	builder := &recordingImageBuilder{err: &url.Error{Op: "Post", URL: rawURL, Err: errors.New("connection refused")}}
+	n := compute.NewNode(
+		compute.WithName("app"),
+		compute.WithContext(&compute.Context{
+			Path:   dir,
+			File:   "Dockerfile",
+			Args:   map[string]string{"API_TOKEN": secret},
+			Target: "runtime",
+		}),
+	)
+
+	var output bytes.Buffer
+	err := buildImageWithClient(t.Context(), builder, n, &output)
+	if err == nil {
+		t.Fatal("expected build error")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("build error leaked build argument data: %q", err)
+	}
+	if !strings.Contains(err.Error(), "build image for app") || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("build error lost context: %q", err)
 	}
 }
 

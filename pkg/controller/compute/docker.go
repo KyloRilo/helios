@@ -4,8 +4,10 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -167,12 +169,16 @@ func buildImageOptions(n *compute.Node) apiClient.ImageBuildOptions {
 	}
 }
 
-func buildImageWithClient(ctx context.Context, client imageBuilder, n *compute.Node) error {
+func buildImageWithClient(ctx context.Context, client imageBuilder, n *compute.Node, outputs ...io.Writer) error {
+	output := io.Discard
+	if len(outputs) > 0 && outputs[0] != nil {
+		output = outputs[0]
+	}
 	if n.Context == nil {
-		return fmt.Errorf("node %s has no build context", n.Name)
+		return fmt.Errorf("build image for %s: node has no build context", n.Name)
 	}
 	if err := validateNodeImageSource(n); err != nil {
-		return err
+		return fmt.Errorf("build image for %s: %w", n.Name, err)
 	}
 	if n.Image == "" {
 		n.Image = "helios:local"
@@ -180,23 +186,61 @@ func buildImageWithClient(ctx context.Context, client imageBuilder, n *compute.N
 
 	buildCtx, err := buildContextArchive(n.Context.Path)
 	if err != nil {
-		return err
+		return fmt.Errorf("build image for %s: creating build context: %w", n.Name, err)
 	}
 	defer buildCtx.Close()
 	defer os.Remove(buildCtx.Name())
 
 	resp, err := client.ImageBuild(ctx, buildCtx, buildImageOptions(n))
 	if err != nil {
-		return err
+		return fmt.Errorf("build image for %s: %w", n.Name, sanitizeImageBuildError(err, n.Context.Args))
 	}
 	defer resp.Body.Close()
 
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		return fmt.Errorf("reading build output: %w", err)
+	if _, err := io.Copy(output, resp.Body); err != nil {
+		return fmt.Errorf("build image for %s: reading build output: %w", n.Name, err)
 	}
 
 	return nil
 }
+
+func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
+	if err == nil {
+		return nil
+	}
+
+	message := err.Error()
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		safeURL := urlErr.URL
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			query := parsed.Query()
+			if query.Has("buildargs") {
+				query.Set("buildargs", "[redacted]")
+				parsed.RawQuery = query.Encode()
+				safeURL = parsed.String()
+			}
+		}
+		safeURLErr := &url.Error{Op: urlErr.Op, URL: safeURL, Err: urlErr.Err}
+		message = strings.Replace(message, urlErr.Error(), safeURLErr.Error(), 1)
+		err = safeURLErr
+	}
+
+	for _, value := range buildArgs {
+		if value != "" {
+			message = strings.ReplaceAll(message, value, "[redacted]")
+		}
+	}
+	return &sanitizedBuildError{message: message, cause: err}
+}
+
+type sanitizedBuildError struct {
+	message string
+	cause   error
+}
+
+func (e *sanitizedBuildError) Error() string { return e.message }
+func (e *sanitizedBuildError) Unwrap() error { return e.cause }
 
 func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
 	return buildImageWithClient(ctx, d.client, n)
@@ -209,7 +253,7 @@ func (d DockerCtrl) pullImage(ctx context.Context, n *compute.Node) error {
 	}
 
 	if pullErr := image.Pull(ctx, n.Image, image.WithPullClient(d.client)); pullErr != nil {
-		return fmt.Errorf("Failed to pull Image => %s", pullErr)
+		return fmt.Errorf("pull image %s for %s: %w", n.Image, n.Name, pullErr)
 	}
 
 	return nil
