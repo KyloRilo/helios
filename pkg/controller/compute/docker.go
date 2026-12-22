@@ -215,7 +215,7 @@ func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
 	message := err.Error()
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
-		safeURL := sanitizeBuildURL(urlErr.URL)
+		safeURL := sanitizeBuildURL(urlErr.URL, buildArgRedactionCandidates(buildArgs))
 		if safeURL != urlErr.URL {
 			message = strings.ReplaceAll(message, urlErr.URL, safeURL)
 		}
@@ -224,7 +224,8 @@ func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
 	return &sanitizedBuildError{message: redactBuildErrorText(message, buildArgs)}
 }
 
-func sanitizeBuildURL(rawURL string) string {
+func sanitizeBuildURL(rawURL string, values []string) string {
+	rawURL = replaceRedactionValues(rawURL, values)
 	fragment := ""
 	if index := strings.IndexByte(rawURL, '#'); index >= 0 {
 		fragment = rawURL[index:]
@@ -238,21 +239,27 @@ func sanitizeBuildURL(rawURL string) string {
 
 	query, trailing := splitRedactedBuildargsDiagnostic(rawURL[queryStart+1:])
 	parts := strings.Split(query, "&")
-	kept := make([]string, 0, len(parts))
-	found := false
-	for _, part := range parts {
+	buildargsIndex := -1
+	for index, part := range parts {
 		key := part
 		if index := strings.IndexByte(key, '='); index >= 0 {
 			key = key[:index]
 		}
 		if strings.EqualFold(key, "buildargs") {
-			found = true
-			continue
+			buildargsIndex = index
+			break
 		}
-		kept = append(kept, part)
 	}
-	if !found {
+	if buildargsIndex < 0 {
 		return rawURL + fragment
+	}
+
+	kept := append([]string{}, parts[:buildargsIndex]...)
+	if post := parts[buildargsIndex+1:]; len(post) > 0 {
+		key, _, found := strings.Cut(post[len(post)-1], "=")
+		if found && strings.EqualFold(key, "target") {
+			kept = append(kept, post[len(post)-1])
+		}
 	}
 
 	var safeURL bytes.Buffer
@@ -317,7 +324,7 @@ func replaceRedactionValues(message string, values []string) string {
 
 func redactBuildErrorSegment(message string, values []string) string {
 	message = replaceRedactionValues(message, values)
-	message = sanitizeURLsInText(message)
+	message = sanitizeURLsInText(message, values)
 	message = replaceRedactionValues(message, values)
 	if index := indexASCIIFold(message, "buildargs="); index >= 0 {
 		message = message[:index+len("buildargs=")] + "[redacted]"
@@ -327,7 +334,7 @@ func redactBuildErrorSegment(message string, values []string) string {
 
 func redactDaemonErrorBody(body string, values []string) string {
 	body = replaceRedactionValues(body, values)
-	body = sanitizeURLsInText(body)
+	body = sanitizeURLsInText(body, values)
 	body = replaceRedactionValues(body, values)
 
 	if index := indexASCIIFold(body, "buildargs="); index >= 0 {
@@ -398,7 +405,7 @@ func buildArgRedactionCandidates(buildArgs map[string]string) []string {
 	return values
 }
 
-func sanitizeURLsInText(message string) string {
+func sanitizeURLsInText(message string, values []string) string {
 	searchFrom := 0
 	for searchFrom < len(message) {
 		start := -1
@@ -423,7 +430,7 @@ func sanitizeURLsInText(message string) string {
 			}
 			end++
 		}
-		safeURL := sanitizeBuildURL(message[start:end])
+		safeURL := sanitizeBuildURL(message[start:end], values)
 		message = message[:start] + safeURL + message[end:]
 		searchFrom = start + len(safeURL)
 	}
