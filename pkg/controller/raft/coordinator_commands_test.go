@@ -110,6 +110,47 @@ func TestDurable_SubmitOperationIdempotencyConflictSameRevisionDifferentTasks(t 
 	}
 }
 
+func TestDurable_SubmitOperationIdempotencyConflictSameResourceDifferentAction(t *testing.T) {
+	fsm := NewOperationFSM()
+	first := model.NewOperationWithKey("prod", model.OpTypeApply, "rev1", "shared-key")
+	first.AddTasks(model.NewTask("", "web", "create"))
+	mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *first}))
+
+	conflicting := model.NewOperationWithKey("prod", model.OpTypeApply, "rev1", "shared-key")
+	conflicting.AddTasks(model.NewTask("", "web", "delete"))
+	resp := applyCmd(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *conflicting}))
+
+	if !errors.Is(respAsError(resp), ErrIdempotencyConflict) {
+		t.Fatalf("expected ErrIdempotencyConflict, got %v", resp)
+	}
+	if fsm.GetOperation(conflicting.ID) != nil {
+		t.Fatal("conflicting operation must not be persisted")
+	}
+}
+
+func TestDurable_IdempotencyKeysAreScopedByCluster(t *testing.T) {
+	fsm := NewOperationFSM()
+	prod := model.NewOperationWithKey("prod", model.OpTypeApply, "rev1", "shared-key")
+	prod.AddTasks(model.NewTask("", "web", "create"))
+	staging := model.NewOperationWithKey("staging", model.OpTypeApply, "rev1", "shared-key")
+	staging.AddTasks(model.NewTask("", "web", "create"))
+
+	prodResult := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *prod})).(SubmitOperationResult)
+	stagingResult := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *staging})).(SubmitOperationResult)
+	if prodResult.Existing || stagingResult.Existing {
+		t.Fatal("same idempotency key in different clusters must be independent")
+	}
+	if prodResult.Operation.ID == stagingResult.Operation.ID {
+		t.Fatal("different clusters must not share an operation")
+	}
+	if got := fsm.GetOperationByClusterIdempotencyKey("prod", "shared-key"); got == nil || got.ID != prod.ID {
+		t.Fatalf("prod lookup = %#v, want %s", got, prod.ID)
+	}
+	if got := fsm.GetOperationByClusterIdempotencyKey("staging", "shared-key"); got == nil || got.ID != staging.ID {
+		t.Fatalf("staging lookup = %#v, want %s", got, staging.ID)
+	}
+}
+
 func TestDurable_SubmitOperationRejectsSecondClusterMutation(t *testing.T) {
 	fsm := NewOperationFSM()
 	first := model.NewOperation("prod", model.OpTypeApply, "rev1")
@@ -374,6 +415,89 @@ func TestDurable_SnapshotRestorePreservesPerClusterGenerations(t *testing.T) {
 	})).(SubmitOperationResult)
 	if stagingNext.Operation.FencingToken != stagingToken+1 {
 		t.Fatalf("staging token after restore = %d, want %d", stagingNext.Operation.FencingToken, stagingToken+1)
+	}
+
+	mustApply(t, restored, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: prodNext.Operation.ID, FencingToken: prodNext.Operation.FencingToken,
+	}))
+	mustApply(t, restored, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "staging", OperationID: stagingNext.Operation.ID, FencingToken: stagingNext.Operation.FencingToken,
+	}))
+	mustApply(t, restored, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName: "prod", OperationID: prodNext.Operation.ID, FencingToken: prodNext.Operation.FencingToken, Status: model.OpSucceeded,
+	}))
+	mustApply(t, restored, makeCmd(t, CmdCompleteOperation, CompleteOperationPayload{
+		ClusterName: "staging", OperationID: stagingNext.Operation.ID, FencingToken: stagingNext.Operation.FencingToken, Status: model.OpSucceeded,
+	}))
+	if active := restored.GetActiveOp("prod"); active != nil {
+		t.Fatalf("prod ownership after completion = %#v", active)
+	}
+	if active := restored.GetActiveOp("staging"); active != nil {
+		t.Fatalf("staging ownership after completion = %#v", active)
+	}
+
+	resp := applyCmd(t, restored, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: "prod-reused", FencingToken: prodNext.Operation.FencingToken,
+	}))
+	if !errors.Is(respAsError(resp), ErrStaleFencingToken) {
+		t.Fatalf("prod equal-token SetActiveOp error = %v, want ErrStaleFencingToken", resp)
+	}
+	resp = applyCmd(t, restored, makeCmd(t, CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "staging", OperationID: "staging-reused", FencingToken: stagingNext.Operation.FencingToken,
+	}))
+	if !errors.Is(respAsError(resp), ErrStaleFencingToken) {
+		t.Fatalf("staging equal-token SetActiveOp error = %v, want ErrStaleFencingToken", resp)
+	}
+}
+
+func TestDurable_SnapshotRestorePreservesActiveOwnershipPerCluster(t *testing.T) {
+	fsm := NewOperationFSM()
+	prod := model.NewOperation("prod", model.OpTypeApply, "rev1")
+	staging := model.NewOperation("staging", model.OpTypeApply, "rev1")
+	prodResult := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *prod})).(SubmitOperationResult)
+	stagingResult := mustApply(t, fsm, makeCmd(t, CmdSubmitOperation, SubmitOperationPayload{Operation: *staging})).(SubmitOperationResult)
+	prodToken := prodResult.Operation.FencingToken
+	stagingToken := stagingResult.Operation.FencingToken
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "prod", OperationID: prod.ID, FencingToken: prodToken,
+	}))
+	mustApply(t, fsm, makeCmd(t, CmdStartOperation, StartOperationPayload{
+		ClusterName: "staging", OperationID: staging.ID, FencingToken: stagingToken,
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	restored := NewOperationFSM()
+	if err := restored.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
+	prodActive := restored.GetActiveOp("prod")
+	if prodActive == nil || prodActive.OperationID != prod.ID || prodActive.FencingToken != prodToken {
+		t.Fatalf("restored prod active = %#v", prodActive)
+	}
+	stagingActive := restored.GetActiveOp("staging")
+	if stagingActive == nil || stagingActive.OperationID != staging.ID || stagingActive.FencingToken != stagingToken {
+		t.Fatalf("restored staging active = %#v", stagingActive)
+	}
+
+	mustApply(t, restored, makeCmd(t, CmdClearActiveOp, ClearActiveOpPayload{
+		ClusterName: "prod", OperationID: prod.ID, FencingToken: prodToken,
+	}))
+	mustApply(t, restored, makeCmd(t, CmdClearActiveOp, ClearActiveOpPayload{
+		ClusterName: "staging", OperationID: staging.ID, FencingToken: stagingToken,
+	}))
+	if active := restored.GetActiveOp("prod"); active != nil {
+		t.Fatalf("prod clear after restore = %#v", active)
+	}
+	if active := restored.GetActiveOp("staging"); active != nil {
+		t.Fatalf("staging clear after restore = %#v", active)
 	}
 }
 
