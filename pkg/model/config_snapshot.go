@@ -59,9 +59,8 @@ func redactClusterSecrets(cluster HCluster) HCluster {
 // LeaderConfigSnapshot is the effective, evaluated cluster configuration a
 // normal leader needs to resume planning and status after restart. It is not
 // the original HCL source and does not include evaluator variables/locals.
-// Sensitive environment and build-arg values are replaced with redaction markers
-// before persistence so this artifact does not add a second durable copy of
-// literal secret material.
+// Sensitive environment and build-arg values are redacted in this artifact so
+// it does not add a second durable copy of literal secret material.
 type LeaderConfigSnapshot struct {
 	SchemaVersion int       `json:"schema_version"`
 	Cluster       HCluster  `json:"cluster"`
