@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -194,6 +196,61 @@ func TestBuildImageWithClientErrorDoesNotLeakBuildArgs(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "build image for app") || !strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("build error lost context: %q", err)
+	}
+}
+
+func TestBuildImageWithClientHTTPErrorDoesNotLeakEncodedBuildArgs(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM scratch\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	client, err := apiClient.New(
+		apiClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
+		apiClient.WithHTTPClient(server.Client()),
+		apiClient.WithVersion("1.51"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	const secret = "HELIOS+TEST/SECRET=USER@example.com"
+	n := compute.NewNode(
+		compute.WithName("app"),
+		compute.WithContext(&compute.Context{
+			Path:   dir,
+			File:   "Dockerfile",
+			Args:   map[string]string{"API_TOKEN": secret},
+			Target: "runtime",
+		}),
+	)
+
+	err = buildImageWithClient(t.Context(), client, n)
+	if err == nil {
+		t.Fatal("expected build error")
+	}
+	message := err.Error()
+	rawBuildargs := `{"API_TOKEN":"` + secret + `"}`
+	encodedSecret := url.QueryEscape(secret)
+	encodedBuildargs := url.QueryEscape(rawBuildargs)
+	for _, leaked := range []string{secret, encodedSecret, rawBuildargs, encodedBuildargs} {
+		if strings.Contains(message, leaked) {
+			t.Fatalf("build error leaked build argument data %q: %q", leaked, message)
+		}
+	}
+	if !strings.Contains(message, "buildargs=[redacted]") {
+		t.Fatalf("build error did not redact the buildargs query value: %q", message)
+	}
+	for _, want := range []string{"build image for app", "500", "target=runtime"} {
+		if !strings.Contains(message, want) {
+			t.Fatalf("build error lost %q context: %q", want, message)
+		}
 	}
 }
 

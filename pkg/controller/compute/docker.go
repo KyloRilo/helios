@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -209,7 +210,8 @@ func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
 		return nil
 	}
 
-	message := err.Error()
+	message := redactBuildErrorText(err.Error(), buildArgs)
+	cause := err
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		safeURL := urlErr.URL
@@ -222,16 +224,63 @@ func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
 			}
 		}
 		safeURLErr := &url.Error{Op: urlErr.Op, URL: safeURL, Err: urlErr.Err}
-		message = strings.Replace(message, urlErr.Error(), safeURLErr.Error(), 1)
-		err = safeURLErr
+		cause = safeURLErr
 	}
 
+	return &sanitizedBuildError{message: message, cause: cause}
+}
+
+func redactBuildErrorText(message string, buildArgs map[string]string) string {
+	message = redactBuildargsQuery(message)
+
+	seen := make(map[string]bool)
+	var values []string
 	for _, value := range buildArgs {
-		if value != "" {
-			message = strings.ReplaceAll(message, value, "[redacted]")
+		if value == "" {
+			continue
+		}
+		for _, candidate := range []string{value, url.QueryEscape(value), url.PathEscape(value)} {
+			if candidate != "" && !seen[candidate] {
+				seen[candidate] = true
+				values = append(values, candidate)
+			}
 		}
 	}
-	return &sanitizedBuildError{message: message, cause: err}
+	sort.Slice(values, func(i, j int) bool {
+		if len(values[i]) != len(values[j]) {
+			return len(values[i]) > len(values[j])
+		}
+		return values[i] < values[j]
+	})
+	for _, value := range values {
+		message = strings.ReplaceAll(message, value, "[redacted]")
+	}
+	return message
+}
+
+func redactBuildargsQuery(message string) string {
+	const key = "buildargs="
+	lower := strings.ToLower(message)
+	searchFrom := 0
+	for searchFrom < len(message) {
+		index := strings.Index(lower[searchFrom:], key)
+		if index < 0 {
+			break
+		}
+		valueStart := searchFrom + index + len(key)
+		valueEnd := valueStart
+		for valueEnd < len(message) {
+			c := message[valueEnd]
+			if c == '&' || c == ',' || c == ';' || c == '\'' || c == '"' || c == '<' || c == '>' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				break
+			}
+			valueEnd++
+		}
+		message = message[:valueStart] + "[redacted]" + message[valueEnd:]
+		lower = strings.ToLower(message)
+		searchFrom = valueStart + len("[redacted]")
+	}
+	return message
 }
 
 type sanitizedBuildError struct {
