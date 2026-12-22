@@ -28,7 +28,7 @@ compute.ComputeController / CompImpl      (status guardrails + delegation)
 compute.CtrlShim                          (provider interface)
     │
     ├── DockerCtrl                         (containers, networks, images)
-    ├── AwsCtrl                            (skeleton — ECR pull only)
+    ├── AwsCtrl                            (legacy shim — unsupported operations return errors)
     └── GcpCtrl                            (empty)
 ```
 
@@ -281,7 +281,7 @@ pkg/
 │   ├── compute/
 │   │   ├── compute.go              # CompImpl gains resource-type dispatch + provider registry
 │   │   ├── docker.go               # DockerCtrl implements Provider for container/network/volume
-│   │   ├── aws.go                  # Legacy AwsCtrl stub (superseded by pkg/provider/aws/)
+│   │   ├── aws.go                  # Legacy AwsCtrl returns unsupported-operation errors (superseded by pkg/provider/aws/)
 │   │   └── gcp.go                  # GcpCtrl implements Provider (future)
 │   └── raft/                       # Unchanged — operation FSM
 │
