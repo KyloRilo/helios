@@ -213,11 +213,11 @@ The construct system's `Construct.Resources()` produces `[]compute.Node` directl
 
 - **Validation:** `ValidateGraph(cg, ...NodeValidator)` checks structural validity (empty names, duplicate identities) and runs provider-specific `NodeValidator` callbacks. Returns `*ValidationError`.
 
-- **Serialization:** `MarshalJSON`/`UnmarshalJSON` with `SchemaVersion` (currently 1). `UnsupportedVersionError` for forward compatibility.
+- **Serialization:** `MarshalJSON`/`UnmarshalJSON` with `SchemaVersion` (currently 1). `UnsupportedVersionError` for forward compatibility. Deserialization cross-validates serialized nodes and topology entries, rejecting duplicate identities, missing dependencies, mismatched dependency edges, and cycles.
 
 - **Inspection:** `ByType()`, `ByScope()`, `Dependencies()`, `Scopes()` for querying without provider execution.
 
-- **Node serialization:** `compute.Node` and all nested types have JSON tags. `ResourceRef` values in `Properties` serialize with a `_ref` marker and round-trip through `infra.IsResourceRef()`. Reference extraction, validation, dependency inference, and execution-time resolution recurse through maps, slices, and arrays; resolution uses canonical scoped identities and public construct outputs.
+- **Node serialization:** `compute.Node` and all nested types have JSON tags. `ResourceRef` values in `Properties` serialize with a `_ref` marker and round-trip through `infra.IsResourceRef()`; typed `ResourceRef` unmarshalling always restores the marker. Reference extraction, validation, dependency inference, and execution-time resolution recurse through maps, slices, and arrays; resolution uses canonical scoped identities and public construct outputs.
 
 `DiffTarget` still exists for the legacy `Diff()` function. Future work: replace with `ResourceRevision`-based diffing that compares content hashes of full node definitions.
 
@@ -250,7 +250,7 @@ A `ComputeConstruct` might produce:
 Node{ResourceType: "ec2_instance", Name: "worker-1", Properties: {instance_type: "t3.large"}, DependsOn: ["public-a", "web-sg"]}
 ```
 
-Constructs compose: a `ClusterConstruct` contains a `NetworkConstruct` and a `ComputeConstruct`, and flattens their resources into a single dependency graph.
+Constructs compose: a `ClusterConstruct` contains a `NetworkConstruct` and a `ComputeConstruct`, and flattens their resources into a single dependency graph. `Flatten` clones each resource before applying scope, so reusing a construct in multiple clusters never mutates shared nodes; `FlattenWithError` additionally reports nil constructs/resources/children as errors.
 
 **Key constraint:** Constructs never import provider packages. They produce `compute.Node` values with `ResourceType` and `Properties`. The provider translates these into real API calls.
 

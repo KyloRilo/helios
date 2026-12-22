@@ -45,35 +45,193 @@ func (s *Scope) Path() string {
 	return s.Parent.Path() + "/" + s.Name
 }
 
-// Flatten recursively collects all resources from a construct tree,
-// applying scoped names. Resources are sorted by name for determinism.
+// Flatten recursively collects cloned resources from a construct tree,
+// applying scoped names without mutating the construct's shared nodes.
+// Resources are sorted by canonical key for determinism. Invalid trees are
+// reported through FlattenWithError; Flatten returns nil for those trees.
 func Flatten(c Construct, scope *Scope) []*compute.Node {
+	nodes, _ := FlattenWithError(c, scope)
+	return nodes
+}
+
+// FlattenWithError is the error-returning form of Flatten.
+func FlattenWithError(c Construct, scope *Scope) ([]*compute.Node, error) {
+	if c == nil {
+		return nil, fmt.Errorf("cannot flatten a nil construct")
+	}
+	if scope == nil {
+		return nil, fmt.Errorf("cannot flatten construct %q with a nil scope", c.Name())
+	}
 	currentScope := scope.Child(c.Name())
 
 	var all []*compute.Node
 	for _, r := range c.Resources() {
-		r.Scope = currentScope.Path()
-		all = append(all, r)
+		if r == nil {
+			return nil, fmt.Errorf("construct %q contains a nil resource", c.Name())
+		}
+		clone := cloneNode(r)
+		clone.Scope = currentScope.Path()
+		all = append(all, clone)
 	}
 
 	for _, child := range c.Children() {
-		all = append(all, Flatten(child, currentScope)...)
+		if child == nil {
+			return nil, fmt.Errorf("construct %q contains a nil child", c.Name())
+		}
+		children, err := FlattenWithError(child, currentScope)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, children...)
 	}
 
 	sort.Slice(all, func(i, j int) bool {
-		return all[i].Name < all[j].Name
+		return compute.ResourceKey(all[i]) < compute.ResourceKey(all[j])
 	})
 
-	return all
+	return all, nil
+}
+
+func cloneNode(node *compute.Node) *compute.Node {
+	clone := *node
+	clone.Tags = append([]string(nil), node.Tags...)
+	clone.Networks = append([]string(nil), node.Networks...)
+	clone.Expose = append([]string(nil), node.Expose...)
+	clone.DependsOn = append([]string(nil), node.DependsOn...)
+	clone.Env = cloneStringMap(node.Env)
+	clone.Volumes = cloneStringMap(node.Volumes)
+	clone.Labels = cloneStringMap(node.Labels)
+	if node.Ports != nil {
+		clone.Ports = make(compute.Ports, len(node.Ports))
+		for key, value := range node.Ports {
+			clone.Ports[key] = value
+		}
+	}
+	if node.Context != nil {
+		contextCopy := *node.Context
+		contextCopy.Args = cloneStringMap(node.Context.Args)
+		clone.Context = &contextCopy
+	}
+	if node.Healthcheck != nil {
+		healthcheck := *node.Healthcheck
+		healthcheck.Args = append([]string(nil), node.Healthcheck.Args...)
+		clone.Healthcheck = &healthcheck
+	}
+	if node.Resources != nil {
+		resources := *node.Resources
+		clone.Resources = &resources
+	}
+	clone.Properties = clonePropertyValueMap(node.Properties)
+	clone.Outputs = cloneStringMap(node.Outputs)
+	return &clone
+}
+
+func cloneStringMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]string, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out
+}
+
+func clonePropertyValueMap(values map[string]any) map[string]any {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]any, len(values))
+	for key, value := range values {
+		out[key] = cloneNodePropertyValue(value)
+	}
+	return out
+}
+
+func cloneNodePropertyValue(value any) any {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case ResourceRef:
+		return v
+	case []ResourceRef:
+		return append([]ResourceRef(nil), v...)
+	case map[string]any:
+		return clonePropertyValueMap(v)
+	case map[string]string:
+		return cloneStringMap(v)
+	case []any:
+		return cloneNodeAnySlice(v)
+	case []string:
+		return append([]string(nil), v...)
+	case []map[string]any:
+		out := make([]map[string]any, len(v))
+		for i, item := range v {
+			out[i] = clonePropertyValueMap(item)
+		}
+		return out
+	case map[string][]string:
+		out := make(map[string][]string, len(v))
+		for key, item := range v {
+			out[key] = append([]string(nil), item...)
+		}
+		return out
+	case map[string][]any:
+		out := make(map[string][]any, len(v))
+		for key, item := range v {
+			out[key] = cloneNodeAnySlice(item)
+		}
+		return out
+	case map[string]map[string]any:
+		out := make(map[string]map[string]any, len(v))
+		for key, item := range v {
+			out[key] = clonePropertyValueMap(item)
+		}
+		return out
+	case [2]any:
+		return [2]any{cloneNodePropertyValue(v[0]), cloneNodePropertyValue(v[1])}
+	case [3]any:
+		return [3]any{
+			cloneNodePropertyValue(v[0]),
+			cloneNodePropertyValue(v[1]),
+			cloneNodePropertyValue(v[2]),
+		}
+	case OutputDeclaration:
+		return v
+	case []OutputDeclaration:
+		return append([]OutputDeclaration(nil), v...)
+	default:
+		return v
+	}
+}
+
+func cloneNodeAnySlice(values []any) []any {
+	if values == nil {
+		return nil
+	}
+	out := make([]any, len(values))
+	for i, value := range values {
+		out[i] = cloneNodePropertyValue(value)
+	}
+	return out
 }
 
 // ValidateConstruct checks a construct tree for duplicate names within
 // each scope level and returns errors for any conflicts.
 func ValidateConstruct(c Construct, scope *Scope) error {
+	if c == nil {
+		return fmt.Errorf("cannot validate a nil construct")
+	}
+	if scope == nil {
+		return fmt.Errorf("cannot validate construct %q with a nil scope", c.Name())
+	}
 	currentScope := scope.Child(c.Name())
 	seen := make(map[string]bool)
 
 	for _, r := range c.Resources() {
+		if r == nil {
+			return fmt.Errorf("construct %q contains a nil resource", c.Name())
+		}
 		if seen[r.Name] {
 			return fmt.Errorf("duplicate resource name %q in scope %s", r.Name, currentScope.Path())
 		}
@@ -81,6 +239,9 @@ func ValidateConstruct(c Construct, scope *Scope) error {
 	}
 
 	for _, child := range c.Children() {
+		if child == nil {
+			return fmt.Errorf("construct %q contains a nil child", c.Name())
+		}
 		if seen[child.Name()] {
 			return fmt.Errorf("duplicate construct name %q in scope %s", child.Name(), currentScope.Path())
 		}
@@ -121,6 +282,9 @@ func (c *BaseConstruct) Children() []Construct      { return c.children }
 // AddResource registers a resource definition. Returns an error if the name
 // collides with an existing resource or child construct in this scope.
 func (c *BaseConstruct) AddResource(node *compute.Node) error {
+	if node == nil {
+		return fmt.Errorf("cannot add a nil resource to construct %q", c.name)
+	}
 	if c.names[node.Name] {
 		return fmt.Errorf("duplicate name %q in construct %q", node.Name, c.name)
 	}
@@ -132,6 +296,9 @@ func (c *BaseConstruct) AddResource(node *compute.Node) error {
 // AddChild registers a child construct. Returns an error if the name
 // collides with an existing resource or child construct in this scope.
 func (c *BaseConstruct) AddChild(child Construct) error {
+	if child == nil {
+		return fmt.Errorf("cannot add a nil child to construct %q", c.name)
+	}
 	if c.names[child.Name()] {
 		return fmt.Errorf("duplicate name %q in construct %q", child.Name(), c.name)
 	}
@@ -156,7 +323,7 @@ type ConstructOutput struct {
 }
 
 func (o ConstructOutput) Ref() ResourceRef {
-	return ResourceRef{ResourceName: o.ResourceName, OutputKey: o.OutputKey}
+	return ResourceRef{ResourceName: o.ResourceName, OutputKey: o.OutputKey, Ref: true}
 }
 
 // ExposeOutput declares a public output that maps to an internal resource's output.
@@ -215,6 +382,9 @@ func (c *BaseConstruct) DeclaredOutputs() []ConstructOutput {
 // qualifying resource names with their scope path. Returns a map of
 // "scope/outputName" → ConstructOutput with fully qualified ResourceName.
 func CollectOutputs(c Construct, scope *Scope) map[string]ConstructOutput {
+	if c == nil || scope == nil {
+		return nil
+	}
 	currentScope := scope.Child(c.Name())
 	result := make(map[string]ConstructOutput)
 
@@ -230,6 +400,9 @@ func CollectOutputs(c Construct, scope *Scope) map[string]ConstructOutput {
 	}
 
 	for _, child := range c.Children() {
+		if child == nil {
+			continue
+		}
 		for k, v := range CollectOutputs(child, currentScope) {
 			result[k] = v
 		}
@@ -272,7 +445,7 @@ func (ref *ResourceRef) UnmarshalJSON(data []byte) error {
 	}
 	ref.ResourceName = p.ResourceName
 	ref.OutputKey = p.OutputKey
-	ref.Ref = p.Ref
+	ref.Ref = true
 	return nil
 }
 

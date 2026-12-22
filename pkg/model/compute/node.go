@@ -84,6 +84,56 @@ func IsValidTransition(rt ResourceType, from, to Status) bool {
 	return false
 }
 
+// LifecycleOperation identifies a provider-neutral lifecycle action. Both the
+// legacy compute controller and the newer resource controller use these values
+// so their guardrails cannot drift apart.
+type LifecycleOperation string
+
+const (
+	LifecycleCreate LifecycleOperation = "create"
+	LifecycleStart  LifecycleOperation = "start"
+	LifecycleStop   LifecycleOperation = "stop"
+	LifecycleRemove LifecycleOperation = "remove"
+)
+
+// LifecycleStatuses returns the node statuses from which op is valid for rt.
+// A nil result means the operation does not apply to the resource's lifecycle
+// category at all (for example, starting a VPC).
+func LifecycleStatuses(rt ResourceType, op LifecycleOperation) []Status {
+	switch op {
+	case LifecycleCreate:
+		return []Status{Ready, Destroyed}
+	case LifecycleStart:
+		if !rt.IsStartable() {
+			return nil
+		}
+		return []Status{Created, Down}
+	case LifecycleStop:
+		if !rt.IsStartable() {
+			return nil
+		}
+		return []Status{Up}
+	case LifecycleRemove:
+		if !rt.IsStartable() {
+			return []Status{Created}
+		}
+		return []Status{Created, Down}
+	default:
+		return nil
+	}
+}
+
+// CanPerformLifecycleOperation reports whether op may run from status for a
+// resource of type rt.
+func CanPerformLifecycleOperation(rt ResourceType, status Status, op LifecycleOperation) bool {
+	for _, candidate := range LifecycleStatuses(rt, op) {
+		if candidate == status {
+			return true
+		}
+	}
+	return false
+}
+
 type RestartPolicy string
 
 const (
@@ -400,15 +450,12 @@ func WithProperty(key string, value any) NodeOption {
 
 func NewNode(opts ...NodeOption) *Node {
 	node := &Node{
-		Status: Init,
+		Status: Ready,
 	}
 
 	for _, opt := range opts {
 		opt.Apply(node)
 	}
 
-	if node.Status == Init {
-		node.Status = Ready
-	}
 	return node
 }

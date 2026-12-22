@@ -47,9 +47,9 @@ The `Node` struct is the universal resource representation for all infrastructur
 
 `Scope` records the hierarchical position in a construct tree (e.g., `prod/network/public`).
 
-**Serialization:** All `Node` fields carry JSON tags (`json:"field_name,omitempty"`). Nested types (`Context`, `Healthcheck`, `Resources`) also have JSON tags. Full JSON round-trip is supported, including `Properties map[string]any` containing `ResourceRef` values (which serialize with a `_ref` marker and can be recognized post-deserialization via `infra.IsResourceRef()`).
+**Serialization:** All `Node` fields carry JSON tags (`json:"field_name,omitempty"`). Nested types (`Context`, `Healthcheck`, `Resources`) also have JSON tags. Full JSON round-trip is supported, including `Properties map[string]any` containing `ResourceRef` values (which serialize with a `_ref` marker and can be recognized post-deserialization via `infra.IsResourceRef()`). Typed `ResourceRef` unmarshalling restores the `_ref` marker even when it is omitted in the source JSON.
 
-**Construction** uses the functional options pattern: `NewNode(opts ...NodeOption)` where each `With*` function sets a field. `NewNode` defaults to `Status = Ready` only if no `WithStatus()` option was applied (i.e., status is still `Init` after all options run).
+**Construction** uses the functional options pattern: `NewNode(opts ...NodeOption)` where each `With*` function sets a field. `NewNode` starts with `Status = Ready`; an explicit `WithStatus(Init)` is preserved rather than being rewritten to `Ready`.
 
 ### Lifecycle Categories
 
@@ -71,7 +71,7 @@ Error ← (any state) → Ready | Destroyed
 
 `ValidTransitions(rt)` returns the transition map for a resource type. `IsValidTransition(rt, from, to)` checks whether a specific transition is valid.
 
-Status constants are defined in the model layer. **Transitions are enforced in `pkg/controller/compute/`** via `CompImpl` — the `getExpectedStatusesForType()` method dispatches on `node.EffectiveType()` to select the correct state machine. Start/Stop are rejected for non-startable resource types.
+Status constants are defined in the model layer. Lifecycle-operation guardrails are shared by the legacy `pkg/controller/compute` guardrail and the newer `pkg/infra.ResourceController`: both delegate to `LifecycleStatuses(rt, op)` / `CanPerformLifecycleOperation(rt, status, op)` in `pkg/model/compute`. Start/Stop are rejected for non-startable resource types.
 
 ---
 
@@ -119,7 +119,7 @@ Binds a `Graph` topology to `compute.Node` objects. Provides `Levels()` (startup
 
 **Validation:** `ValidateGraph(cg, ...NodeValidator) error` validates a graph independently of provisioning — checks for empty names, duplicate identities (scope-qualified), and runs optional `NodeValidator` callbacks for provider-specific checks. Returns `*ValidationError` with all failures.
 
-**Serialization:** `ClusterGraph` implements `json.Marshaler`/`json.Unmarshaler`. Serialized form includes `SchemaVersion` (currently 1), node data, and dependency edges. `UnsupportedVersionError` returned for unknown versions.
+**Serialization:** `ClusterGraph` implements `json.Marshaler`/`json.Unmarshaler`. Serialized form includes `SchemaVersion` (currently 1), node data, and dependency edges. `UnsupportedVersionError` returned for unknown versions. Unmarshalling requires the node list and dependency map to agree exactly: duplicate scoped identities, missing or extra topology entries, dependency mismatches, unknown dependencies, and cycles are rejected before the graph is accepted.
 
 **Inspection:** `ByType(ResourceType)`, `ByScope(scope)`, `Dependencies(name)`, `Scopes()` — query nodes by type, scope, direct dependencies, or enumerate distinct scopes. All return sorted results. No provider execution required.
 

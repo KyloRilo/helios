@@ -23,7 +23,7 @@ Variables are also auto-loaded from `*.auto.hevars` files in the manifest direct
 |---------|------|--------------|
 | `validate` | `<manifest>` | Parse and validate a manifest, print service table |
 | `plan` | `<current> <desired>` | Diff two manifests, show execution plan with levels and ops |
-| `graph` | `<manifest>` | Show dependency graph with topological levels. `--infra` shows expanded infrastructure graph. `--dot` outputs Graphviz DOT format. |
+| `graph` | `<manifest>` | Show dependency graph with topological levels. `--infra` shows expanded infrastructure graph. `--dot` outputs Graphviz DOT format. Invalid expanded graphs report missing dependencies/cycles instead of silently rendering a valid-looking graph. |
 | `up` | `<bootstrap-manifest>` | Bootstrap the helios cluster infrastructure via CoreService |
 | `down` | `<manifest>` | Stop and teardown a cluster using persisted state |
 | `apply` | `<manifest>` | Submit a workload manifest to a running cluster (requires running cluster) |
