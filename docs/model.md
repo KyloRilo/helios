@@ -73,6 +73,8 @@ Error ← (any state) → Ready | Destroyed
 
 Status constants are defined in the model layer. Lifecycle-operation guardrails are shared by the legacy `pkg/controller/compute` guardrail and the newer `pkg/infra.ResourceController`: both delegate to `LifecycleStatuses(rt, op)` / `CanPerformLifecycleOperation(rt, status, op)` in `pkg/model/compute`. Start/Stop are rejected for non-startable resource types.
 
+Unsupported transitions are rejected rather than silently applied: `IsValidTransition` returns `false`, and controller lifecycle guards return an error identifying the node, action, actual status, and expected statuses. Infrastructure execution records `ResourceState.Transition` failures in the action result's `Error` field so the caller can surface them to the user.
+
 ---
 
 ## Error Types

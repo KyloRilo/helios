@@ -100,14 +100,34 @@ func TestFlatten_ConcurrentSynthesisIsRaceFree(t *testing.T) {
 
 func TestNilInputsReturnErrors(t *testing.T) {
 	t.Run("flatten nil construct", func(t *testing.T) {
-		if _, err := FlattenWithError(nil, NewScope("prod")); err == nil {
+		nodes, err := FlattenWithError(nil, NewScope("prod"))
+		if err == nil {
 			t.Fatal("expected error")
+		}
+		if nodes != nil {
+			t.Fatalf("expected no nodes, got %v", nodes)
 		}
 	})
 
 	t.Run("validate nil construct", func(t *testing.T) {
 		if err := ValidateConstruct(nil, NewScope("prod")); err == nil {
 			t.Fatal("expected error")
+		}
+	})
+
+	t.Run("flatten with nil scope", func(t *testing.T) {
+		nodes, err := FlattenWithError(NewConstruct("x"), nil)
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "nil scope") {
+			t.Fatalf("expected nil scope error, got %v", err)
+		}
+		if nodes != nil {
+			t.Fatalf("expected no nodes, got %v", nodes)
+		}
+		if got := Flatten(NewConstruct("x"), nil); got != nil {
+			t.Fatalf("Flatten should return nil for invalid input, got %v", got)
 		}
 	})
 
@@ -136,8 +156,15 @@ func TestNilInputsReturnErrors(t *testing.T) {
 		if err := ValidateConstruct(c, NewScope("prod")); err == nil {
 			t.Fatal("expected error")
 		}
-		if _, err := FlattenWithError(c, NewScope("prod")); err == nil {
+		nodes, err := FlattenWithError(c, NewScope("prod"))
+		if err == nil {
 			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "nil resource") {
+			t.Fatalf("expected nil resource error, got %v", err)
+		}
+		if nodes != nil {
+			t.Fatalf("expected no nodes, got %v", nodes)
 		}
 	})
 
@@ -145,6 +172,31 @@ func TestNilInputsReturnErrors(t *testing.T) {
 		c := &testConstruct{name: "x", children: []Construct{nil}}
 		if err := ValidateConstruct(c, NewScope("prod")); err == nil {
 			t.Fatal("expected error")
+		}
+		nodes, err := FlattenWithError(c, NewScope("prod"))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), "nil child") {
+			t.Fatalf("expected nil child error, got %v", err)
+		}
+		if nodes != nil {
+			t.Fatalf("expected no nodes, got %v", nodes)
+		}
+	})
+
+	t.Run("nested flatten error propagates", func(t *testing.T) {
+		nested := &testConstruct{name: "child", resources: []*compute.Node{nil}}
+		parent := &testConstruct{name: "parent", children: []Construct{nested}}
+		nodes, err := FlattenWithError(parent, NewScope("prod"))
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !strings.Contains(err.Error(), `construct "child" contains a nil resource`) {
+			t.Fatalf("expected child error, got %v", err)
+		}
+		if nodes != nil {
+			t.Fatalf("expected no nodes, got %v", nodes)
 		}
 	})
 }
