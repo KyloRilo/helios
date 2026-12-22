@@ -74,6 +74,8 @@ ClusterObserver ──RecordObservation──> ResourceState.LastObservation
 
 The planner reads desired and recorded state plus an optional observation; the executor mutates providers and records resulting metadata, while observation independently refreshes evidence. `ComputeConvergence` is a read-only comparison over desired and recorded state. Cross-store atomicity and hydration belong to HELIOS-277; planning and execution sequencing belong to HELIOS-280.
 
+**Known implementation discrepancies:** see [Revision inputs and exclusions](#revision-inputs-and-exclusions) for the provider/multi-healthcheck revision-coverage edges and [Forward canonical-note handoffs](#forward-canonical-note-handoffs) for their ownership. Multi-healthcheck revision coverage remains linked to HELIOS-265; provider-only revision coverage is explicitly unassigned for the HELIOS-294 Known Issues consolidation.
+
 `ResourceID` joins the views: cluster name plus optional scope plus resource name. Its `Key()` is the scope-qualified per-cluster key (`scope/name`, or bare `name` when unscoped); `String()` additionally prefixes the cluster name. `ClusterID` is a different identity: a deterministic UUID v5 derived from the cluster name. Scope, canonical keys, references, and provider-native identity belong to the canonical **Constructs and Resource Identity** note (HELIOS-276). Graph topology and traversal belong to **Graph and Planning** (HELIOS-275). Durable placement, hydration, and consistency between stores belong to **State Ownership and Consistency** (HELIOS-277); this note does not define those boundaries.
 
 ## Terminology and section map
@@ -224,7 +226,7 @@ There are several different error surfaces; they are not interchangeable:
 | `ResourceConvergenceDetail.Error` | The last observation error, or `resource in failed state` for a failed resource without one. `ConvergenceReport.ObservationError` is a report field but is not filled by `ComputeConvergence` itself. |
 | Provider/infrastructure errors | Provider capability, translation, execution, and retry/fencing errors belong to the provider, planning, and operation notes. Their messages should not be treated as domain state transitions by themselves. |
 
-The important safety rule is that an observation failure is **unknown**, not `not_found`. The planner's unknown-observation branch emits `InfraOpUnknown`, and reconciliation behavior belongs to HELIOS-281; this prevents a provider error from being documented as an instruction to delete or recreate a resource.
+The important safety rule is that an observation failure is **unknown**, not `not_found`. The planner's unknown-observation branch emits `InfraOpUnknown`, a non-mutating plan action that execution skips; reconciliation behavior belongs to HELIOS-281. This prevents a provider error from being documented as an instruction to delete, create, or replace a resource.
 
 Representative failure paths:
 
