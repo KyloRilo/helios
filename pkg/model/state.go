@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -44,6 +45,55 @@ type StateStore interface {
 	Exists(clusterName string) (bool, error)
 }
 
+// ContextStateStore is implemented by stores that can stop a multi-key
+// write when its context is cancelled.
+type ContextStateStore interface {
+	StateStore
+	SaveContext(ctx context.Context, state *ClusterState) error
+	RemoveContext(ctx context.Context, clusterName string) error
+}
+
+// MigrateStateContext checks cancellation before loading, after loading,
+// before source removal, and relies on the destination's ContextStateStore
+// implementation to stop between individual key writes. Source cleanup stays
+// best-effort so a local file removal failure cannot strand bootstrap.
+func MigrateStateContext(ctx context.Context, clusterName string, src, dst StateStore) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+
+	state, err := src.Load(clusterName)
+	if err != nil {
+		return fmt.Errorf("loading from source: %w", err)
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+
+	if ctxStore, ok := dst.(ContextStateStore); ok {
+		err = ctxStore.SaveContext(ctx, state)
+	} else {
+		err = dst.Save(state)
+	}
+	if err != nil {
+		return fmt.Errorf("saving to destination: %w", err)
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+
+	if ctxStore, ok := src.(ContextStateStore); ok {
+		err = ctxStore.RemoveContext(ctx, clusterName)
+	} else {
+		err = src.Remove(clusterName)
+	}
+	_ = err
+	return nil
+}
+
 // DefaultDesiredStateRetention is the number of desired-state revision
 // snapshots to retain per cluster. Older snapshots are eligible for pruning.
 const DefaultDesiredStateRetention = 10
@@ -68,15 +118,7 @@ type ResourceStateStore interface {
 }
 
 func MigrateState(clusterName string, src, dst StateStore) error {
-	state, err := src.Load(clusterName)
-	if err != nil {
-		return fmt.Errorf("loading from source: %w", err)
-	}
-	if err := dst.Save(state); err != nil {
-		return fmt.Errorf("saving to destination: %w", err)
-	}
-	_ = src.Remove(clusterName)
-	return nil
+	return MigrateStateContext(context.Background(), clusterName, src, dst)
 }
 
 // FileStateStore persists cluster state to local JSON files.

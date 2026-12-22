@@ -9,7 +9,6 @@ Current bugs, dead code, missing functionality, design concerns, and parity gaps
 - **Docker build/validation/healthcheck semantics** — the image-plus-context branch in `createNode` is unreachable; build `args`/`target` are parsed but ignored; only the first healthcheck reaches the runtime while Consul registers all of them. Tracked by HELIOS-265 (`pkg/controller/compute/docker.go`, `pkg/provider/docker/provider.go`).
 - **`api.dockerfile` references nonexistent `cmd/api/`** — the image build fails (`bin/docker/api.dockerfile`). Tracked by HELIOS-268.
 - **Health monitor treats observation errors as healthy** — a Consul health-query failure returns healthy, hiding workload failures. Tracked by HELIOS-263 (`pkg/service/core/health_monitor.go`).
-- **Bootstrap lock is not crash-safe or atomic** — a plain KV write/delete can leave a stale lock until external cleanup; normal leaders stop waiting after the 300-second timeout but cannot auto-recover the lock, and acquisition is not CAS-protected. Tracked by HELIOS-262 (`pkg/controller/consul/consul.go`, `pkg/service/leader/leader.go`).
 - **CLI plan and apply use different planning paths** — legacy CLI plan compares only a subset of fields while leader apply uses revision-based infrastructure planning. Tracked by HELIOS-269 (`cmd/cli/main.go`, `pkg/service/leader/leader.go`).
 - **`WorkerConfig.ProjectDir` is ignored** — worker build paths are hardcoded to `/helios/project`. Deferred low-priority configuration cleanup; no current story.
 

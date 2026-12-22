@@ -82,18 +82,13 @@ helios up \
 6. Checks exit code: 0 = success, non-zero = error with log hint
 7. `TeardownCluster` — removes the ephemeral bootstrap container and its network
 
-The ephemeral bootstrap leader handles all real infrastructure creation internally (see `LeaderService.Bootstrap()` in service-orchestration.md). Once it releases the Consul KV bootstrap lock and exits, the real leaders self-organize via Raft. State is persisted to Consul KV by the bootstrap leader.
+The ephemeral bootstrap leader handles all real infrastructure creation internally (see `LeaderService.Bootstrap()` in service-orchestration.md). It holds the Consul bootstrap lock through an owned, session-backed lease (15-second TTL, 1-second lock-delay) and releases it before exit; a crash expires the session automatically. Once the lock is released, the real leaders self-organize via Raft. State is persisted to Consul KV by the bootstrap leader.
 
 ### State Persistence
 
-State is persisted through the `model.StateStore` interface. The CLI's `initStateStore()` selects the backend:
+The CLI's `initStateStore()` selects the backend: **Consul KV** when reachable, otherwise the file-based fallback at `.helios/{cluster}.state.json` (gitignored). See [Consul KV State Store](clustering.md#consul-kv-state-store) for the persistence schema.
 
-- **Consul KV** (primary) — used when Consul is reachable
-- **File-based** (fallback) — writes JSON to `.helios/{cluster}.state.json` for local/offline development
-
-The bootstrap leader saves cluster state to Consul KV during bootstrap. `down` reads this state to reconstruct a `ClusterResourceState` with exact container IDs and injects it via `CoreService.SetResourceState()`, so it only targets resources the orchestrator created. After teardown the state is deleted.
-
-File-based state files are gitignored via `.helios` in `.gitignore`.
+`down` loads persisted state, reconstructs a `ClusterResourceState` with exact container IDs, and injects it via `CoreService.SetResourceState()` so teardown targets only orchestrated resources. If teardown fails, the CLI saves the reconstructed node state and returns both teardown and save failures together. Successful teardown does not recreate legacy node state; Core removes durable resource/desired state through its configured stores. File-based state files are gitignored via `.helios` in `.gitignore`.
 
 ---
 
@@ -117,7 +112,7 @@ Built via `bin/docker/leader.Dockerfile` (Go 1.24.2 base, exposes ports 6330 for
 
 **Flow:** Parse flags → read/validate `LeaderConfig` → branch:
 
-- **Ephemeral bootstrap mode** (`ManifestPath` set): `NewLeader` creates a minimal leader (compute controller only, no consul/raft/actor). Calls `Bootstrap(ctx)` which creates all infrastructure, acquires/releases the Consul KV bootstrap lock, then returns. The process exits immediately — no signal wait.
+- **Ephemeral bootstrap mode** (`ManifestPath` set): `NewLeader` creates a minimal leader (compute controller only, no consul/raft/actor). Calls `Bootstrap(ctx)` which creates all infrastructure, acquires a session-backed Consul bootstrap lease, and releases it before returning. The process exits immediately — no signal wait.
 - **Normal mode** (`ManifestPath` empty): Derive Raft settings (bind, dir, node ID with defaults from config) → construct `LeaderService` (wires CoreService + Raft + Consul + Actor system) → `WaitAndOrganize` (polls bootstrap lock, CAS for Raft bootstrap coordination) → `SpinUp` → block on signal → `SpinDown`
 
 ---
