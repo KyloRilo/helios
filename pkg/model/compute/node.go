@@ -226,7 +226,7 @@ func (n *Node) GetOutput(key string) (string, bool) {
 	return v, ok
 }
 
-func (n Node) AddTags(tag ...string) {
+func (n *Node) AddTags(tag ...string) {
 	if n.Tags == nil {
 		n.Tags = []string{}
 	}

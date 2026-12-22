@@ -356,6 +356,61 @@ func TestIsValidTransition_ErrorRecovery(t *testing.T) {
 	}
 }
 
+func TestNode_AddTags_FirstTagsPersist(t *testing.T) {
+	n := NewNode(WithName("web"))
+	n.AddTags("blue", "green")
+
+	want := []string{"blue", "green"}
+	if !reflect.DeepEqual(n.Tags, want) {
+		t.Fatalf("Tags = %v, want %v", n.Tags, want)
+	}
+}
+
+func TestNode_AddTags_AppendsToExistingTagsInOrder(t *testing.T) {
+	n := NewNode(WithName("web"), WithTags([]string{"blue", "green"}))
+	n.AddTags("yellow", "black")
+
+	want := []string{"blue", "green", "yellow", "black"}
+	if !reflect.DeepEqual(n.Tags, want) {
+		t.Fatalf("Tags = %v, want %v", n.Tags, want)
+	}
+}
+
+func TestNode_AddTags_AfterJSONRoundTrip(t *testing.T) {
+	original := NewNode(WithName("web"), WithTags([]string{"blue"}))
+	data, err := json.Marshal(original)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	var restored Node
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	restored.AddTags("green")
+
+	want := []string{"blue", "green"}
+	if !reflect.DeepEqual(restored.Tags, want) {
+		t.Fatalf("Tags after JSON round-trip and AddTags = %v, want %v", restored.Tags, want)
+	}
+	if !reflect.DeepEqual(original.Tags, []string{"blue"}) {
+		t.Fatalf("original tags changed through round-trip: %v", original.Tags)
+	}
+}
+
+func TestNode_AddTags_CopyKeepsVisibleTagsIndependent(t *testing.T) {
+	original := NewNode(WithName("web"), WithTags([]string{"blue"}))
+	copied := *original
+	copied.AddTags("green")
+
+	if want := []string{"blue"}; !reflect.DeepEqual(original.Tags, want) {
+		t.Fatalf("original visible Tags = %v, want %v", original.Tags, want)
+	}
+	if want := []string{"blue", "green"}; !reflect.DeepEqual(copied.Tags, want) {
+		t.Fatalf("copied visible Tags = %v, want %v", copied.Tags, want)
+	}
+}
+
 func TestNode_JSONRoundTrip(t *testing.T) {
 	original := NewNode(
 		WithName("web"),
