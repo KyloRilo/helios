@@ -573,3 +573,82 @@ func TestResourceRevision_PropertyNumericTypesCanonicalize(t *testing.T) {
 		t.Error("number 2 and string \"2\" must hash differently")
 	}
 }
+
+func TestResourceRevision_IncludesEveryHealthcheck(t *testing.T) {
+	base := compute.NewNode(
+		compute.WithName("app"),
+		compute.WithHealthchecks([]compute.Healthcheck{
+			{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+		}),
+	)
+	withSecond := compute.NewNode(
+		compute.WithName("app"),
+		compute.WithHealthchecks([]compute.Healthcheck{
+			{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+			{Name: "cmd", Test: "curl -f localhost", Interval: "5s", Retries: 3},
+		}),
+	)
+	reordered := compute.NewNode(
+		compute.WithName("app"),
+		compute.WithHealthchecks([]compute.Healthcheck{
+			{Name: "cmd", Test: "curl -f localhost", Interval: "5s", Retries: 3},
+			{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+		}),
+	)
+
+	if ResourceRevision(base) == ResourceRevision(withSecond) {
+		t.Fatal("adding a second healthcheck must change the resource revision")
+	}
+	if ResourceRevision(withSecond) != ResourceRevision(reordered) {
+		t.Fatal("healthcheck declaration order must not change the resource revision")
+	}
+}
+
+func TestResourceRevisionForDesired_IncludesAllHealthchecks(t *testing.T) {
+	resource := DesiredResource{
+		ID:       ResourceID{Cluster: "prod", Name: "api"},
+		Provider: "docker",
+		Service: ServiceSpec{
+			Image: "nginx:alpine",
+			Healthchecks: []HealthcheckSpec{
+				{Name: "cmd", Test: "curl -f localhost", Interval: "5s", Retries: 3},
+				{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+				{Name: "tcp", TCP: "localhost:9090", Timeout: "2s"},
+			},
+		},
+	}
+	original := resource.Clone()
+
+	node := resource.CanonicalNode()
+	if len(node.Healthchecks) != 3 {
+		t.Fatalf("canonical node must retain every healthcheck: %#v", node.Healthchecks)
+	}
+	if node.Healthcheck == nil || node.Healthcheck.Name != "cmd" {
+		t.Fatalf("legacy healthcheck should retain the Test check: %#v", node.Healthcheck)
+	}
+
+	secondChanged := resource.Clone()
+	secondChanged.Service.Healthchecks[1].HTTP = "http://localhost:9090/health"
+	if ResourceRevisionForDesired(resource) == ResourceRevisionForDesired(secondChanged) {
+		t.Fatal("changing the second healthcheck must change the resource revision")
+	}
+
+	thirdChanged := resource.Clone()
+	thirdChanged.Service.Healthchecks[2].TCP = "localhost:9091"
+	if ResourceRevisionForDesired(resource) == ResourceRevisionForDesired(thirdChanged) {
+		t.Fatal("changing the third healthcheck must change the resource revision")
+	}
+
+	reordered := resource.Clone()
+	reordered.Service.Healthchecks[0], reordered.Service.Healthchecks[2] = reordered.Service.Healthchecks[2], reordered.Service.Healthchecks[0]
+	if ResourceRevisionForDesired(resource) != ResourceRevisionForDesired(reordered) {
+		t.Fatal("healthcheck declaration order must not change the resource revision")
+	}
+
+	if ResourceRevisionForDesired(resource) != ResourceRevisionForDesired(original) {
+		t.Fatal("revision calculation must not mutate the source resource")
+	}
+	if resource.Service.Healthchecks[0].Name != "cmd" || resource.Service.Healthchecks[1].Name != "http" || resource.Service.Healthchecks[2].Name != "tcp" {
+		t.Fatalf("revision calculation mutated healthcheck order: %#v", resource.Service.Healthchecks)
+	}
+}

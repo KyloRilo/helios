@@ -73,6 +73,12 @@ func (p *Provider) Create(ctx context.Context, node *compute.Node) (string, erro
 	if !p.Supports(node.EffectiveType()) {
 		return "", fmt.Errorf("docker provider does not support resource type %s", node.EffectiveType())
 	}
+	if err := compute.ValidateImageSource(node.Image, node.Context); err != nil {
+		return "", fmt.Errorf("invalid image/build configuration for %s: %w", node.Name, err)
+	}
+	if err := compute.ValidateHealthchecks(node.AllHealthchecks()); err != nil {
+		return "", fmt.Errorf("invalid healthchecks for %s: %w", node.Name, err)
+	}
 	return p.controller.CreateNode(ctx, node)
 }
 
@@ -146,6 +152,9 @@ func (p *Provider) List(ctx context.Context, rt compute.ResourceType) ([]*comput
 }
 
 func (p *Provider) Build(ctx context.Context, node *compute.Node) error {
+	if err := compute.ValidateImageSource(node.Image, node.Context); err != nil {
+		return fmt.Errorf("invalid image/build configuration for %s: %w", node.Name, err)
+	}
 	_, err := p.controller.BuildImage(ctx, node)
 	return err
 }
@@ -175,13 +184,25 @@ func (p *Provider) ValidateResource(resource model.DesiredResource) error {
 			Reason:       "unsupported resource type",
 		}
 	}
-	if resource.Service.Image == "" && resource.Service.Build == nil {
-		return fmt.Errorf("container %s requires an image or build context", resource.ID.Name)
+	if err := compute.ValidateImageSource(resource.Service.Image, buildContext(resource)); err != nil {
+		return fmt.Errorf("container %s: %w", resource.ID.Name, err)
 	}
-	if resource.Service.Image != "" && resource.Service.Build != nil {
-		return fmt.Errorf("container %s cannot specify both image and build context", resource.ID.Name)
+	if err := compute.ValidateHealthchecks(model.HealthcheckSpecsToCompute(resource.Service.Healthchecks)); err != nil {
+		return fmt.Errorf("container %s has invalid healthchecks: %w", resource.ID.Name, err)
 	}
 	return nil
+}
+
+func buildContext(resource model.DesiredResource) *compute.Context {
+	if resource.Service.Build == nil {
+		return nil
+	}
+	return &compute.Context{
+		Path:   resource.Service.Build.Context,
+		File:   resource.Service.Build.Dockerfile,
+		Args:   resource.Service.Build.Args,
+		Target: resource.Service.Build.Target,
+	}
 }
 
 func (p *Provider) Translate(resource model.DesiredResource) (*infra.ResourceTranslation, error) {
@@ -226,27 +247,8 @@ func (p *Provider) Translate(resource model.DesiredResource) (*infra.ResourceTra
 	} else if resource.Service.Image != "" {
 		opts = append(opts, compute.WithImage(resource.Service.Image))
 	}
-	for _, hc := range resource.Service.Healthchecks {
-		opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
-			Name:                   hc.Name,
-			Test:                   hc.Test,
-			HTTP:                   hc.HTTP,
-			Method:                 hc.Method,
-			TCP:                    hc.TCP,
-			UDP:                    hc.UDP,
-			GRPC:                   hc.GRPC,
-			Args:                   hc.Args,
-			Interval:               hc.Interval,
-			Timeout:                hc.Timeout,
-			Retries:                hc.Retries,
-			StartPeriod:            hc.StartPeriod,
-			TLSSkipVerify:          hc.TLSSkipVerify,
-			GRPCUseTLS:             hc.GRPCUseTLS,
-			SuccessBeforePassing:   hc.SuccessBeforePassing,
-			FailuresBeforeCritical: hc.FailuresBeforeCritical,
-			DeregisterAfter:        hc.DeregisterAfter,
-		}))
-		break
+	if len(resource.Service.Healthchecks) > 0 {
+		opts = append(opts, compute.WithHealthchecks(model.HealthcheckSpecsToCompute(resource.Service.Healthchecks)))
 	}
 	if resource.Service.Resources != nil {
 		opts = append(opts, compute.WithResources(&compute.Resources{

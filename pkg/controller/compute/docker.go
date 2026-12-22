@@ -134,25 +134,58 @@ func (d DockerCtrl) removeNetwork(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
-	build := n.Context
+type imageBuilder interface {
+	ImageBuild(ctx context.Context, buildContext io.Reader, options apiClient.ImageBuildOptions) (apiClient.ImageBuildResult, error)
+}
+
+const (
+	imageSourceBuild = string(compute.ImageSourceBuild)
+	imageSourcePull  = string(compute.ImageSourcePull)
+)
+
+func validateNodeImageSource(n *compute.Node) error {
+	return compute.ValidateImageSource(n.Image, n.Context)
+}
+
+func imageSourceMode(n *compute.Node) (string, error) {
+	mode, err := compute.ImageSourceModeFor(n.Image, n.Context)
+	return string(mode), err
+}
+
+func buildImageOptions(n *compute.Node) apiClient.ImageBuildOptions {
+	buildArgs := make(map[string]*string, len(n.Context.Args))
+	for key, value := range n.Context.Args {
+		value := value
+		buildArgs[key] = &value
+	}
+	return apiClient.ImageBuildOptions{
+		Dockerfile: n.Context.File,
+		Tags:       []string{n.Image},
+		BuildArgs:  buildArgs,
+		Target:     n.Context.Target,
+		Remove:     true,
+	}
+}
+
+func buildImageWithClient(ctx context.Context, client imageBuilder, n *compute.Node) error {
+	if n.Context == nil {
+		return fmt.Errorf("node %s has no build context", n.Name)
+	}
+	if err := validateNodeImageSource(n); err != nil {
+		return err
+	}
 	if n.Image == "" {
 		n.Image = "helios:local"
 	}
 
-	buildCtx, err := buildContextArchive(build.Path)
+	buildCtx, err := buildContextArchive(n.Context.Path)
 	if err != nil {
 		return err
 	}
 	defer buildCtx.Close()
 	defer os.Remove(buildCtx.Name())
 
-	resp, err := d.client.ImageBuild(ctx, buildCtx, apiClient.ImageBuildOptions{
-		Dockerfile: build.File,
-		Tags:       []string{n.Image},
-		Remove:     true,
-	})
-
+	resp, err := client.ImageBuild(ctx, buildCtx, buildImageOptions(n))
 	if err != nil {
 		return err
 	}
@@ -163,6 +196,10 @@ func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
 	}
 
 	return nil
+}
+
+func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
+	return buildImageWithClient(ctx, d.client, n)
 }
 
 func (d DockerCtrl) pullImage(ctx context.Context, n *compute.Node) error {
@@ -202,19 +239,19 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 	var ctr *container.Container
 	var err error
 
-	switch {
-	case n.Image != "":
-		if err := d.pullImage(ctx, n); err != nil {
-			return "", err
-		}
-	case n.Context != nil:
+	mode, err := imageSourceMode(n)
+	if err != nil {
+		return "", fmt.Errorf("invalid image/build configuration for %s: %w", n.Name, err)
+	}
+	switch mode {
+	case imageSourceBuild:
 		if err := d.buildImage(ctx, n); err != nil {
 			return "", err
 		}
-	case n.Image != "" && n.Context != nil:
-		return "", fmt.Errorf("Node '%s' has both Image and Build Context specified. Please specify only one.", n.Name)
-	default:
-		return "", fmt.Errorf("Node '%s' must have either an Image or a Build Context specified.", n.Name)
+	case imageSourcePull:
+		if err := d.pullImage(ctx, n); err != nil {
+			return "", err
+		}
 	}
 
 	opts := []container.ContainerCustomizer{
@@ -260,13 +297,17 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 		}))
 	}
 
-	if n.Healthcheck != nil {
-		hc, err := buildHealthConfig(n.Healthcheck)
+	hc, err := dockerHealthcheck(n.AllHealthchecks())
+	if err != nil {
+		return "", fmt.Errorf("invalid healthcheck for %s: %w", n.Name, err)
+	}
+	if hc != nil {
+		healthConfig, err := buildHealthConfig(hc)
 		if err != nil {
 			return "", fmt.Errorf("invalid healthcheck for %s: %w", n.Name, err)
 		}
 		opts = append(opts, container.WithConfigModifier(func(cfg *dockerContainer.Config) {
-			cfg.Healthcheck = hc
+			cfg.Healthcheck = healthConfig
 		}))
 	}
 
@@ -337,6 +378,10 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 	}
 
 	return ctr.ID(), nil
+}
+
+func dockerHealthcheck(healthchecks []compute.Healthcheck) (*compute.Healthcheck, error) {
+	return compute.RuntimeHealthcheck(healthchecks)
 }
 
 func buildHealthConfig(hc *compute.Healthcheck) (*dockerContainer.HealthConfig, error) {

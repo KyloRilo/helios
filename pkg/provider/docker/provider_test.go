@@ -225,6 +225,77 @@ func TestProviderTranslatePreservesServiceSpec(t *testing.T) {
 	}
 }
 
+func TestProviderCreateBuildValidateImageSource(t *testing.T) {
+	cases := []struct {
+		name  string
+		image string
+		build *compute.Context
+	}{
+		{name: "both", image: "nginx:alpine", build: &compute.Context{Path: ".", File: "Dockerfile"}},
+		{name: "neither"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeController()
+			provider, _ := NewWithController(fake)
+			node := compute.NewNode(compute.WithName("invalid"), compute.WithContext(tc.build))
+			node.Image = tc.image
+
+			if _, err := provider.Create(t.Context(), node); err == nil {
+				t.Fatal("expected direct Create to reject image/build combination")
+			}
+			if err := provider.Build(t.Context(), node); err == nil {
+				t.Fatal("expected direct Build to reject image/build combination")
+			}
+			if len(fake.created) != 0 || len(fake.built) != 0 {
+				t.Fatalf("invalid node reached controller: created=%d built=%d", len(fake.created), len(fake.built))
+			}
+		})
+	}
+
+	fake := newFakeController()
+	provider, _ := NewWithController(fake)
+	imageOnly := compute.NewNode(compute.WithName("image-only"), compute.WithImage("nginx:alpine"))
+	if _, err := provider.Create(t.Context(), imageOnly); err != nil {
+		t.Fatalf("image-only create: %v", err)
+	}
+	if len(fake.created) != 1 {
+		t.Fatalf("image-only create calls = %d, want 1", len(fake.created))
+	}
+
+	buildOnly := compute.NewNode(compute.WithName("build-only"), compute.WithContext(&compute.Context{Path: ".", File: "Dockerfile"}))
+	if err := provider.Build(t.Context(), buildOnly); err != nil {
+		t.Fatalf("build-only build: %v", err)
+	}
+	if len(fake.built) != 1 {
+		t.Fatalf("build-only build calls = %d, want 1", len(fake.built))
+	}
+}
+
+func TestProviderValidateResourceRejectsInvalidHealthchecks(t *testing.T) {
+	provider, _ := NewWithController(newFakeController())
+	resource := model.DesiredResource{
+		ID: model.ResourceID{Name: "api"},
+		Service: model.ServiceSpec{
+			Image: "nginx:alpine",
+			Healthchecks: []model.HealthcheckSpec{
+				{Name: "http", HTTP: "http://localhost:8080/health", Test: "curl localhost"},
+			},
+		},
+	}
+	if err := provider.ValidateResource(resource); err == nil {
+		t.Fatal("expected mixed healthcheck types to be rejected")
+	}
+
+	resource.Service.Healthchecks = []model.HealthcheckSpec{
+		{Name: "cmd-a", Test: "curl localhost"},
+		{Name: "cmd-b", Test: "wget localhost"},
+	}
+	if err := provider.ValidateResource(resource); err == nil {
+		t.Fatal("expected multiple test healthchecks to be rejected")
+	}
+}
+
 func TestProviderValidateResource(t *testing.T) {
 	provider, _ := NewWithController(newFakeController())
 
