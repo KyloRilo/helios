@@ -26,7 +26,7 @@ Invalid transitions return `errors.InvalidNodeStatus`. Any shim error sets the n
 
 ## Factory
 
-`NewComputeController(ctx, ControllerArgs)` selects a legacy compute backend: test stub → AWS shim (if `AwsCreds` is supplied) → Docker (default). It returns `CompImpl{CtrlShim: ctrl}`. This factory does not construct the standalone `pkg/provider/aws` provider; generalized provider composition uses the `pkg/provider` registry described below.
+`NewComputeController(ctx, ControllerArgs)` selects a legacy compute backend: test stub → AWS shim (if `AwsCreds` is supplied) → Docker (default). It returns `CompImpl{CtrlShim: ctrl}`. Legacy AWS construction validates that static credentials are either both empty (the AWS default credential chain) or a complete access-key/secret-key pair; a session token requires both static fields. It also rejects an already-cancelled context and returns a `legacy AWS compute controller initialization` error. Validation is local shape checking only — no AWS client, network call, or credential verification is performed. This factory does not construct the standalone `pkg/provider/aws` provider; generalized provider composition uses the `pkg/provider` registry described below.
 
 ## Backends
 
@@ -47,7 +47,7 @@ Invalid transitions return `errors.InvalidNodeStatus`. Any shim error sets the n
 
 **Wait for exit:** `waitForExit` uses Docker's `ContainerWait` API with `WaitConditionNotRunning` to block until a container exits, returning the exit status code. Used by the CLI's `helios up` to wait for the ephemeral bootstrap leader to finish creating infrastructure.
 
-**Legacy AWS compute shim** (`aws.go`) — `AwsCtrl` exists with an `AwsCreds` struct, but network methods are no-op stubs and other shim methods are unimplemented. It can panic at runtime if selected. This is distinct from the implemented standalone AWS provider in `pkg/provider/aws/`, which is the supported AWS resource-provider path.
+**Legacy AWS compute shim** (`aws.go`) — `AwsCtrl` exists with an `AwsCreds` struct but implements all eleven `CtrlShim` methods explicitly, so it no longer embeds the nil-shim panic path. Every operation returns `ErrLegacyAWSUnsupported` naming the operation and pointing to `pkg/provider/aws`. Construction accepts either the default credential chain (empty static fields) or a complete static credential pair with optional session token; invalid combinations and cancelled contexts fail during initialization. These are local validation checks, not AWS credential verification. The separately implemented standalone AWS provider in `pkg/provider/aws/` remains the supported AWS resource-provider path.
 
 **GCP** (`gcp.go`) — empty file, package declaration only. No standalone GCP provider is implemented or registered.
 
@@ -96,7 +96,7 @@ The `pkg/infra/` package provides the generalized evolution of the `CtrlShim`/`C
 | Docker (`pkg/provider/docker`) | Yes: `infra.Provider`, `Builder`, `Waiter`, `NetworkManager`, `Translator` | Yes: `NewDefaultRegistry` and `NewDefaultExpanderRegistry` | No | No |
 | AWS (`pkg/provider/aws`) | Yes: standalone `infra.Provider` and `Translator`, plus `AWSExpander` | No | Yes: construct with `aws.New(ctx, aws.Config{...})` and register it with `NewRegistry` or `infra.Registry.Register` | No |
 | GCP | No | No | No | Yes; no implementation |
-| Legacy AWS compute shim (`pkg/controller/compute/aws.go`) | No; stub only | No | No | Superseded for resource-provider use by `pkg/provider/aws` |
+| Legacy AWS compute shim (`pkg/controller/compute/aws.go`) | No; explicit unsupported-operation errors | No | No | Superseded for resource-provider use by `pkg/provider/aws` |
 
 The provider name in an HCL service selects an expander, while the provider registry resolves an expanded resource type to a provider. With the default registries, an `aws`-tagged service has no expander unless the application also registered `AWSExpander`: `ExpandServices` passes such a service through unchanged. Its resource type then defaults to `container`, so it resolves to Docker rather than failing AWS provider validation. An application that wants AWS execution must register the AWS expander and provider; if it registers `AWSExpander` but omits the AWS provider, the expanded AWS resource types fail registry resolution. Provider lookup never falls back from AWS to Docker for an AWS resource type.
 
@@ -195,7 +195,6 @@ Do not place credentials in manifests, documentation, source, state, or logs—p
 ## Known Issues
 
 - `provider` field never set in factory — `GetProvider()` always returns `""`
-- `AwsCtrl` embeds `CompImpl` instead of implementing `CtrlShim` — runtime panic
 - GCP implementation empty
 - Unreachable image-plus-context validation branch in Docker `createNode` (`docker.go:214`); tracked with build/healthcheck semantics in HELIOS-265
 - `isECR`/`isDockerHub` helpers unused in production code

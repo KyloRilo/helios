@@ -260,7 +260,10 @@ func NewComputeController(ctx context.Context, args ControllerArgs) (ComputeCont
 	case args.stub != nil:
 		ctrl, err = *args.stub, nil
 	case args.AwsCreds != nil:
-		ctrl, err = newAwsCtrl(ctx, *args.AwsCreds), nil
+		ctrl, err = newAwsCtrl(ctx, *args.AwsCreds)
+		if err != nil {
+			return nil, err
+		}
 	default:
 		ctrl, err = newDockerCtrl(ctx)
 	}

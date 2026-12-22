@@ -28,7 +28,7 @@ compute.ComputeController / CompImpl      (status guardrails + delegation)
 compute.CtrlShim                          (provider interface)
     │
     ├── DockerCtrl                         (containers, networks, images)
-    ├── AwsCtrl                            (skeleton — ECR pull only)
+    ├── AwsCtrl                            (legacy shim — unsupported operations return errors)
     └── GcpCtrl                            (empty)
 ```
 
