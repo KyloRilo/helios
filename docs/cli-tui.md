@@ -126,4 +126,4 @@ Loads worker configuration, initializes Consul and the Proto.Actor cluster, star
 ## Known Issues
 
 - TUI is entirely mock-driven, no integration with `pkg/` types
-- `cmd/api/` referenced in `bin/docker/api.dockerfile` but doesn't exist
+- The API image was removed because no API server exists; `pkg/api/proto` only defines message types, not an API service.
