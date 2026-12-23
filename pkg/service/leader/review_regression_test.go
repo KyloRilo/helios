@@ -42,6 +42,23 @@ func TestNoChangeApplyPersistsConfigSnapshotForRestart(t *testing.T) {
 		t.Fatal("second healthcheck change must advance the desired revision")
 	}
 
+	// Simulate the resource revision already being recorded so the plan is a
+	// genuine no-op while the config snapshot still needs advancing. Use the
+	// expanded plan's own resource revisions so this works with current
+	// per-resource healthcheck semantics.
+	changedPlan, err := leader.PlanUpdate(next)
+	if err != nil {
+		t.Fatalf("PlanUpdate before aligning state: %v", err)
+	}
+	for _, action := range changedPlan.Actions {
+		for i := range store.resources.Resources {
+			if store.resources.Resources[i].ID.Key() == action.ResourceID.Key() {
+				store.resources.Resources[i].DesiredRev = action.DesiredRev
+			}
+		}
+	}
+	leader.core.SetResourceState(store.resources)
+
 	plan, err := leader.PlanUpdate(next)
 	if err != nil {
 		t.Fatalf("PlanUpdate: %v", err)
@@ -49,6 +66,7 @@ func TestNoChangeApplyPersistsConfigSnapshotForRestart(t *testing.T) {
 	if plan.HasChanges() {
 		t.Fatalf("expected no-op plan, got %#v", plan.Actions)
 	}
+	store.config = model.NewLeaderConfigSnapshot(cluster, "sha256:stale")
 
 	resp := leader.handleApplyPlan(applyRequestFor(t, "/does/not/matter.hcl", next))
 	if !resp.Success {
