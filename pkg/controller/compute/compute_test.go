@@ -31,6 +31,9 @@ func (c TestCompCtrl) stopNode(_ context.Context, _ *compute.Node) error {
 func (c TestCompCtrl) removeNode(_ context.Context, _ *compute.Node) error {
 	return nil
 }
+func (c TestCompCtrl) inspectNode(_ context.Context, n *compute.Node) (*compute.Node, error) {
+	return n, nil
+}
 func (c TestCompCtrl) waitForExit(_ context.Context, _ *compute.Node) (int64, error) {
 	return 0, nil
 }

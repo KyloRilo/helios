@@ -734,19 +734,22 @@ func (d DockerCtrl) removeNode(ctx context.Context, n *compute.Node) error {
 	return nil
 }
 
-func (d DockerCtrl) nodeStatus(ctx context.Context, n *compute.Node) (compute.Status, error) {
+func (d DockerCtrl) inspectContainer(ctx context.Context, n *compute.Node) (*dockerContainer.InspectResponse, error) {
 	resp, err := d.client.ContainerInspect(ctx, n.Id, apiClient.ContainerInspectOptions{})
 	if err != nil {
-		return compute.Error, fmt.Errorf("inspect %s: %w", n.Name, err)
+		return nil, fmt.Errorf("inspect %s: %w", n.Name, err)
+	}
+	return &resp.Container, nil
+}
+
+func dockerNodeStatus(name string, state *dockerContainer.State) (compute.Status, error) {
+	if state == nil {
+		return compute.Error, fmt.Errorf("no state for %s", name)
 	}
 
-	if resp.Container.State == nil {
-		return compute.Error, fmt.Errorf("no state for %s", n.Name)
-	}
-
-	switch dockerState(resp.Container.State.Status) {
+	switch dockerState(state.Status) {
 	case dockerRunning:
-		if resp.Container.State.Health != nil && resp.Container.State.Health.Status == dockerContainer.Unhealthy {
+		if state.Health != nil && state.Health.Status == dockerContainer.Unhealthy {
 			return compute.Error, nil
 		}
 		return compute.Up, nil
@@ -757,6 +760,38 @@ func (d DockerCtrl) nodeStatus(ctx context.Context, n *compute.Node) (compute.St
 	default:
 		return compute.Error, nil
 	}
+}
+
+func (d DockerCtrl) inspectNode(ctx context.Context, n *compute.Node) (*compute.Node, error) {
+	container, err := d.inspectContainer(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+
+	status, err := dockerNodeStatus(n.Name, container.State)
+	if err != nil {
+		return nil, err
+	}
+
+	inspected := &compute.Node{
+		Name:         n.Name,
+		Id:           n.Id,
+		Scope:        n.Scope,
+		ResourceType: n.ResourceType,
+		Status:       status,
+	}
+	if container.Config != nil {
+		inspected.Image = container.Config.Image
+	}
+	return inspected, nil
+}
+
+func (d DockerCtrl) nodeStatus(ctx context.Context, n *compute.Node) (compute.Status, error) {
+	container, err := d.inspectContainer(ctx, n)
+	if err != nil {
+		return compute.Error, err
+	}
+	return dockerNodeStatus(n.Name, container.State)
 }
 
 func (d DockerCtrl) waitForExit(ctx context.Context, n *compute.Node) (int64, error) {

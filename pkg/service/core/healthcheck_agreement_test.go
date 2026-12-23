@@ -42,6 +42,10 @@ func (agreementTestController) NodeStatus(context.Context, *compute.Node) (compu
 	return compute.Ready, nil
 }
 
+func (agreementTestController) InspectNode(context.Context, *compute.Node) (*compute.Node, error) {
+	return &compute.Node{Status: compute.Ready}, nil
+}
+
 func TestNodeFromServicePreservesAllHealthchecks(t *testing.T) {
 	svc := model.HService{
 		Name:  "api",

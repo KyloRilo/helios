@@ -13,6 +13,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/containerd/errdefs"
 )
 
 type fakeController struct {
@@ -226,6 +227,25 @@ func TestProviderInspectOmitsEmptyImage(t *testing.T) {
 	}
 	if obs.Attrs["status"] != string(compute.Created) {
 		t.Fatalf("status attr = %q, want %q", obs.Attrs["status"], compute.Created)
+	}
+}
+
+func TestProviderInspectNotFoundSemantics(t *testing.T) {
+	fake := newFakeController()
+	fake.inspectErr = fmt.Errorf("inspect missing: %w", errdefs.ErrNotFound)
+	provider, _ := NewWithController(fake)
+	node := compute.NewNode(compute.WithName("api"))
+	node.Id = "missing"
+
+	obs, err := provider.Inspect(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs.Status != model.ObsNotFound {
+		t.Fatalf("status = %q, want %q", obs.Status, model.ObsNotFound)
+	}
+	if obs.ID.Name != "api" {
+		t.Fatalf("name = %q, want api", obs.ID.Name)
 	}
 }
 

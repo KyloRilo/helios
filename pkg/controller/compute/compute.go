@@ -106,6 +106,7 @@ type CtrlShim interface {
 	stopNode(context.Context, *compute.Node) error
 	removeNode(context.Context, *compute.Node) error
 	nodeStatus(context.Context, *compute.Node) (compute.Status, error)
+	inspectNode(context.Context, *compute.Node) (*compute.Node, error)
 	waitForExit(context.Context, *compute.Node) (int64, error)
 }
 
@@ -121,6 +122,7 @@ type ComputeController interface {
 	StopNode(context.Context, *compute.Node) error
 	RemoveNode(context.Context, *compute.Node) error
 	NodeStatus(context.Context, *compute.Node) (compute.Status, error)
+	InspectNode(context.Context, *compute.Node) (*compute.Node, error)
 	WaitForExit(context.Context, *compute.Node) (int64, error)
 }
 
@@ -224,6 +226,10 @@ func (c CompImpl) RemoveNode(ctx context.Context, n *compute.Node) error {
 
 func (c CompImpl) NodeStatus(ctx context.Context, n *compute.Node) (compute.Status, error) {
 	return c.CtrlShim.nodeStatus(ctx, n)
+}
+
+func (c CompImpl) InspectNode(ctx context.Context, n *compute.Node) (*compute.Node, error) {
+	return c.CtrlShim.inspectNode(ctx, n)
 }
 
 func (c CompImpl) WaitForExit(ctx context.Context, n *compute.Node) (int64, error) {
