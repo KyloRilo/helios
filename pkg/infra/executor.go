@@ -249,28 +249,7 @@ func (e *PlanExecutor) execute(
 }
 
 func (e *PlanExecutor) buildLevels(plan *InfraPlan) [][]InfraAction {
-	var creates, deletes []*InfraAction
-	for i := range plan.Actions {
-		a := &plan.Actions[i]
-		switch a.Op {
-		case InfraOpNoop, InfraOpUnknown:
-			continue
-		case InfraOpDelete:
-			deletes = append(deletes, a)
-		default:
-			creates = append(creates, a)
-		}
-	}
-
-	var levels [][]InfraAction
-
-	// Forward dependency order for create/update/replace
-	levels = append(levels, actionLevels(creates, false)...)
-
-	// Reverse dependency order for deletes — dependents removed before deps
-	levels = append(levels, actionLevels(deletes, true)...)
-
-	return levels
+	return plan.ExecutionLevels()
 }
 
 // actionLevels groups actions into topological levels using model/graph.Graph.

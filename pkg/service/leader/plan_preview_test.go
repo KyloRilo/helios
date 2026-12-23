@@ -308,6 +308,89 @@ func TestPlanActionsMatchApplyExecution(t *testing.T) {
 	}
 }
 
+func mutatingPlanActionLevels(actions []*pb.PlanAction) map[string]int32 {
+	levels := make(map[string]int32, len(actions))
+	for _, action := range actions {
+		if infra.InfraOp(action.Op).IsMutating() {
+			levels[action.Name] = action.Level
+		}
+	}
+	return levels
+}
+
+func TestPlanPreviewUsesApplyExecutionLevelOrder(t *testing.T) {
+	const clusterName = "test-cluster"
+	tests := []struct {
+		name   string
+		base   []model.HService
+		target []model.HService
+		want   map[string]int32
+	}{
+		{
+			name: "creates run before deletes",
+			base: []model.HService{
+				{Name: "old-db", Image: "postgres:16"},
+			},
+			target: []model.HService{
+				{Name: "new-web", Image: "caddy:2"},
+			},
+			want: map[string]int32{"new-web": 0, "old-db": 1},
+		},
+		{
+			name: "create ignores unchanged dependency",
+			base: []model.HService{
+				{Name: "db", Image: "postgres:16"},
+			},
+			target: []model.HService{
+				{Name: "db", Image: "postgres:16"},
+				{Name: "api", Image: "nginx:1.27", DependsOn: []string{"db"}},
+			},
+			want: map[string]int32{"api": 0},
+		},
+		{
+			name: "deletes run in reverse dependency order",
+			base: []model.HService{
+				{Name: "db", Image: "postgres:16"},
+				{Name: "api", Image: "nginx:1.27", DependsOn: []string{"db"}},
+				{Name: "worker", Image: "busybox:1", DependsOn: []string{"db"}},
+				{Name: "gateway", Image: "traefik:3"},
+			},
+			target: []model.HService{
+				{Name: "gateway", Image: "traefik:3"},
+			},
+			want: map[string]int32{"api": 0, "worker": 0, "db": 1},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newRecordingProvider("docker")
+			base := &model.HCluster{Name: clusterName, Services: append([]model.HService(nil), tc.base...)}
+			l := newPlanTestLeader(t, base, provider)
+			electTestLeader(t, l)
+			createPlanTestCluster(t, l)
+
+			desired := model.NewDesiredState(model.HCluster{
+				Name:     clusterName,
+				Services: append([]model.HService(nil), tc.target...),
+			})
+			resp := l.handlePlanUpdate(planRequestFor(t, "", desired))
+			if resp.Error != "" {
+				t.Fatalf("plan failed: %s", resp.Error)
+			}
+			got := mutatingPlanActionLevels(resp.Actions)
+			if len(got) != len(tc.want) {
+				t.Fatalf("plan action levels = %#v, want %#v (all actions %#v)", got, tc.want, resp.Actions)
+			}
+			for name, wantLevel := range tc.want {
+				if got[name] != wantLevel {
+					t.Fatalf("plan action levels = %#v, want %#v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestPlanPreviewUsesSameSnapshotRevisionAndDigest(t *testing.T) {
 	provider := newRecordingProvider("docker")
 	l := newPlanTestLeader(t, genClusterConfig(), provider)
