@@ -634,6 +634,23 @@ func TestPlanner_PreHELIOS301NonDefaultToDefaultProviderUpdatesDespiteLegacyHash
 			cluster.Services[1].Provider = tt.desiredProvider
 			desired := model.NewDesiredState(cluster)
 
+			// NewDesiredState canonicalizes an empty HService provider to
+			// "docker". Set DesiredResource.Provider explicitly so the two
+			// cases exercise both accepted spellings of the default provider.
+			for i := range desired.Resources {
+				desired.Resources[i].Provider = tt.desiredProvider
+				if desired.Resources[i].Provider != tt.desiredProvider {
+					t.Fatalf("fixture error: desired provider = %q, want %q", desired.Resources[i].Provider, tt.desiredProvider)
+				}
+			}
+
+			// The cluster revision also retains its pre-HELIOS-301 value because
+			// provider was omitted from that hash, so it cannot expose this
+			// transition. The per-resource provider discriminator must do it.
+			if desired.Revision != "sha256:9124c915a49116144d058ccb2b6d9e6b66e71195ca79a7b3643b7f74deb9e847" {
+				t.Fatalf("fixture error: config revision no longer matches pre-PR-157 value: %s", desired.Revision)
+			}
+
 			// Pre-PR-157 state omitted provider from the hash for every
 			// provider, so the old aws state has the same DesiredRev as the
 			// new default-provider hash. ResourceState.Provider is the

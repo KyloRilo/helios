@@ -616,6 +616,26 @@ func preHELIOS301UpgradeResource() DesiredResource {
 	}
 }
 
+func TestHashProvider_LegacyDefaultCompatibility(t *testing.T) {
+	tests := []struct {
+		provider string
+		want     string
+	}{
+		{provider: "", want: ""},
+		{provider: "docker", want: ""},
+		{provider: "aws", want: "aws"},
+		{provider: "gcp", want: "gcp"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.provider, func(t *testing.T) {
+			if got := hashProvider(tt.provider); got != tt.want {
+				t.Fatalf("hashProvider(%q) = %q, want %q", tt.provider, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestConfigRevision_PreHELIOS301DefaultProviderCompatibility(t *testing.T) {
 	cluster := preHELIOS301UpgradeCluster()
 	explicit := cluster
