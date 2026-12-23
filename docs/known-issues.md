@@ -6,7 +6,7 @@ Current bugs, dead code, missing functionality, design concerns, and parity gaps
 
 - **Health monitor treats observation errors as healthy** — a Consul health-query failure returns healthy, hiding workload failures. Tracked by HELIOS-263 (`pkg/service/core/health_monitor.go`).
 - **`WorkerConfig.ProjectDir` is ignored** — worker build paths are hardcoded to `/helios/project`. Deferred low-priority configuration cleanup; no current story.
-- **Provider identity omitted from revisions** — until HELIOS-301/#140, `ConfigRevision` and `ResourceRevisionForDesired` dropped the effective provider, so provider-only changes could be silent noops. Fixed in this branch by including `""`/`"docker"`-canonicalized provider identity in both revisions; this entry is retained until merge. Multi-healthcheck coverage remains HELIOS-265, and broad known-issues consolidation remains HELIOS-294.
+- **Provider identity omitted from revisions** — until HELIOS-301/#140, `ConfigRevision` and `ResourceRevisionForDesired` dropped the effective provider, so provider-only changes could be silent noops. Fixed in this branch by including non-default provider identity in both revisions while preserving pre-HELIOS-301 hashes for unchanged `""`/`"docker"` state, so upgrades do not recreate default-provider resources. Non-default providers may plan one update because their identity was previously omitted; this entry is retained until merge. Multi-healthcheck coverage remains HELIOS-265, and broad known-issues consolidation remains HELIOS-294.
 
 ## Dead Code
 

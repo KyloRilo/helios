@@ -525,6 +525,118 @@ func TestPlanner_ActionCarriesIsolatedDesiredResource(t *testing.T) {
 	}
 }
 
+// preHELIOS301* constants are real ResourceState.DesiredRev values from the
+// base implementation at fd70143, before provider identity entered revision
+// hashing. They exercise upgrade planning against persisted old state rather
+// than recomputing both sides with the new implementation.
+const (
+	preHELIOS301WebResourceRevision = "sha256:09a0e137526833fff30a330d58fb71471ea5835efd57c28e996f0436a9eabe25"
+	preHELIOS301DBResourceRevision  = "sha256:4269aedf3062ec948284ce4b8dab45088fdeb14d5451989190f8a39e28c04846"
+)
+
+func preHELIOS301UpgradeCluster() model.HCluster {
+	return model.HCluster{
+		Name: "prod",
+		Services: []model.HService{
+			{Name: "web", Image: "nginx:1.27", DependsOn: []string{"db"}},
+			{Name: "db", Image: "postgres:16"},
+		},
+	}
+}
+
+func TestPlanner_PreHELIOS301DefaultProviderStateNoopAcrossUpgrade(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider string
+	}{
+		{name: "empty provider stays noop", provider: ""},
+		{name: "explicit docker stays noop", provider: "docker"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			planner := NewInfraPlanner()
+			cluster := preHELIOS301UpgradeCluster()
+			cluster.Services[0].Provider = tt.provider
+			cluster.Services[1].Provider = tt.provider
+			desired := model.NewDesiredState(cluster)
+
+			if desired.Revision != "sha256:9124c915a49116144d058ccb2b6d9e6b66e71195ca79a7b3643b7f74deb9e847" {
+				t.Fatalf("fixture error: config revision no longer matches pre-PR-157 value: %s", desired.Revision)
+			}
+			if got := model.ResourceRevisionForDesired(desired.Resources[0]); got != preHELIOS301DBResourceRevision {
+				t.Fatalf("fixture error: db revision no longer matches pre-PR-157 value: %s", got)
+			}
+			if got := model.ResourceRevisionForDesired(desired.Resources[1]); got != preHELIOS301WebResourceRevision {
+				t.Fatalf("fixture error: web revision no longer matches pre-PR-157 value: %s", got)
+			}
+
+			// These revisions come directly from the pre-PR-157 implementation,
+			// not from the new hash. They model state persisted before upgrade.
+			current := clusterState(
+				resourceState("web", tt.provider, compute.ResContainer, preHELIOS301WebResourceRevision, model.ResStatusActive),
+				resourceState("db", tt.provider, compute.ResContainer, preHELIOS301DBResourceRevision, model.ResStatusActive),
+			)
+
+			plan := planner.Plan(desired, current, nil)
+			if len(plan.Actions) != 2 {
+				t.Fatalf("expected 2 actions, got %d", len(plan.Actions))
+			}
+			for _, action := range plan.Actions {
+				if action.Op != InfraOpNoop {
+					t.Fatalf("%s: expected noop across upgrade, got %s", action.ResourceName, action.Op)
+				}
+			}
+			if plan.HasChanges() {
+				t.Fatal("unchanged default-provider state must not churn on upgrade")
+			}
+		})
+	}
+}
+
+func TestPlanner_PreHELIOS301NonDefaultProviderStateOneTimeUpdate(t *testing.T) {
+	planner := NewInfraPlanner()
+	cluster := preHELIOS301UpgradeCluster()
+	cluster.Services[0].Provider = "aws"
+	cluster.Services[1].Provider = "aws"
+	desired := model.NewDesiredState(cluster)
+
+	// Before PR #157 provider was omitted, so the persisted old revisions are
+	// the same legacy values. Non-default providers intentionally change once
+	// because their identity was previously absent from the hash.
+	current := clusterState(
+		resourceState("web", "aws", compute.ResContainer, preHELIOS301WebResourceRevision, model.ResStatusActive),
+		resourceState("db", "aws", compute.ResContainer, preHELIOS301DBResourceRevision, model.ResStatusActive),
+	)
+
+	plan := planner.Plan(desired, current, nil)
+	for _, action := range plan.Actions {
+		if action.Op != InfraOpUpdate {
+			t.Fatalf("%s: expected documented one-time update for non-default provider, got %s", action.ResourceName, action.Op)
+		}
+	}
+}
+
+func TestPlanner_SyntheticRevisionCompatibilityIgnoresProvider(t *testing.T) {
+	planner := NewInfraPlanner()
+	desired := desiredState(desiredResource("web", "aws", compute.ResContainer))
+	current := clusterState(
+		resourceState("web", "gcp", compute.ResContainer, "rev2", model.ResStatusActive),
+	)
+
+	plan := planner.Plan(desired, current, nil)
+	action := plan.ActionByName("web")
+	if action == nil {
+		t.Fatal("expected web action")
+	}
+	if action.DesiredRev != "rev2" {
+		t.Fatalf("synthetic cluster revision must be preserved, got %s", action.DesiredRev)
+	}
+	if action.Op != InfraOpNoop {
+		t.Fatalf("synthetic/non-SHA revision path must stay provider-independent, got %s", action.Op)
+	}
+}
+
 func TestPlanner_ProviderOnlyChangeUpdatesWithSHARevision(t *testing.T) {
 	planner := NewInfraPlanner()
 	base := model.HCluster{

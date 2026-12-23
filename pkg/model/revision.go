@@ -36,7 +36,7 @@ type normalizedCluster struct {
 
 type normalizedService struct {
 	Name         string           `json:"name"`
-	Provider     string           `json:"provider"`
+	Provider     string           `json:"provider,omitempty"`
 	Image        string           `json:"image,omitempty"`
 	Build        *normalizedBuild `json:"build,omitempty"`
 	Command      string           `json:"command,omitempty"`
@@ -104,7 +104,7 @@ func normalizeCluster(c HCluster) normalizedCluster {
 func normalizeService(s HService) normalizedService {
 	ns := normalizedService{
 		Name:        s.Name,
-		Provider:    effectiveProvider(s.Provider),
+		Provider:    hashProvider(s.Provider),
 		Image:       s.Image,
 		Command:     s.Command,
 		Entrypoint:  s.Entrypoint,
@@ -324,18 +324,38 @@ func ResourceRevision(n *compute.Node) string {
 }
 
 type normalizedDesiredResource struct {
-	Provider string         `json:"provider"`
+	Provider string         `json:"provider,omitempty"`
 	Node     normalizedNode `json:"node"`
 }
 
+// hashProvider returns the provider token that changes a revision hash. The
+// legacy ""/"docker" default is omitted so pre-HELIOS-301 hashes for unchanged
+// default-provider state remain stable. Non-default providers are included
+// because they were previously omitted from revision identity.
+func hashProvider(provider string) string {
+	effective := effectiveProvider(provider)
+	if effective == "docker" {
+		return ""
+	}
+	return effective
+}
+
 // ResourceRevisionForDesired computes a content hash for a normalized desired
-// resource. It combines the effective provider with the same canonical node
-// representation used by provider translation, so provider-only changes are
-// visible without changing ResourceRevision's compute.Node input semantics.
+// resource. The canonical node representation is identical to
+// ResourceRevision(compute.Node). Non-default effective providers are hashed
+// with that node in an envelope so provider-only changes are visible, while
+// the legacy ""/"docker" default keeps the pre-HELIOS-301 hash exactly.
 func ResourceRevisionForDesired(r DesiredResource) string {
+	provider := hashProvider(r.Provider)
+	node := normalizeNode(r.CanonicalNode())
+	if provider == "" {
+		data, _ := json.Marshal(node)
+		sum := sha256.Sum256(data)
+		return fmt.Sprintf("sha256:%x", sum)
+	}
 	norm := normalizedDesiredResource{
-		Provider: effectiveProvider(r.Provider),
-		Node:     normalizeNode(r.CanonicalNode()),
+		Provider: provider,
+		Node:     node,
 	}
 	data, _ := json.Marshal(norm)
 	sum := sha256.Sum256(data)
