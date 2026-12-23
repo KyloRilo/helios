@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -797,46 +798,100 @@ func TestMigrateAllReportsPartialSuccess(t *testing.T) {
 }
 
 func TestConcurrentMigrateClusterConverges(t *testing.T) {
-	kv := newFakeKV()
-	seedLegacyCluster(t, kv, "prod", ClusterMeta{Cluster: "prod"},
-		NodeState{Name: "api", Id: "container-api", Status: "UP"},
-		NodeState{Name: "db", Id: "container-db", Status: "UP"},
-	)
-	m := newMigrationTestMigrator(kv)
+	for i := 0; i < 20; i++ {
+		t.Run(fmt.Sprintf("iteration-%d", i), func(t *testing.T) {
+			kv := newFakeKV()
+			seedLegacyCluster(t, kv, "prod", ClusterMeta{Cluster: "prod"},
+				NodeState{Name: "api", Id: "container-api", Status: "UP"},
+				NodeState{Name: "db", Id: "container-db", Status: "UP"},
+			)
+			m := newMigrationTestMigrator(kv)
 
-	var wg sync.WaitGroup
-	results := make([]MigrationResult, 2)
-	for i := range results {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			results[i] = m.MigrateCluster("prod", MigrationOptions{})
-		}(i)
-	}
-	wg.Wait()
+			start := make(chan struct{})
+			arrived := make(chan struct{}, 2)
+			release := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			var checks atomic.Int32
+			kv.beforeGet = func(key string) {
+				if key != resourceStateKey("prod") {
+					return
+				}
+				idx := int(checks.Add(1)) - 1
+				if idx >= len(release) {
+					return
+				}
+				arrived <- struct{}{}
+				<-release[idx]
+			}
 
-	for _, result := range results {
-		if len(result.Errors) > 0 {
-			t.Fatalf("concurrent result = %+v", result)
-		}
-	}
-	progress, ok := readMigrationProgress(t, kv, "prod")
-	if !ok || progress.Status != MigrationStatusCompleted {
-		t.Fatalf("concurrent progress = %+v, ok=%v", progress, ok)
-	}
-	data, err := m.store.LoadResourceState("prod")
-	if err != nil {
-		t.Fatal(err)
-	}
-	crs, err := model.UnmarshalClusterResourceState(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(crs.Resources) != 2 {
-		t.Fatalf("concurrent resource count = %d, want 2", len(crs.Resources))
-	}
-	if len(backupIDs(t, kv, "prod")) != 1 {
-		t.Fatalf("concurrent backups = %v, want one", backupIDs(t, kv, "prod"))
+			var wg sync.WaitGroup
+			results := make([]MigrationResult, 2)
+			for i := range results {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					<-start
+					results[i] = m.MigrateCluster("prod", MigrationOptions{})
+				}(i)
+			}
+			close(start)
+			waitForArrival := func(message string) {
+				t.Helper()
+				select {
+				case <-arrived:
+				case <-time.After(5 * time.Second):
+					t.Fatal(message)
+				}
+			}
+			waitForArrival("first migration did not reach the resource-state check")
+			waitForArrival("second migration did not reach the resource-state check")
+			close(release[0])
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				progress, ok := readMigrationProgress(t, kv, "prod")
+				if ok && progress.Status == MigrationStatusCompleted {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("first migration did not complete")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			close(release[1])
+			wg.Wait()
+
+			for _, result := range results {
+				if len(result.Errors) > 0 {
+					t.Fatalf("concurrent result = %+v", result)
+				}
+			}
+			executed := 0
+			for _, result := range results {
+				if result.Executed {
+					executed++
+				}
+			}
+			if executed != 1 {
+				t.Fatalf("concurrent executed count = %d, want exactly one", executed)
+			}
+			progress, ok := readMigrationProgress(t, kv, "prod")
+			if !ok || progress.Status != MigrationStatusCompleted {
+				t.Fatalf("concurrent progress = %+v, ok=%v", progress, ok)
+			}
+			data, err := m.store.LoadResourceState("prod")
+			if err != nil {
+				t.Fatal(err)
+			}
+			crs, err := model.UnmarshalClusterResourceState(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(crs.Resources) != 2 {
+				t.Fatalf("concurrent resource count = %d, want 2", len(crs.Resources))
+			}
+			if len(backupIDs(t, kv, "prod")) != 1 {
+				t.Fatalf("concurrent backups = %v, want one", backupIDs(t, kv, "prod"))
+			}
+		})
 	}
 }
 
