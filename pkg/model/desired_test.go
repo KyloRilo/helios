@@ -1,6 +1,8 @@
 package model
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -380,29 +382,67 @@ func TestDesiredState_IndependentOfHCLParserDetails(t *testing.T) {
 	}
 }
 
-func TestDesiredState_SecretValuesNotInSerialization(t *testing.T) {
+func TestSecretRedaction_DesiredStatePersistence(t *testing.T) {
+	const sentinel = "helios-test-secret-7f3a91"
 	cluster := HCluster{
 		Name: "test",
 		Services: []HService{{
 			Name:  "app",
 			Image: "myapp",
 			Environment: map[string]string{
-				"DB_HOST":     "db.internal",
-				"DB_PASSWORD": "vault:secret/data/db#password",
+				"DB_HOST":         "db.internal",
+				"DB_PASSWORD":     sentinel,
+				"DB_PASSWORD_REF": "vault:secret/data/db#password",
+			},
+			Build: &Build{
+				Context: ".",
+				Args:    map[string]string{"API_TOKEN": sentinel},
 			},
 		}},
 	}
-	ds := NewDesiredState(cluster)
-	data, _ := ds.Marshal()
 
-	// Vault references are stored as references, not resolved values.
-	// This test documents the boundary: environment values are stored as-is.
-	// When Vault integration resolves references, only the reference string
-	// (not the resolved secret) should appear in the desired-state record.
-	if ds.ResourceMap()["app"].Service.Environment["DB_PASSWORD"] != "vault:secret/data/db#password" {
-		t.Error("secret reference should be preserved as-is")
+	ds := NewDesiredState(cluster)
+	env := ds.ResourceMap()["app"].Service.Environment
+	if env["DB_HOST"] != "db.internal" {
+		t.Fatal("ordinary environment value changed")
 	}
-	_ = data
+	if env["DB_PASSWORD"] != "[REDACTED]" {
+		t.Fatal("literal sensitive value was not redacted")
+	}
+	if env["DB_PASSWORD_REF"] != "vault:secret/data/db#password" {
+		t.Fatal("vault reference was not preserved")
+	}
+	if ds.ResourceMap()["app"].Service.Build.Args["API_TOKEN"] != "[REDACTED]" {
+		t.Fatal("literal build arg was not redacted")
+	}
+
+	data, err := ds.Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	assertModelNoSecret(t, string(data), sentinel)
+	if !strings.Contains(string(data), "vault:secret/data/db#password") {
+		t.Fatal("serialized state lost vault reference")
+	}
+
+	direct, err := json.Marshal(ds)
+	if err != nil {
+		t.Fatalf("direct marshal: %v", err)
+	}
+	assertModelNoSecret(t, string(direct), sentinel)
+
+	var decoded map[string]any
+	if err := json.Unmarshal(direct, &decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	encoded := string(direct)
+	decoded["cluster_name"] = "mutated"
+	if strings.Contains(encoded, sentinel) {
+		t.Fatal("mutated copy exposed literal secret")
+	}
+	if ds.ResourceMap()["app"].Service.Environment["DB_PASSWORD"] != "[REDACTED]" {
+		t.Fatal("serialization mutated source desired state")
+	}
 }
 
 func TestDesiredState_SchemaVersion(t *testing.T) {

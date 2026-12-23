@@ -85,17 +85,22 @@ func WithMetrics(m *Metrics) ReconcilerOption {
 	return func(r *Reconciler) { r.metrics = m }
 }
 
+func WithOperationCoordinator(coordinator OperationCoordinator) ReconcilerOption {
+	return func(r *Reconciler) { r.operationCoordinator = coordinator }
+}
+
 // Reconciler implements the observe-plan-execute reconciliation loop.
 // It compares desired state against observed state, detects drift,
 // generates corrective plans, and optionally executes them through
 // the durable operation lifecycle.
 type Reconciler struct {
-	observer      *ClusterObserver
-	planner       *InfraPlanner
-	opExecutor    *OperationExecutor
-	driftDetector *DriftDetector
-	expanders     *ExpanderRegistry
-	metrics       *Metrics
+	observer             *ClusterObserver
+	planner              *InfraPlanner
+	opExecutor           *OperationExecutor
+	driftDetector        *DriftDetector
+	expanders            *ExpanderRegistry
+	metrics              *Metrics
+	operationCoordinator OperationCoordinator
 
 	policy         ReconcilePolicy
 	backoffInitial time.Duration
@@ -135,6 +140,12 @@ func (r *Reconciler) Pause(clusterName string) { r.paused[clusterName] = true }
 
 // Resume re-enables reconciliation for a cluster.
 func (r *Reconciler) Resume(clusterName string) { delete(r.paused, clusterName) }
+
+// SetOperationCoordinator installs the durable operation coordinator used by
+// subsequent auto-correct passes. It is safe to call after construction.
+func (r *Reconciler) SetOperationCoordinator(coordinator OperationCoordinator) {
+	r.operationCoordinator = coordinator
+}
 
 // IsPaused returns whether reconciliation is paused for a cluster.
 func (r *Reconciler) IsPaused(clusterName string) bool { return r.paused[clusterName] }
@@ -243,10 +254,35 @@ func (r *Reconciler) Reconcile(
 		return result
 	}
 
-	// Step 4: Execute corrective plan through operation coordinator
-	execResult, op := r.opExecutor.ExecuteWithOperation(ctx, plan, clusterState, model.OpTypeApply)
+	// Step 4: Execute corrective plan through the durable operation coordinator
+	// when one is configured; legacy/test construction retains the in-memory
+	// executor path.
+	var execResult *ExecutionResult
+	var op *model.Operation
+	var execErr error
+	if r.operationCoordinator != nil {
+		execResult, op, execErr = r.opExecutor.ExecuteDurable(ctx, r.operationCoordinator, plan, clusterState, model.OpTypeApply)
+	} else {
+		execResult, op = r.opExecutor.ExecuteWithOperation(ctx, plan, clusterState, model.OpTypeApply)
+	}
 	result.Execution = execResult
 	result.Operation = op
+
+	if execErr != nil {
+		result.Status = ReconcileFailed
+		result.Error = execErr.Error()
+		r.recordFailure(desired.ClusterName, result)
+		return result
+	}
+	if op != nil && op.Status != model.OpSucceeded {
+		// ExecuteDurable returns an existing operation without re-executing a
+		// duplicate submission. Only a previously succeeded operation can be
+		// treated as a successful reconciliation outcome.
+		result.Status = ReconcileFailed
+		result.Error = fmt.Sprintf("durable operation %s already exists with status %s", op.ID, op.Status)
+		r.recordFailure(desired.ClusterName, result)
+		return result
+	}
 
 	if execResult.Interrupted {
 		result.Status = ReconcileFailed

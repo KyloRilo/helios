@@ -8,10 +8,26 @@ package proto;
 
 message ClusterStatusRequest {}
 
+message DesiredStateRetentionStatus {
+  int32 retained_revisions = 1;
+  int32 configured_retention = 2;
+  int64 last_pruned_unix = 3;
+  int32 last_deleted_count = 4;
+  int64 prune_runs_total = 5;
+  int64 prune_failures_total = 6;
+  int64 pruned_revisions_total = 7;
+  string last_prune_error = 8;
+  string status_error = 9;
+}
+
 message ClusterStatusResponse {
   string cluster_name = 1;
   string network = 2;
   repeated NodeStatus nodes = 3;
+  DesiredStateRetentionStatus desired_retention = 4;
+  bool ready = 5;
+  string readiness_reason = 6;
+  string readiness_message = 7;
 }
 
 message NodeStatus {
@@ -29,12 +45,25 @@ message StartClusterRequest {}
 
 message PlanUpdateRequest {
   string manifest_path = 1;
+  // JSON-encoded model.DesiredState snapshot produced by the CLI. When set,
+  // this is authoritative and the leader must not re-read manifest_path.
+  bytes desired_state = 2;
+  // Revision the caller expects the plan to be computed against.
+  string desired_revision = 3;
+  // SHA-256 of the exact desired_state bytes, binding plan to this snapshot.
+  string snapshot_sha256 = 4;
 }
 
 message PlanUpdateResponse {
   bool has_changes = 1;
   string summary = 2;
   repeated PlanAction actions = 3;
+  // Explicit planning failure. When non-empty, has_changes is not meaningful.
+  string error = 4;
+  // Revision of the desired-state snapshot used to compute this plan.
+  string desired_revision = 5;
+  // SHA-256 of the exact desired_state snapshot used for this plan.
+  string snapshot_sha256 = 6;
 }
 
 message PlanAction {
@@ -46,11 +75,24 @@ message PlanAction {
 
 message ApplyPlanRequest {
   string manifest_path = 1;
+  // The same JSON-encoded DesiredState snapshot returned/used by the plan.
+  // When set, the leader must not re-read manifest_path.
+  bytes desired_state = 2;
+  // Revision the caller expects to apply. Must match desired_state.revision.
+  string desired_revision = 3;
+  // SHA-256 of the exact desired_state bytes reviewed during planning.
+  string snapshot_sha256 = 4;
 }
 
 message OperationResponse {
   bool success = 1;
   string error = 2;
+  // Revision of the desired state applied by the leader. Empty on older
+  // leaders and on operations that do not apply desired state.
+  string desired_revision = 3;
+  // SHA-256 of the exact desired-state snapshot applied by the leader. Empty
+  // when the request did not carry a snapshot (legacy manifest-only path).
+  string snapshot_sha256 = 4;
 }
 
 message BuildImageRequest {

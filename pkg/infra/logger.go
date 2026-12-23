@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 // OpLogger provides structured logging with stable identifiers for operations and tasks.
@@ -12,10 +14,25 @@ type OpLogger struct {
 	OperationID string
 	ClusterName string
 	Revision    string
+	Redactor    *secret.Redactor
 }
 
 func (l *OpLogger) prefix() string {
 	return fmt.Sprintf("op=%s cluster=%s rev=%s", l.OperationID, l.ClusterName, l.Revision)
+}
+
+func (l *OpLogger) redactor() *secret.Redactor {
+	if l != nil && l.Redactor != nil {
+		return l.Redactor
+	}
+	return secret.NewRedactor()
+}
+
+func (l *OpLogger) errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return l.redactor().Redact(err.Error())
 }
 
 // OpStart logs the start of an operation.
@@ -30,7 +47,7 @@ func (l *OpLogger) OpEnd(opType, outcome string, duration time.Duration) {
 
 // OpError logs an operation-level error.
 func (l *OpLogger) OpError(opType string, err error) {
-	log.Printf("[operation] %s type=%s error=%v", l.prefix(), opType, err)
+	log.Printf("[operation] %s type=%s error=%s", l.prefix(), opType, l.errorText(err))
 }
 
 // TaskStart logs the start of a task.
@@ -46,7 +63,7 @@ func (l *OpLogger) TaskEnd(taskID, resource, action, outcome string, duration ti
 
 // TaskError logs a task-level error.
 func (l *OpLogger) TaskError(taskID, resource, action string, err error) {
-	log.Printf("[task] %s task=%s resource=%s action=%s error=%v", l.prefix(), taskID, resource, action, err)
+	log.Printf("[task] %s task=%s resource=%s action=%s error=%s", l.prefix(), taskID, resource, action, l.errorText(err))
 }
 
 // ReconcileStart logs the start of a reconciliation.
@@ -57,8 +74,8 @@ func (l *OpLogger) ReconcileStart() {
 // ReconcileEnd logs the completion of a reconciliation.
 func (l *OpLogger) ReconcileEnd(convergence string, duration time.Duration, err error) {
 	if err != nil {
-		log.Printf("[reconcile] cluster=%s rev=%s status=failed convergence=%s duration=%s error=%v",
-			l.ClusterName, l.Revision, convergence, duration.Round(time.Millisecond), err)
+		log.Printf("[reconcile] cluster=%s rev=%s status=failed convergence=%s duration=%s error=%s",
+			l.ClusterName, l.Revision, convergence, duration.Round(time.Millisecond), l.errorText(err))
 	} else {
 		log.Printf("[reconcile] cluster=%s rev=%s status=complete convergence=%s duration=%s",
 			l.ClusterName, l.Revision, convergence, duration.Round(time.Millisecond))

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 type LeaderCheck interface {
@@ -84,21 +86,30 @@ func (hm *HealthMonitor) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			hm.check(ctx)
+			if err := hm.check(ctx); err != nil {
+				log.Printf("health-monitor: check failed: %v", err)
+			}
 		}
 	}
 }
 
-func (hm *HealthMonitor) check(ctx context.Context) {
+func (hm *HealthMonitor) check(ctx context.Context) error {
 	if hm.leader != nil && !hm.leader.IsLeader() {
-		return
+		return nil
+	}
+	// Normal leaders run the monitor even while degraded, but health must not
+	// mutate state until hydration has completed. Legacy/stub cores with an
+	// explicit config keep their non-hydrated health-monitor path.
+	if hm.core.HydrationRequired() && !hm.core.Hydrated() {
+		return nil
 	}
 
 	state := hm.core.ResourceState()
 	if state == nil {
-		return
+		return nil
 	}
 
+	var errs []error
 	for i := range state.Resources {
 		rs := &state.Resources[i]
 		if rs.Status != model.ResStatusActive || rs.ProviderID == "" {
@@ -116,9 +127,15 @@ func (hm *HealthMonitor) check(ctx context.Context) {
 		}
 		if !hm.isNodeHealthy(ctx, rs) {
 			log.Printf("health-monitor: node %s unhealthy, restarting (policy: %s)", rs.ID.Key(), svc.Restart)
-			hm.restartNode(ctx, rs)
+			if err := hm.restartNode(ctx, rs); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
 }
 
 func (hm *HealthMonitor) isNodeHealthy(ctx context.Context, rs *model.ResourceState) bool {
@@ -195,9 +212,9 @@ func (hm *HealthMonitor) ResetRestarts(name string) {
 	delete(hm.restarts, name)
 }
 
-func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceState) {
+func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceState) error {
 	if !hm.recordRestart(rs.ID.Key()) {
-		return
+		return nil
 	}
 
 	if hm.graphMu != nil {
@@ -221,14 +238,15 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 	}
 
 	oldNode.Status = compute.Down
-	if err := hm.core.controller.Remove(ctx, oldNode); err != nil {
-		log.Printf("health-monitor: remove %s failed: %v", rs.ID.Name, err)
+	oldRemoveErr := hm.core.controller.Remove(ctx, oldNode)
+	if oldRemoveErr != nil {
+		log.Printf("health-monitor: remove %s failed: %v", rs.ID.Name, oldRemoveErr)
 	}
 
 	svc := hm.findService(rs.ID.Key())
 	if svc == nil {
 		log.Printf("health-monitor: no service config found for %s", rs.ID.Key())
-		return
+		return fmt.Errorf("no service config found for %s", rs.ID.Key())
 	}
 
 	const maxRetries = 3
@@ -239,16 +257,21 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 		replacement := NodeFromService(*svc)
 		replacement.Networks = append(replacement.Networks, networkName)
 
+		redactor, err := hm.core.resolveNodeSecrets(ctx, replacement)
+		if err != nil {
+			return secret.NewSafeError(fmt.Errorf("resolving restart secrets for %s: %w", rs.ID.Key(), err), redactor)
+		}
+
 		id, err := hm.core.controller.Create(ctx, replacement)
 		if err != nil {
-			lastErr = fmt.Errorf("create (attempt %d): %w", attempt, err)
+			lastErr = fmt.Errorf("create (attempt %d): %w", attempt, secret.NewSafeError(err, redactor))
 			log.Printf("health-monitor: %s %v", rs.ID.Key(), lastErr)
 			continue
 		}
 		replacement.Id = id
 
 		if err := hm.core.controller.Start(ctx, replacement); err != nil {
-			lastErr = fmt.Errorf("start (attempt %d): %w", attempt, err)
+			lastErr = fmt.Errorf("start (attempt %d): %w", attempt, secret.NewSafeError(err, redactor))
 			log.Printf("health-monitor: %s %v", rs.ID.Key(), lastErr)
 			_ = hm.core.controller.Remove(ctx, replacement)
 			continue
@@ -260,18 +283,35 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 		rs.SetProviderID(replacement.Id)
 		rs.Transition(model.ResStatusActive)
 
+		var persistErr error
+		if hm.core.resourceStore != nil {
+			persistErr = hm.core.persistResourceState()
+		}
 		if hm.persister != nil {
 			if err := hm.persister.PersistNodeState(rs.ID.Key(), rs.ProviderID, compute.Up); err != nil {
-				log.Printf("health-monitor: persist state for %s: %v", rs.ID.Key(), err)
+				persistErr = errors.Join(persistErr, err)
 			}
+		}
+		if persistErr != nil {
+			log.Printf("health-monitor: persist state for %s: %v", rs.ID.Key(), persistErr)
+			return persistErr
 		}
 
 		log.Printf("health-monitor: node %s restarted successfully (container %s)", rs.ID.Key(), replacement.Id)
-		return
+		return nil
 	}
 
 	log.Printf("health-monitor: node %s failed all %d restart attempts: %v", rs.ID.Key(), maxRetries, lastErr)
-	rs.Transition(model.ResStatusFailed)
+	if oldRemoveErr != nil {
+		lastErr = errors.Join(lastErr, fmt.Errorf("removing old container: %w", oldRemoveErr))
+	} else {
+		rs.SetProviderID("")
+	}
+	transitionResource(rs, model.ResStatusFailed)
+	if err := hm.core.persistResourceState(); err != nil {
+		return errors.Join(lastErr, err)
+	}
+	return lastErr
 }
 
 func (hm *HealthMonitor) findService(name string) *model.HService {

@@ -93,6 +93,7 @@ GitHub Issues are the source of truth for completion state. This index records s
 | HELIOS-267 | Fix Node tag mutation semantics | P2 | HELIOS-205 |
 | HELIOS-268 | Remove or repair the broken API container target | P2 | HELIOS-200 |
 | HELIOS-269 | Align CLI plan previews with apply planning | P0 | HELIOS-207, HELIOS-221 |
+| HELIOS-297 | Bound retained Consul desired-state revisions | P1 | HELIOS-220 |
 
 ---
 
@@ -408,13 +409,13 @@ Introduce the coordinator primitives through which mutation workflows submit ope
 
 ### Acceptance criteria
 
-- [ ] Accepted operations are persisted before provider mutation begins.
-- [ ] Per-cluster mutating operations are serialized through Raft, not only through a process-local mutex.
-- [ ] Duplicate submissions with the same idempotency key return the original operation; conflicting payloads fail.
-- [ ] Active-op fencing tokens are allocated and enforced without read-then-propose races.
-- [ ] Stale leaders cannot commit operation outcomes or provider changes under an older generation.
-- [ ] Terminal operations clear active ownership only with the matching operation and token.
-- [ ] Concurrent submission tests pass with `-race`.
+- [x] Accepted operations are persisted before provider mutation begins. (`OperationExecutor.ExecuteDurable` submits through `CmdSubmitOperation` before starting; tests assert provider calls observe the persisted accepted operation.)
+- [x] Per-cluster mutating operations are serialized through Raft, not only through a process-local mutex. (`submit_operation` installs active ownership inside the FSM apply path; concurrent different submissions get one owner and `ErrClusterBusy` for losers.)
+- [x] Duplicate submissions with the same idempotency key return the original operation; conflicting payloads fail. (Idempotency index checked in the same apply as persistence; `PayloadFingerprint` includes task intents.)
+- [x] Active-op fencing tokens are allocated and enforced without read-then-propose races. (Per-cluster generation allocated inside `submit_operation`/`acquire_operation`; task and operation writes require the exact active operation ID and token.)
+- [x] Stale leaders cannot commit operation outcomes or provider changes under an older generation. (Executor validates the lease before each provider action; FSM rejects stale outcome writes. HELIOS-213/256 still cover worker enforcement and observation of already-dispatched side effects.)
+- [x] Terminal operations clear active ownership only with the matching operation and token. (`complete_operation` applies terminal status and exact-match ownership release in one FSM apply.)
+- [x] Concurrent submission tests pass with `-race`. (Concurrent submission tests pass in the race-enabled CI job; local race execution in the Windows workspace remains unavailable because cgo/gcc is not installed.)
 
 ---
 
@@ -913,6 +914,29 @@ CLI `plan` uses the legacy graph diff that compares a small field subset, while 
 - [ ] Variable overrides and the selected manifest revision are identical between plan and apply.
 - [ ] Previewing does not mutate state or providers.
 - [ ] Tests compare CLI plan output with the actions executed by apply for representative changes.
+
+---
+
+## HELIOS-297: Bound retained Consul desired-state revisions
+
+**Priority:** P1  
+**Issue type:** Task
+**Type:** Persistence / Consul
+
+### Current gap
+
+Current desired-state revision pruning is unsafe and not operator-configurable: it deletes snapshots without CAS/transaction protection or active-revision checks, and cleanup after a successful apply uses a hardcoded retention of 10. HELIOS-220 (PR #66) is addressing the underlying persistence and pruning safety. This follow-up builds on those protections with an operational retention policy, validated configuration, observability, and lifecycle coverage rather than duplicating them. It complements HELIOS-264, which bounds Raft operation history rather than Consul desired-state revisions.
+
+### Acceptance criteria
+
+- [ ] A documented retention policy bounds desired-state revision snapshots with a safe default and an explicit, validated configuration contract replacing the hardcoded apply-time cleanup value.
+- [ ] Successful desired-state writes automatically apply retention without a separate manual cleanup step.
+- [ ] Retention policy identifies the current revision and any revision required by an in-flight operation, recovery, or rollback as protected from pruning.
+- [ ] Retention integrates with HELIOS-220's CAS/transaction-safe pruning so concurrent writers, pruners, and leader changes cannot leave the current pointer referencing deleted content.
+- [ ] Pruning remains idempotent and preserves bounded, actionable failure behavior without corrupting current state.
+- [ ] Cluster deletion removes or explicitly handles all retained revisions and their retention metadata.
+- [ ] Operational status or metrics expose retained revision count, configured retention, pruning activity, and pruning failures.
+- [ ] Tests cover retention boundaries, invalid configuration, automatic pruning, restart, concurrent writers/pruners, active/in-flight revision protection, and cluster deletion.
 
 # Phase 14 — Integrated observability
 

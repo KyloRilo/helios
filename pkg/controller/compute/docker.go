@@ -3,11 +3,16 @@ package compute
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -134,35 +139,327 @@ func (d DockerCtrl) removeNetwork(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
-	build := n.Context
+type imageBuilder interface {
+	ImageBuild(ctx context.Context, buildContext io.Reader, options apiClient.ImageBuildOptions) (apiClient.ImageBuildResult, error)
+}
+
+const (
+	imageSourceBuild = string(compute.ImageSourceBuild)
+	imageSourcePull  = string(compute.ImageSourcePull)
+)
+
+func validateNodeImageSource(n *compute.Node) error {
+	return compute.ValidateImageSource(n.Image, n.Context)
+}
+
+func imageSourceMode(n *compute.Node) (string, error) {
+	mode, err := compute.ImageSourceModeFor(n.Image, n.Context)
+	return string(mode), err
+}
+
+func buildImageOptions(n *compute.Node) apiClient.ImageBuildOptions {
+	buildArgs := make(map[string]*string, len(n.Context.Args))
+	for key, value := range n.Context.Args {
+		value := value
+		buildArgs[key] = &value
+	}
+	return apiClient.ImageBuildOptions{
+		Dockerfile: n.Context.File,
+		Tags:       []string{n.Image},
+		BuildArgs:  buildArgs,
+		Target:     n.Context.Target,
+		Remove:     true,
+	}
+}
+
+func buildImageWithClient(ctx context.Context, client imageBuilder, n *compute.Node, outputs ...io.Writer) error {
+	output := io.Discard
+	if len(outputs) > 0 && outputs[0] != nil {
+		output = outputs[0]
+	}
+	if n.Context == nil {
+		return fmt.Errorf("build image for %s: node has no build context", n.Name)
+	}
+	if err := validateNodeImageSource(n); err != nil {
+		return fmt.Errorf("build image for %s: %w", n.Name, err)
+	}
 	if n.Image == "" {
 		n.Image = "helios:local"
 	}
 
-	buildCtx, err := buildContextArchive(build.Path)
+	buildCtx, err := buildContextArchive(n.Context.Path)
 	if err != nil {
-		return err
+		return fmt.Errorf("build image for %s: creating build context: %w", n.Name, err)
 	}
 	defer buildCtx.Close()
 	defer os.Remove(buildCtx.Name())
 
-	resp, err := d.client.ImageBuild(ctx, buildCtx, apiClient.ImageBuildOptions{
-		Dockerfile: build.File,
-		Tags:       []string{n.Image},
-		Remove:     true,
-	})
-
+	resp, err := client.ImageBuild(ctx, buildCtx, buildImageOptions(n))
 	if err != nil {
-		return err
+		return fmt.Errorf("build image for %s: %w", n.Name, sanitizeImageBuildError(err, n.Context.Args))
 	}
 	defer resp.Body.Close()
 
-	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
-		return fmt.Errorf("reading build output: %w", err)
+	if _, err := io.Copy(output, resp.Body); err != nil {
+		return fmt.Errorf("build image for %s: reading build output: %w", n.Name, err)
 	}
 
 	return nil
+}
+
+func sanitizeImageBuildError(err error, buildArgs map[string]string) error {
+	if err == nil {
+		return nil
+	}
+
+	message := err.Error()
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		safeURL := sanitizeBuildURL(urlErr.URL, buildArgRedactionCandidates(buildArgs))
+		if safeURL != urlErr.URL {
+			message = strings.ReplaceAll(message, urlErr.URL, safeURL)
+		}
+	}
+
+	return &sanitizedBuildError{message: redactBuildErrorText(message, buildArgs)}
+}
+
+func sanitizeBuildURL(rawURL string, values []string) string {
+	rawURL = replaceRedactionValues(rawURL, values)
+	fragment := ""
+	if index := strings.IndexByte(rawURL, '#'); index >= 0 {
+		fragment = rawURL[index:]
+		rawURL = rawURL[:index]
+	}
+
+	queryStart := strings.IndexByte(rawURL, '?')
+	if queryStart < 0 {
+		return rawURL + fragment
+	}
+
+	query, trailing := splitRedactedBuildargsDiagnostic(rawURL[queryStart+1:])
+	parts := strings.Split(query, "&")
+	buildargsIndex := -1
+	for index, part := range parts {
+		key := part
+		if index := strings.IndexByte(key, '='); index >= 0 {
+			key = key[:index]
+		}
+		if strings.EqualFold(key, "buildargs") {
+			buildargsIndex = index
+			break
+		}
+	}
+	if buildargsIndex < 0 {
+		return rawURL + fragment
+	}
+
+	kept := append([]string{}, parts[:buildargsIndex]...)
+	if post := parts[buildargsIndex+1:]; len(post) > 0 {
+		key, _, found := strings.Cut(post[len(post)-1], "=")
+		if found && strings.EqualFold(key, "target") {
+			kept = append(kept, post[len(post)-1])
+		}
+	}
+
+	var safeURL bytes.Buffer
+	safeURL.WriteString(rawURL[:queryStart])
+	if len(kept) > 0 {
+		safeURL.WriteByte('?')
+		safeURL.WriteString(strings.Join(kept, "&"))
+	}
+	safeURL.WriteString(trailing)
+	return safeURL.String()
+}
+
+// splitRedactedBuildargsDiagnostic preserves wrapper text after an unquoted
+// URL only when the buildargs value has already been fully replaced. Otherwise
+// an ambiguous ": " could be part of an unredacted secret.
+func splitRedactedBuildargsDiagnostic(query string) (string, string) {
+	parts := strings.Split(query, "&")
+	for index, part := range parts {
+		key, value, found := strings.Cut(part, "=")
+		if !found || !strings.EqualFold(key, "buildargs") || !strings.HasPrefix(value, "[redacted]") {
+			continue
+		}
+		rest := value[len("[redacted]"):]
+		if !strings.HasPrefix(rest, ": ") {
+			continue
+		}
+
+		prefix := append([]string{}, parts[:index]...)
+		prefix = append(prefix, part[:len(part)-len(value)]+"[redacted]")
+		suffix := rest
+		if index+1 < len(parts) {
+			suffix += "&" + strings.Join(parts[index+1:], "&")
+		}
+		return strings.Join(prefix, "&"), suffix
+	}
+	return query, ""
+}
+
+func redactBuildErrorText(message string, buildArgs map[string]string) string {
+	values := buildArgRedactionCandidates(buildArgs)
+
+	// Replace complete secret values before looking for the daemon marker so a
+	// marker embedded in a secret cannot be mistaken for the real boundary.
+	message = replaceRedactionValues(message, values)
+
+	const daemonMarker = "error response from daemon:"
+	if index := indexASCIIFold(message, daemonMarker); index >= 0 {
+		prefix := redactBuildErrorSegment(message[:index], values)
+		body := redactDaemonErrorBody(message[index+len(daemonMarker):], values)
+		return prefix + message[index:index+len(daemonMarker)] + body
+	}
+
+	return redactBuildErrorSegment(message, values)
+}
+
+func replaceRedactionValues(message string, values []string) string {
+	for _, value := range values {
+		message = strings.ReplaceAll(message, value, "[redacted]")
+	}
+	return message
+}
+
+func redactBuildErrorSegment(message string, values []string) string {
+	message = replaceRedactionValues(message, values)
+	message = sanitizeURLsInText(message, values)
+	message = replaceRedactionValues(message, values)
+	if index := indexASCIIFold(message, "buildargs="); index >= 0 {
+		message = message[:index+len("buildargs=")] + "[redacted]"
+	}
+	return message
+}
+
+func redactDaemonErrorBody(body string, values []string) string {
+	body = replaceRedactionValues(body, values)
+	body = sanitizeURLsInText(body, values)
+	body = replaceRedactionValues(body, values)
+
+	if index := indexASCIIFold(body, "buildargs="); index >= 0 {
+		if prefix := body[:index]; !hasEncodedOrStructuredPayload(prefix) {
+			return prefix + "[redacted]"
+		}
+		return redactWholeDaemonBody(body)
+	}
+	if len(values) > 0 && hasEncodedOrStructuredPayload(body) {
+		return redactWholeDaemonBody(body)
+	}
+	return body
+}
+
+func redactWholeDaemonBody(body string) string {
+	if strings.TrimSpace(body) == "" {
+		return body
+	}
+	trimmed := strings.TrimLeft(body, " \t\r\n")
+	return body[:len(body)-len(trimmed)] + "[redacted]"
+}
+
+func hasEncodedOrStructuredPayload(value string) bool {
+	for index := 0; index < len(value); index++ {
+		switch value[index] {
+		case '{', '}', '[', ']', '\\', '"':
+			return true
+		case '%':
+			if index+2 < len(value) && isHexDigit(value[index+1]) && isHexDigit(value[index+2]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHexDigit(value byte) bool {
+	return value >= '0' && value <= '9' || value >= 'a' && value <= 'f' || value >= 'A' && value <= 'F'
+}
+
+func buildArgRedactionCandidates(buildArgs map[string]string) []string {
+	seen := make(map[string]bool)
+	var values []string
+	add := func(value string) {
+		if value == "" || seen[value] {
+			return
+		}
+		seen[value] = true
+		values = append(values, value)
+	}
+	for _, value := range buildArgs {
+		if value == "" {
+			continue
+		}
+		add(value)
+		add(url.QueryEscape(value))
+		add(url.PathEscape(value))
+		if encoded, err := json.Marshal(value); err == nil && len(encoded) >= 2 {
+			add(string(encoded[1 : len(encoded)-1]))
+		}
+	}
+	sort.Slice(values, func(i, j int) bool {
+		if len(values[i]) != len(values[j]) {
+			return len(values[i]) > len(values[j])
+		}
+		return values[i] < values[j]
+	})
+	return values
+}
+
+func sanitizeURLsInText(message string, values []string) string {
+	searchFrom := 0
+	for searchFrom < len(message) {
+		start := -1
+		for _, scheme := range []string{"https://", "http://"} {
+			index := strings.Index(message[searchFrom:], scheme)
+			if index >= 0 && (start < 0 || searchFrom+index < start) {
+				start = searchFrom + index
+			}
+		}
+		if start < 0 {
+			break
+		}
+
+		end := start
+		quote := byte(0)
+		if start > 0 && (message[start-1] == '"' || message[start-1] == '\'') {
+			quote = message[start-1]
+		}
+		for end < len(message) && message[end] != '\r' && message[end] != '\n' {
+			if quote != 0 && message[end] == quote {
+				break
+			}
+			end++
+		}
+		safeURL := sanitizeBuildURL(message[start:end], values)
+		message = message[:start] + safeURL + message[end:]
+		searchFrom = start + len(safeURL)
+	}
+	return message
+}
+
+func indexASCIIFold(message, needle string) int {
+	return strings.Index(asciiLower(message), asciiLower(needle))
+}
+
+func asciiLower(value string) string {
+	bytes := []byte(value)
+	for i, c := range bytes {
+		if c >= 'A' && c <= 'Z' {
+			bytes[i] = c + ('a' - 'A')
+		}
+	}
+	return string(bytes)
+}
+
+type sanitizedBuildError struct {
+	message string
+}
+
+func (e *sanitizedBuildError) Error() string { return e.message }
+func (e *sanitizedBuildError) Unwrap() error { return nil }
+
+func (d DockerCtrl) buildImage(ctx context.Context, n *compute.Node) error {
+	return buildImageWithClient(ctx, d.client, n)
 }
 
 func (d DockerCtrl) pullImage(ctx context.Context, n *compute.Node) error {
@@ -172,7 +469,7 @@ func (d DockerCtrl) pullImage(ctx context.Context, n *compute.Node) error {
 	}
 
 	if pullErr := image.Pull(ctx, n.Image, image.WithPullClient(d.client)); pullErr != nil {
-		return fmt.Errorf("Failed to pull Image => %s", pullErr)
+		return fmt.Errorf("pull image %s for %s: %w", n.Image, n.Name, pullErr)
 	}
 
 	return nil
@@ -202,19 +499,19 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 	var ctr *container.Container
 	var err error
 
-	switch {
-	case n.Image != "":
-		if err := d.pullImage(ctx, n); err != nil {
-			return "", err
-		}
-	case n.Context != nil:
+	mode, err := imageSourceMode(n)
+	if err != nil {
+		return "", fmt.Errorf("invalid image/build configuration for %s: %w", n.Name, err)
+	}
+	switch mode {
+	case imageSourceBuild:
 		if err := d.buildImage(ctx, n); err != nil {
 			return "", err
 		}
-	case n.Image != "" && n.Context != nil:
-		return "", fmt.Errorf("Node '%s' has both Image and Build Context specified. Please specify only one.", n.Name)
-	default:
-		return "", fmt.Errorf("Node '%s' must have either an Image or a Build Context specified.", n.Name)
+	case imageSourcePull:
+		if err := d.pullImage(ctx, n); err != nil {
+			return "", err
+		}
 	}
 
 	opts := []container.ContainerCustomizer{
@@ -255,18 +552,22 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 			}
 			binds = append(binds, abs+":"+dst)
 		}
-		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+		opts = append(opts, container.WithAdditionalHostConfigModifier(func(hc *dockerContainer.HostConfig) {
 			hc.Binds = append(hc.Binds, binds...)
 		}))
 	}
 
-	if n.Healthcheck != nil {
-		hc, err := buildHealthConfig(n.Healthcheck)
+	hc, err := dockerHealthcheck(n.AllHealthchecks())
+	if err != nil {
+		return "", fmt.Errorf("invalid healthcheck for %s: %w", n.Name, err)
+	}
+	if hc != nil {
+		healthConfig, err := buildHealthConfig(hc)
 		if err != nil {
 			return "", fmt.Errorf("invalid healthcheck for %s: %w", n.Name, err)
 		}
 		opts = append(opts, container.WithConfigModifier(func(cfg *dockerContainer.Config) {
-			cfg.Healthcheck = hc
+			cfg.Healthcheck = healthConfig
 		}))
 	}
 
@@ -309,7 +610,7 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 	}
 
 	if n.Restart != "" {
-		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+		opts = append(opts, container.WithAdditionalHostConfigModifier(func(hc *dockerContainer.HostConfig) {
 			hc.RestartPolicy = parseRestartPolicy(n.Restart)
 		}))
 	}
@@ -319,7 +620,7 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 		if err != nil {
 			return "", fmt.Errorf("invalid resources for %s: %w", n.Name, err)
 		}
-		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+		opts = append(opts, container.WithAdditionalHostConfigModifier(func(hc *dockerContainer.HostConfig) {
 			hc.Resources = res
 		}))
 	}
@@ -337,6 +638,10 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 	}
 
 	return ctr.ID(), nil
+}
+
+func dockerHealthcheck(healthchecks []compute.Healthcheck) (*compute.Healthcheck, error) {
+	return compute.RuntimeHealthcheck(healthchecks)
 }
 
 func buildHealthConfig(hc *compute.Healthcheck) (*dockerContainer.HealthConfig, error) {

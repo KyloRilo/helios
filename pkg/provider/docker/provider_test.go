@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
 	"testing"
 	"time"
 
@@ -222,6 +223,220 @@ func TestProviderTranslatePreservesServiceSpec(t *testing.T) {
 	}
 	if len(node.DependsOn) != 1 || node.DependsOn[0] != "db" {
 		t.Fatalf("dependencies not preserved: %#v", node.DependsOn)
+	}
+}
+
+func TestProviderTranslatePreservesAllHealthchecks(t *testing.T) {
+	provider, _ := NewWithController(newFakeController())
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "demo", Scope: "app", Name: "api"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Image: "nginx:alpine",
+			Healthchecks: []model.HealthcheckSpec{
+				{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s", Timeout: "2s"},
+				{
+					Name:        "cmd",
+					Test:        "curl -f localhost",
+					Interval:    "5s",
+					Timeout:     "1s",
+					Retries:     3,
+					StartPeriod: "2s",
+				},
+				{Name: "tcp", TCP: "localhost:9090", Interval: "15s", Timeout: "3s"},
+			},
+		},
+	}
+
+	translation, err := provider.Translate(resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := translation.Node
+	if len(node.Healthchecks) != 3 {
+		t.Fatalf("translated node lost healthchecks: %#v", node.Healthchecks)
+	}
+	for i, want := range resource.Service.Healthchecks {
+		if !reflect.DeepEqual(node.Healthchecks[i], want.ToCompute()) {
+			t.Fatalf("healthcheck %d = %#v, want %#v", i, node.Healthchecks[i], want.ToCompute())
+		}
+	}
+	if node.Healthcheck == nil || node.Healthcheck.Name != "cmd" {
+		t.Fatalf("legacy runtime healthcheck = %#v, want cmd", node.Healthcheck)
+	}
+}
+
+func TestProviderTranslateBuildAndHealthchecksAreIndependent(t *testing.T) {
+	provider, _ := NewWithController(newFakeController())
+	resource := model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "demo", Name: "api"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Build: &model.BuildSpec{
+				Context:    "./app",
+				Dockerfile: "Dockerfile.prod",
+				Args:       map[string]string{"TOKEN": "secret"},
+				Target:     "runtime",
+			},
+			Healthchecks: []model.HealthcheckSpec{
+				{Name: "cmd", Test: "curl -f localhost"},
+				{Name: "http", HTTP: "http://localhost:8080/health"},
+			},
+		},
+	}
+
+	translation, err := provider.Translate(resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := translation.Node
+	if node.Image != "" || node.Context == nil {
+		t.Fatalf("build translation must not set image or drop context: %#v", node)
+	}
+	if node.Context.Path != "./app" || node.Context.File != "Dockerfile.prod" ||
+		node.Context.Target != "runtime" || node.Context.Args["TOKEN"] != "secret" {
+		t.Fatalf("build options not preserved: %#v", node.Context)
+	}
+	if len(node.Healthchecks) != 2 || node.Healthcheck == nil || node.Healthcheck.Name != "cmd" {
+		t.Fatalf("healthchecks not preserved: %#v %#v", node.Healthchecks, node.Healthcheck)
+	}
+
+	resource.Service.Build.Args["TOKEN"] = "mutated"
+	if node.Context.Args["TOKEN"] != "secret" {
+		t.Fatal("build args must not alias the source resource")
+	}
+}
+
+func TestHealthcheckValidationAgreement(t *testing.T) {
+	cases := []struct {
+		name         string
+		healthchecks []model.Healthcheck
+		valid        bool
+	}{
+		{name: "test only", healthchecks: []model.Healthcheck{{Name: "cmd", Test: "true"}}, valid: true},
+		{name: "test plus consul", healthchecks: []model.Healthcheck{
+			{Name: "cmd", Test: "true"},
+			{Name: "http", HTTP: "http://localhost"},
+			{Name: "tcp", TCP: "localhost:9090"},
+		}, valid: true},
+		{name: "consul only", healthchecks: []model.Healthcheck{
+			{Name: "http", HTTP: "http://localhost"},
+			{Name: "tcp", TCP: "localhost:9090"},
+		}, valid: true},
+		{name: "two test", healthchecks: []model.Healthcheck{
+			{Name: "cmd-a", Test: "true"},
+			{Name: "cmd-b", Test: "false"},
+		}},
+		{name: "mixed type", healthchecks: []model.Healthcheck{{Name: "bad", Test: "true", HTTP: "http://localhost"}}},
+		{name: "no type", healthchecks: []model.Healthcheck{{Name: "empty"}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hservice := model.HService{Name: "api", Image: "nginx", Healthchecks: tc.healthchecks}
+			valid, _ := hservice.IsValid()
+			if valid != tc.valid {
+				t.Fatalf("HService.IsValid() = %v, want %v", valid, tc.valid)
+			}
+
+			provider, _ := NewWithController(newFakeController())
+			resource := model.NewDesiredState(model.HCluster{Name: "demo", Services: []model.HService{hservice}}).Resources[0]
+			resourceErr := provider.ValidateResource(resource)
+			if (resourceErr == nil) != tc.valid {
+				t.Fatalf("ValidateResource() error = %v, want valid %v", resourceErr, tc.valid)
+			}
+
+			node := model.NewDesiredState(model.HCluster{Name: "demo", Services: []model.HService{hservice}}).Resources[0].ToNode()
+			_, createErr := provider.Create(t.Context(), node)
+			if (createErr == nil) != tc.valid {
+				t.Fatalf("Create() error = %v, want valid %v", createErr, tc.valid)
+			}
+
+			_, runtimeErr := compute.RuntimeHealthcheck(model.HealthchecksToCompute(tc.healthchecks))
+			if (runtimeErr == nil) != tc.valid {
+				t.Fatalf("RuntimeHealthcheck() error = %v, want valid %v", runtimeErr, tc.valid)
+			}
+		})
+	}
+}
+
+func TestProviderCreateBuildValidateImageSource(t *testing.T) {
+	cases := []struct {
+		name  string
+		image string
+		build *compute.Context
+	}{
+		{name: "both", image: "nginx:alpine", build: &compute.Context{Path: ".", File: "Dockerfile"}},
+		{name: "neither"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeController()
+			provider, _ := NewWithController(fake)
+			node := compute.NewNode(compute.WithName("invalid"), compute.WithContext(tc.build))
+			node.Image = tc.image
+
+			if _, err := provider.Create(t.Context(), node); err == nil {
+				t.Fatal("expected direct Create to reject image/build combination")
+			}
+			if err := provider.Build(t.Context(), node); err == nil {
+				t.Fatal("expected direct Build to reject image/build combination")
+			}
+			if len(fake.created) != 0 || len(fake.built) != 0 {
+				t.Fatalf("invalid node reached controller: created=%d built=%d", len(fake.created), len(fake.built))
+			}
+		})
+	}
+
+	fake := newFakeController()
+	provider, _ := NewWithController(fake)
+	imageOnly := compute.NewNode(compute.WithName("image-only"), compute.WithImage("nginx:alpine"))
+	if _, err := provider.Create(t.Context(), imageOnly); err != nil {
+		t.Fatalf("image-only create: %v", err)
+	}
+	if len(fake.created) != 1 {
+		t.Fatalf("image-only create calls = %d, want 1", len(fake.created))
+	}
+
+	buildOnly := compute.NewNode(compute.WithName("build-only"), compute.WithContext(&compute.Context{Path: ".", File: "Dockerfile"}))
+	if err := provider.Build(t.Context(), buildOnly); err != nil {
+		t.Fatalf("build-only build: %v", err)
+	}
+	if len(fake.built) != 1 {
+		t.Fatalf("build-only build calls = %d, want 1", len(fake.built))
+	}
+
+	createFake := newFakeController()
+	createProvider, _ := NewWithController(createFake)
+	if _, err := createProvider.Create(t.Context(), buildOnly); err != nil {
+		t.Fatalf("build-only create: %v", err)
+	}
+	if len(createFake.created) != 1 {
+		t.Fatalf("build-only create calls = %d, want 1", len(createFake.created))
+	}
+}
+
+func TestProviderValidateResourceRejectsInvalidHealthchecks(t *testing.T) {
+	provider, _ := NewWithController(newFakeController())
+	resource := model.DesiredResource{
+		ID: model.ResourceID{Name: "api"},
+		Service: model.ServiceSpec{
+			Image: "nginx:alpine",
+			Healthchecks: []model.HealthcheckSpec{
+				{Name: "http", HTTP: "http://localhost:8080/health", Test: "curl localhost"},
+			},
+		},
+	}
+	if err := provider.ValidateResource(resource); err == nil {
+		t.Fatal("expected mixed healthcheck types to be rejected")
+	}
+
+	resource.Service.Healthchecks = []model.HealthcheckSpec{
+		{Name: "cmd-a", Test: "curl localhost"},
+		{Name: "cmd-b", Test: "wget localhost"},
+	}
+	if err := provider.ValidateResource(resource); err == nil {
+		t.Fatal("expected multiple test healthchecks to be rejected")
 	}
 }
 

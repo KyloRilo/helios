@@ -35,7 +35,7 @@ Raft provides leader election. All state — operations, desired, observed, reso
 Raft FSM owns authoritative coordination decisions: operation lifecycle, per-cluster serialization (active-op locks), fencing tokens, and idempotency. Consul KV owns resource state: desired state snapshots, observed state, node metadata, service registration.
 
 **Pros:**
-- Fencing tokens from Raft log index provide monotonic ordering that survives leader transitions
+- Fencing tokens from persisted per-cluster Raft FSM generations provide monotonic ordering that survives leader transitions
 - Operation acceptance is atomic through Raft consensus — no CAS races
 - Idempotency dedup is consistent across the cluster (all replicas see the same operations)
 - Observed/desired state stays in Consul where it benefits from KV features (prefix listing, watch, TTL)
@@ -67,7 +67,7 @@ Replace Raft election with Consul session-based leader election. All state in Co
 
 **Option 2: Raft for operations/coordination; Consul for resource/observed state.**
 
-This is the architecture already implemented. The analysis confirms it is the right choice.
+This is the selected architecture. The Raft FSM provides operation/coordination primitives; production workflow wiring is delivered incrementally (HELIOS-210 provides submit/acquire/fencing/complete primitives, with Core/reconciliation/recovery integration in HELIOS-255, 222, 212, and 256).
 
 ---
 
@@ -79,7 +79,7 @@ Leader election safety is provided by Raft's consensus protocol — only one lea
 
 Application state divides into two categories with different consistency requirements:
 
-1. **Coordination state** (operations, fencing, serialization) — requires linearizability. A stale leader must not accept new operations or complete in-progress ones after a new leader is elected. Raft's log index provides the fencing token that makes this safe.
+1. **Coordination state** (operations, fencing, serialization) — requires linearizability. A stale leader must not accept new operations or complete in-progress ones after a new leader is elected. A per-cluster generation counter persisted in the Raft FSM provides the fencing token that makes this safe. The counter is advanced inside the FSM apply path, not by reading the Raft log index before proposing.
 
 2. **Resource state** (desired, observed, resource lifecycle) — requires consistency but not linearizability. CAS with ModifyIndex is sufficient. A desired-state write that arrives slightly late is harmless — the reconciler will process it on the next pass. An observed-state write from a stale observation is timestamped and detected as stale.
 
@@ -93,7 +93,7 @@ Only these records require Raft consensus:
 | Operation status transitions | A new leader recovering must see the same operation states the old leader committed |
 | Task status updates | Partial completion must be visible to the recovering leader |
 | Active-op lock (per-cluster) | Serialization of mutating operations; must survive leader transitions |
-| Fencing token | Monotonically increasing; derived from Raft log index |
+| Fencing token | Monotonically increasing per cluster; allocated atomically inside the FSM apply path and preserved in snapshots |
 
 Everything else — desired state snapshots, observed state, resource state, node metadata, service registration, bootstrap coordination — lives safely in Consul KV with CAS concurrency control.
 
@@ -111,7 +111,7 @@ Consul KV's features match resource-state requirements:
 
 **Leader crash during operation:**
 - Raft FSM contains the operation record with current task states. New leader reads FSM, sees non-terminal operation, can resume via `OperationExecutor.ResumeOperation()`.
-- Fencing token prevents the crashed leader from completing stale writes if it restarts as a follower.
+- Fencing token prevents the crashed leader from completing stale writes if it restarts as a follower. New leadership acquisition/resume and worker-side enforcement are separate follow-on work (HELIOS-212/213/256).
 
 **Consul unavailability:**
 - Leader can still accept operations (Raft is independent). Desired-state persistence to Consul fails, but the operation proceeds.
@@ -121,7 +121,7 @@ Consul KV's features match resource-state requirements:
 **Network partition:**
 - Raft minority cannot accept operations. Raft majority elects a new leader.
 - Consul follows its own partition behavior (documented in consul-kv-guarantees.md).
-- Fencing tokens prevent stale-leader writes on reunion.
+- Fencing tokens prevent stale-leader outcome writes on reunion. They cannot roll back a provider side effect already dispatched before the old leader observed the partition; recovery must observe and reconcile that work.
 
 ### Why not expand Raft further
 

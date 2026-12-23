@@ -6,10 +6,12 @@ import (
 	"hash/fnv"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 // ActionResult captures the outcome of executing a single plan action.
@@ -19,6 +21,7 @@ type ActionResult struct {
 	ProviderID   string  `json:"provider_id,omitempty"`
 	Success      bool    `json:"success"`
 	Error        string  `json:"error,omitempty"`
+	FencingError bool    `json:"fencing_error,omitempty"`
 }
 
 // ExecutionResult holds the aggregate outcome of executing a plan.
@@ -59,18 +62,86 @@ func WithConcurrency(n int) ExecutorOption {
 	}
 }
 
+// WithSecretResolver installs the execution-boundary resolver used for
+// vault: references in env and build-arg maps.
+func WithSecretResolver(resolver secret.Resolver) ExecutorOption {
+	return func(e *PlanExecutor) {
+		e.secretResolver = resolver
+	}
+}
+
+// SetSecretResolver updates the execution-boundary resolver.
+func (e *PlanExecutor) SetSecretResolver(resolver secret.Resolver) {
+	e.secretResolver = resolver
+}
+
+// SecretResolver returns the configured execution-boundary resolver.
+func (e *PlanExecutor) SecretResolver() secret.Resolver {
+	return e.secretResolver
+}
+
+// WithSecretRedactor seeds per-execution redaction with exact sensitive values.
+func WithSecretRedactor(values ...string) ExecutorOption {
+	return func(e *PlanExecutor) {
+		e.secretValues = append(e.secretValues, values...)
+	}
+}
+
 // PlanExecutor executes an InfraPlan through the ResourceController,
 // respecting dependency ordering and updating ClusterResourceState as
 // operations complete.
 type PlanExecutor struct {
-	controller  *ResourceController
-	concurrency int
+	controller     *ResourceController
+	concurrency    int
+	secretResolver secret.Resolver
+	secretValues   []string
 }
 
 type operationContext struct {
-	id       string
-	opType   model.OpType
-	revision string
+	id              string
+	opType          model.OpType
+	revision        string
+	lease           *OperationLease
+	coordinator     OperationCoordinator
+	fencingRejected atomic.Bool
+	redactor        *secret.Redactor
+
+	persistResult func(ActionResult) error
+	persistMu     sync.Mutex
+	persistErr    error
+	persisted     map[string]bool
+}
+
+func (c *operationContext) persist(ar ActionResult) error {
+	if c == nil || c.persistResult == nil || ar.FencingError {
+		return nil
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	if c.persistErr != nil {
+		return c.persistErr
+	}
+	if c.persisted != nil && c.persisted[ar.ResourceName] {
+		return nil
+	}
+	if err := c.persistResult(ar); err != nil {
+		c.persistErr = err
+		return err
+	}
+	if c.persisted == nil {
+		c.persisted = make(map[string]bool)
+	}
+	c.persisted[ar.ResourceName] = true
+	return nil
+}
+
+func (c *operationContext) persistenceFailed() error {
+	if c == nil {
+		return nil
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	return c.persistErr
 }
 
 const stateLockStripes = 64
@@ -169,6 +240,13 @@ func (e *PlanExecutor) execute(
 	opCtx *operationContext,
 ) *ExecutionResult {
 	result := &ExecutionResult{ClusterName: plan.ClusterName}
+	if opCtx == nil {
+		opCtx = &operationContext{}
+	}
+	if opCtx.redactor == nil {
+		opCtx.redactor = e.redactorForPlan(plan)
+	}
+	redactor := opCtx.redactor
 
 	levels := e.buildLevels(plan)
 	failed := make(map[string]bool)
@@ -186,6 +264,12 @@ func (e *PlanExecutor) execute(
 	for _, level := range levels {
 		if ctx.Err() != nil {
 			result.Interrupted = true
+			break
+		}
+		if opCtx != nil && opCtx.fencingRejected.Load() {
+			break
+		}
+		if err := opCtx.persistenceFailed(); err != nil {
 			break
 		}
 
@@ -237,32 +321,95 @@ func (e *PlanExecutor) execute(
 		}
 	}
 
+	for i := range result.Results {
+		result.Results[i].Error = redactor.Redact(result.Results[i].Error)
+		result.Results[i].ProviderID = redactor.Redact(result.Results[i].ProviderID)
+	}
+
 	return result
 }
 
-func (e *PlanExecutor) buildLevels(plan *InfraPlan) [][]InfraAction {
-	var creates, deletes []*InfraAction
-	for i := range plan.Actions {
-		a := &plan.Actions[i]
-		switch a.Op {
-		case InfraOpNoop, InfraOpUnknown:
+func (e *PlanExecutor) redactorForPlan(plan *InfraPlan) *secret.Redactor {
+	redactor := secret.NewRedactor(e.secretValues...)
+	if plan == nil {
+		return redactor
+	}
+	for _, action := range plan.Actions {
+		if action.Desired == nil {
 			continue
-		case InfraOpDelete:
-			deletes = append(deletes, a)
-		default:
-			creates = append(creates, a)
+		}
+		collectSensitiveValues(redactor, action.Desired.Service.Environment)
+		if action.Desired.Service.Build != nil {
+			collectSensitiveValues(redactor, action.Desired.Service.Build.Args)
+		}
+		if action.Desired.Properties != nil {
+			collectPropertyValues(redactor, action.Desired.Properties)
 		}
 	}
+	return redactor
+}
 
-	var levels [][]InfraAction
+func collectSensitiveValues(redactor *secret.Redactor, values map[string]string) {
+	for key, value := range values {
+		if value == "" || !secret.IsSensitiveKey(key) || secret.IsVaultReference(value) {
+			continue
+		}
+		redactor.Add(value)
+	}
+}
 
-	// Forward dependency order for create/update/replace
-	levels = append(levels, actionLevels(creates, false)...)
+func collectPropertyValues(redactor *secret.Redactor, values map[string]any) {
+	for key, value := range values {
+		collectPropertyValue(redactor, key, value)
+	}
+}
 
-	// Reverse dependency order for deletes — dependents removed before deps
-	levels = append(levels, actionLevels(deletes, true)...)
+func collectPropertyValue(redactor *secret.Redactor, key string, value any) {
+	sensitive := secret.IsSensitiveKey(key)
+	nestedKey := func(child string) string {
+		if sensitive {
+			return key
+		}
+		return child
+	}
+	switch typed := value.(type) {
+	case string:
+		if sensitive {
+			redactor.Add(typed)
+		}
+	case map[string]string:
+		for child, item := range typed {
+			collectPropertyValue(redactor, nestedKey(child), item)
+		}
+	case map[string][]string:
+		for child, items := range typed {
+			collectPropertyValue(redactor, nestedKey(child), items)
+		}
+	case map[string]map[string]string:
+		for child, items := range typed {
+			collectPropertyValue(redactor, nestedKey(child), items)
+		}
+	case map[string]any:
+		for child, item := range typed {
+			collectPropertyValue(redactor, nestedKey(child), item)
+		}
+	case []map[string]any:
+		for _, item := range typed {
+			collectPropertyValue(redactor, key, item)
+		}
+	case []any:
+		for _, item := range typed {
+			collectPropertyValue(redactor, key, item)
+		}
+	case []string:
+		for _, item := range typed {
+			collectPropertyValue(redactor, key, item)
+		}
+	}
+}
 
-	return levels
+func (e *PlanExecutor) buildLevels(plan *InfraPlan) [][]InfraAction {
+	return plan.ExecutionLevels()
 }
 
 // actionLevels groups actions into topological levels using model/graph.Graph.
@@ -372,37 +519,147 @@ func (e *PlanExecutor) executeAction(
 		Op:           action.Op,
 	}
 
+	if opCtx != nil && opCtx.coordinator != nil {
+		if opCtx.fencingRejected.Load() {
+			ar.Error = ErrStaleFencingToken.Error()
+			ar.FencingError = true
+			return ar
+		}
+		if opCtx.lease == nil {
+			ar.Error = ErrInvalidOperationLease.Error()
+			ar.FencingError = true
+			return ar
+		}
+		if err := opCtx.coordinator.Validate(ctx, *opCtx.lease); err != nil {
+			ar.Error = err.Error()
+			ar.FencingError = true
+			opCtx.fencingRejected.Store(true)
+			return ar
+		}
+	}
+
 	// Serialize lifecycle operations for this resource only. Provider calls
 	// run outside the cluster-state lock so independent resources can execute
 	// concurrently up to the configured level concurrency.
 	releaseResource := acquireResourceLock(clusterState, action.ResourceName)
 	defer releaseResource()
 
+	redactor := opCtx.redactor
+
 	var node *compute.Node
 	var err error
 	withStateLock(clusterState, func() {
 		rs := resourceByName(clusterState, action.ResourceName)
+		if rs != nil {
+			rs.SetSecretRedactor(redactor)
+		}
 		node, err = e.nodeForAction(action, rs, clusterState, outputs)
 	})
 	if err != nil {
-		ar.Error = err.Error()
+		ar.Error = redactor.Redact(err.Error())
 		return ar
+	}
+
+	if action.Op == InfraOpCreate || action.Op == InfraOpUpdate || action.Op == InfraOpReplace {
+		if err := e.resolveNodeSecrets(ctx, node, redactor); err != nil {
+			ar.Error = redactor.Redact(err.Error())
+			return ar
+		}
 	}
 
 	switch action.Op {
 	case InfraOpCreate:
-		return e.executeCreate(ctx, action, clusterState, opCtx, node)
+		ar = e.executeCreate(ctx, action, clusterState, opCtx, node)
 	case InfraOpUpdate:
-		return e.executeUpdate(ctx, action, clusterState, opCtx, node)
+		ar = e.executeUpdate(ctx, action, clusterState, opCtx, node)
 	case InfraOpReplace:
-		return e.executeReplace(ctx, action, clusterState, opCtx, node)
+		ar = e.executeReplace(ctx, action, clusterState, opCtx, node)
 	case InfraOpDelete:
-		return e.executeDelete(ctx, action, clusterState, opCtx, node)
+		ar = e.executeDelete(ctx, action, clusterState, opCtx, node)
 	case InfraOpNoop, InfraOpUnknown:
 		ar.Success = true
 	}
 
+	return persistActionResult(opCtx, ar)
+}
+
+func persistActionResult(opCtx *operationContext, ar ActionResult) ActionResult {
+	if opCtx == nil {
+		return ar
+	}
+	if err := opCtx.persist(ar); err != nil {
+		ar.Success = false
+		ar.Error = err.Error()
+		return ar
+	}
 	return ar
+}
+
+func (e *PlanExecutor) resolveNodeSecrets(ctx context.Context, node *compute.Node, redactor *secret.Redactor) error {
+	return ResolveNodeSecrets(ctx, e.secretResolver, node, redactor)
+}
+
+// ResolveNodeSecrets resolves vault references and rejects literal sensitive
+// env/build-arg values on a provider-bound node. It copies the node's secret
+// maps before resolving so callers' service/plan state is never mutated.
+func ResolveNodeSecrets(ctx context.Context, resolver secret.Resolver, node *compute.Node, redactor *secret.Redactor) error {
+	if node == nil {
+		return nil
+	}
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	node.Env = cloneSecretMap(node.Env)
+	if node.Context != nil {
+		nodeContext := *node.Context
+		nodeContext.Args = cloneSecretMap(node.Context.Args)
+		node.Context = &nodeContext
+	}
+	if err := resolveSecretMap(ctx, resolver, "environment", node.Env, redactor); err != nil {
+		return err
+	}
+	if node.Context != nil {
+		if err := resolveSecretMap(ctx, resolver, "build arg", node.Context.Args, redactor); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cloneSecretMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]string, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out
+}
+
+func resolveSecretMap(ctx context.Context, resolver secret.Resolver, kind string, values map[string]string, redactor *secret.Redactor) error {
+	for key, value := range values {
+		if secret.IsVaultReference(value) {
+			if resolver == nil {
+				return fmt.Errorf("resolving %s key %q: no secret resolver configured", kind, key)
+			}
+			ref, _ := secret.ParseVaultReference(value)
+			resolved, err := resolver.Resolve(ctx, ref)
+			if err != nil {
+				return fmt.Errorf("resolving %s key %q: %w", kind, key, err)
+			}
+			if resolved == "" {
+				return fmt.Errorf("resolving %s key %q: resolver returned an empty value", kind, key)
+			}
+			redactor.Add(resolved)
+			values[key] = resolved
+			continue
+		}
+		if secret.IsSensitiveKey(key) && value != "" {
+			return fmt.Errorf("resolving %s key %q: literal sensitive values are not executable", kind, key)
+		}
+	}
+	return nil
 }
 
 func (e *PlanExecutor) executeCreate(
@@ -755,26 +1012,7 @@ func mergeDesiredService(node *compute.Node, resource model.DesiredResource) {
 	node.Expose = svc.Expose
 	node.Networks = svc.Networks
 	if len(svc.Healthchecks) > 0 {
-		hc := svc.Healthchecks[0]
-		node.Healthcheck = &compute.Healthcheck{
-			Name:                   hc.Name,
-			Test:                   hc.Test,
-			HTTP:                   hc.HTTP,
-			Method:                 hc.Method,
-			TCP:                    hc.TCP,
-			UDP:                    hc.UDP,
-			GRPC:                   hc.GRPC,
-			Args:                   hc.Args,
-			Interval:               hc.Interval,
-			Timeout:                hc.Timeout,
-			Retries:                hc.Retries,
-			StartPeriod:            hc.StartPeriod,
-			TLSSkipVerify:          hc.TLSSkipVerify,
-			GRPCUseTLS:             hc.GRPCUseTLS,
-			SuccessBeforePassing:   hc.SuccessBeforePassing,
-			FailuresBeforeCritical: hc.FailuresBeforeCritical,
-			DeregisterAfter:        hc.DeregisterAfter,
-		}
+		node.SetHealthchecks(model.HealthcheckSpecsToCompute(svc.Healthchecks))
 	}
 	if svc.Resources != nil {
 		node.Resources = &compute.Resources{

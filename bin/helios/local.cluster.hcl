@@ -17,7 +17,7 @@ cluster "test-cluster" {
     service "core" {
         build {
             context = "."
-            dockerfile = "build/docker/leader.Dockerfile"
+            dockerfile = "bin/docker/leader.Dockerfile"
         }
         
         ports = { "6331":"6330" }
@@ -28,21 +28,11 @@ cluster "test-cluster" {
     service "worker" {
         build {
             context = "."
-            dockerfile = "build/docker/worker.Dockerfile"
+            dockerfile = "bin/docker/worker.Dockerfile"
         }
         
         environment = { "CONSUL_HTTP_ADDR":"localhost:8500"}
         depends_on = [ "consul" , "core" ]
     }
 
-    service "api" {
-        build {
-            context = "."
-            dockerfile = "build/docker/api.Dockerfile"
-        }
-        
-        ports = { "8080":"8080" }
-        environment = { "CONSUL_HTTP_ADDR":"localhost:8500" }
-        depends_on = [ "consul", "core" ]
-    }
 }

@@ -2,12 +2,15 @@ package core
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/controller/consul"
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -22,6 +25,10 @@ type testProvider struct {
 	networkCreated map[string]bool
 	waitExitCode   int64
 	waitErr        error
+	createErr      error
+	removeErr      error
+	removeNetErr   error
+	removeCalls    int
 }
 
 func newTestProvider() *testProvider {
@@ -31,12 +38,30 @@ func newTestProvider() *testProvider {
 	}
 }
 
+func (tp *testProvider) Create(ctx context.Context, node *compute.Node) (string, error) {
+	if tp.createErr != nil {
+		return "", tp.createErr
+	}
+	return tp.FakeProvider.Create(ctx, node)
+}
+
+func (tp *testProvider) Remove(ctx context.Context, node *compute.Node) error {
+	tp.removeCalls++
+	if tp.removeErr != nil {
+		return tp.removeErr
+	}
+	return tp.FakeProvider.Remove(ctx, node)
+}
+
 func (tp *testProvider) CreateNetwork(_ context.Context, name string) error {
 	tp.networkCreated[name] = true
 	return nil
 }
 
 func (tp *testProvider) RemoveNetwork(_ context.Context, name string) error {
+	if tp.removeNetErr != nil {
+		return tp.removeNetErr
+	}
 	delete(tp.networkCreated, name)
 	return nil
 }
@@ -193,6 +218,34 @@ func TestTeardownClusterRemoveFails(t *testing.T) {
 	err := svc.TeardownCluster(t.Context())
 	if err == nil {
 		t.Error("expected error but got nil")
+	}
+}
+
+func TestCoreTeardownDestroyFailurePreservesDurableStateForRetry(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	tp.AddResource(&infra.FakeResource{Name: "api", RemoveErr: errors.New("remove failed")})
+	store.deletedDesired = nil
+	store.deletedResource = nil
+
+	err := svc.TeardownCluster(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "remove failed") {
+		t.Fatalf("expected destroy failure, got %v", err)
+	}
+	if len(store.deletedResource) != 0 || len(store.deletedDesired) != 0 {
+		t.Fatalf("durable state deleted after failed destroy: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
+	}
+
+	tp.AddResource(&infra.FakeResource{Name: "api"})
+	if err := svc.TeardownCluster(context.Background()); err != nil {
+		t.Fatalf("TeardownCluster retry: %v", err)
+	}
+	if len(store.deletedResource) != 1 || len(store.deletedDesired) != 1 {
+		t.Fatalf("retry did not clean durable state: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
 	}
 }
 
@@ -693,5 +746,478 @@ func TestNewCoreService_ConfiguresReconcilerExpanders(t *testing.T) {
 	}
 	if len(result.Plan.Actions) == 0 {
 		t.Fatal("expected expanded plan actions")
+	}
+}
+
+type retentionCall struct {
+	Cluster   string
+	Keep      int
+	Protected []string
+}
+
+type recordingStateStore struct {
+	desired          []*model.DesiredState
+	resources        []*model.ClusterResourceState
+	deletedDesired   []string
+	deletedResource  []string
+	deletedConfig    []string
+	config           *model.LeaderConfigSnapshot
+	retentionCalls   []retentionCall
+	desiredErr       error
+	resourceErr      error
+	deleteErr        error
+	retentionErr     error
+	retentionDeleted int
+	revisions        []string
+	listErr          error
+	onSaveDesired    func()
+}
+
+func (s *recordingStateStore) SaveDesiredState(state *model.DesiredState) error {
+	if s.desiredErr != nil {
+		return s.desiredErr
+	}
+	if s.onSaveDesired != nil {
+		s.onSaveDesired()
+	}
+	clone := *state
+	clone.Resources = append([]model.DesiredResource(nil), state.Resources...)
+	s.desired = append(s.desired, &clone)
+	return nil
+}
+
+func (s *recordingStateStore) LoadDesiredState(string) (*model.DesiredState, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (s *recordingStateStore) LoadDesiredStateByRevision(string, string) (*model.DesiredState, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (s *recordingStateStore) ListDesiredStateRevisions(string) ([]string, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	if s.revisions == nil {
+		return nil, errors.New("not implemented")
+	}
+	return append([]string(nil), s.revisions...), nil
+}
+
+func (s *recordingStateStore) PruneDesiredStateRevisions(string, int) (int, error) {
+	return 0, nil
+}
+
+func (s *recordingStateStore) PruneDesiredStateRevisionsWithPolicy(cluster string, policy model.DesiredStateRetentionPolicy, protected []string) (int, error) {
+	s.retentionCalls = append(s.retentionCalls, retentionCall{
+		Cluster:   cluster,
+		Keep:      policy.Keep,
+		Protected: append([]string(nil), protected...),
+	})
+	if s.retentionErr != nil {
+		return s.retentionDeleted, s.retentionErr
+	}
+	return s.retentionDeleted, nil
+}
+
+func (s *recordingStateStore) DeleteDesiredState(clusterName string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deletedDesired = append(s.deletedDesired, clusterName)
+	return nil
+}
+
+func (s *recordingStateStore) SaveResourceState(state *model.ClusterResourceState) error {
+	if s.resourceErr != nil {
+		return s.resourceErr
+	}
+	clone := *state
+	clone.Resources = append([]model.ResourceState(nil), state.Resources...)
+	s.resources = append(s.resources, &clone)
+	return nil
+}
+
+func (s *recordingStateStore) LoadResourceState(string) (*model.ClusterResourceState, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (s *recordingStateStore) SaveSingleResourceState(string, *model.ResourceState) error {
+	return nil
+}
+
+func (s *recordingStateStore) DeleteResourceState(clusterName string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deletedResource = append(s.deletedResource, clusterName)
+	return nil
+}
+
+func (s *recordingStateStore) SaveLeaderConfigSnapshot(config *model.LeaderConfigSnapshot) error {
+	if s.resourceErr != nil {
+		return s.resourceErr
+	}
+	s.config = config
+	return nil
+}
+
+func (s *recordingStateStore) LoadLeaderConfigSnapshot(string) (*model.LeaderConfigSnapshot, error) {
+	if s.config == nil {
+		return nil, &consul.KeyNotFoundError{Key: "config"}
+	}
+	return s.config, nil
+}
+
+func (s *recordingStateStore) DeleteLeaderConfigSnapshot(clusterName string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deletedConfig = append(s.deletedConfig, clusterName)
+	return nil
+}
+
+func clusterWithStore(tp *testProvider, store *recordingStateStore) CoreService {
+	return NewCoreService(context.Background(), CoreArgs{
+		Conf:       genClusterConfig(),
+		Registry:   buildRegistry(tp),
+		StateStore: store,
+	})
+}
+
+func TestCoreCreatePersistsDesiredAndResourceState(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	if len(store.desired) == 0 {
+		t.Fatal("expected desired state to be saved")
+	}
+	if len(store.resources) == 0 {
+		t.Fatal("expected resource state to be saved")
+	}
+	latest := store.resources[len(store.resources)-1]
+	if len(latest.Resources) != 2 {
+		t.Fatalf("saved %d resources, want 2", len(latest.Resources))
+	}
+	for _, rs := range latest.Resources {
+		if rs.ProviderID == "" {
+			t.Errorf("resource %s has no provider ID in persisted state", rs.ID)
+		}
+	}
+}
+
+func TestCoreApplyPersistsResourceState(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	store.resources = nil
+
+	desired := desiredFromCluster(&model.HCluster{
+		Name: "test-cluster",
+		Services: []model.HService{
+			{Name: "db", Image: "postgres"},
+			{Name: "api", Image: "myapp:latest", DependsOn: []string{"db"}},
+			{Name: "web", Image: "nginx", DependsOn: []string{"api"}},
+		},
+	})
+	store.onSaveDesired = func() {
+		if tp.Generation("web") != 0 {
+			t.Error("desired state was saved after provider creation began")
+		}
+	}
+	plan, err := svc.PlanUpdate(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyPlan(context.Background(), plan, desired); err != nil {
+		t.Fatalf("ApplyPlan: %v", err)
+	}
+
+	if len(store.resources) == 0 {
+		t.Fatal("expected resource state to be saved after apply")
+	}
+	latest := store.resources[len(store.resources)-1]
+	if latest.ResourceByName("web") == nil || latest.ResourceByName("web").ProviderID == "" {
+		t.Fatalf("web resource not persisted with provider ID: %#v", latest.Resources)
+	}
+	if len(store.desired) < 2 {
+		t.Fatal("expected apply to persist the desired snapshot")
+	}
+	if got := store.desired[len(store.desired)-1].Revision; got != desired.Revision {
+		t.Fatalf("persisted desired revision = %q, want %q", got, desired.Revision)
+	}
+}
+
+func TestCoreApplyPersistFailurePreventsExecution(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	store.desiredErr = errors.New("consul unavailable")
+
+	desired := desiredFromCluster(&model.HCluster{
+		Name: "test-cluster",
+		Services: []model.HService{
+			{Name: "db", Image: "postgres"},
+			{Name: "api", Image: "myapp:latest", DependsOn: []string{"db"}},
+			{Name: "web", Image: "nginx", DependsOn: []string{"api"}},
+		},
+	})
+	plan, err := svc.PlanUpdate(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = svc.ApplyPlan(context.Background(), plan, desired)
+	if err == nil || !strings.Contains(err.Error(), "consul unavailable") {
+		t.Fatalf("expected desired-state persistence error, got %v", err)
+	}
+	if got := tp.Generation("web"); got != 0 {
+		t.Fatalf("provider created web after desired-state persistence failed: generation %d", got)
+	}
+}
+
+func TestCoreCreateFailureStillPersistsState(t *testing.T) {
+	tp := newTestProvider()
+	tp.AddResource(&infra.FakeResource{Name: "db", CreateErr: fmt.Errorf("create failed")})
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+
+	if err := svc.CreateCluster(context.Background()); err == nil {
+		t.Fatal("expected create failure")
+	}
+	if len(store.resources) == 0 {
+		t.Fatal("expected failed create to persist resource state")
+	}
+	latest := store.resources[len(store.resources)-1]
+	if latest.ResourceByName("db") == nil {
+		t.Fatal("failed resource missing from persisted state")
+	}
+}
+
+func TestCoreStateStoreErrorsPropagate(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{resourceErr: errors.New("consul unavailable")}
+	svc := clusterWithStore(tp, store)
+
+	err := svc.CreateCluster(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "consul unavailable") {
+		t.Fatalf("expected state-store error to propagate, got %v", err)
+	}
+}
+
+func TestCoreTeardownPersistsAndDeletesDurableState(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	store.resources = nil
+
+	if err := svc.TeardownCluster(context.Background()); err != nil {
+		t.Fatalf("TeardownCluster: %v", err)
+	}
+	if len(store.resources) == 0 {
+		t.Fatal("expected teardown to persist final resource state")
+	}
+	if len(store.deletedResource) != 1 || store.deletedResource[0] != "test-cluster" {
+		t.Fatalf("deleted resource states = %v", store.deletedResource)
+	}
+	if len(store.deletedDesired) != 1 || store.deletedDesired[0] != "test-cluster" {
+		t.Fatalf("deleted desired states = %v", store.deletedDesired)
+	}
+	if len(store.deletedConfig) != 1 || store.deletedConfig[0] != "test-cluster" {
+		t.Fatalf("deleted leader config states = %v", store.deletedConfig)
+	}
+}
+
+func TestCoreTeardownNoOpStillDeletesDurableState(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+
+	state := &model.ClusterResourceState{
+		ClusterID:   "test-cluster",
+		ClusterName: "test-cluster",
+		Resources: []model.ResourceState{
+			{
+				ID:       model.ResourceID{Cluster: "test-cluster", Name: "api"},
+				Provider: "docker",
+				Status:   model.ResStatusDestroyed,
+				Managed:  true,
+			},
+		},
+	}
+	svc.SetResourceState(state)
+	store.resources = nil
+	store.deletedDesired = nil
+	store.deletedResource = nil
+
+	if err := svc.TeardownCluster(context.Background()); err != nil {
+		t.Fatalf("TeardownCluster with no-op plan: %v", err)
+	}
+	if len(store.resources) != 0 {
+		t.Fatalf("no-op teardown persisted resource state: %d", len(store.resources))
+	}
+	if len(store.deletedResource) != 1 || store.deletedResource[0] != "test-cluster" {
+		t.Fatalf("deleted resource states = %v", store.deletedResource)
+	}
+	if len(store.deletedDesired) != 1 || store.deletedDesired[0] != "test-cluster" {
+		t.Fatalf("deleted desired states = %v", store.deletedDesired)
+	}
+}
+
+func TestCoreTeardownRemovesNetworkWhenStatePersistenceFails(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	store.resourceErr = errors.New("consul unavailable")
+
+	err := svc.TeardownCluster(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "consul unavailable") {
+		t.Fatalf("expected state persistence failure, got %v", err)
+	}
+	if tp.networkCreated["helios-test-cluster"] {
+		t.Fatal("cluster network was not removed after teardown persistence failure")
+	}
+}
+
+func TestCoreTeardownNetworkFailurePreservesDurableStateForRetry(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	tp.removeNetErr = errors.New("network still in use")
+	store.deletedDesired = nil
+	store.deletedResource = nil
+
+	err := svc.TeardownCluster(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "network still in use") {
+		t.Fatalf("expected network removal failure, got %v", err)
+	}
+	if len(store.deletedResource) != 0 || len(store.deletedDesired) != 0 {
+		t.Fatalf("durable state deleted after failed cleanup: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
+	}
+
+	tp.removeNetErr = nil
+	if err := svc.TeardownCluster(context.Background()); err != nil {
+		t.Fatalf("TeardownCluster retry: %v", err)
+	}
+	if len(store.deletedResource) != 1 || len(store.deletedDesired) != 1 {
+		t.Fatalf("retry did not clean durable state: resource=%v desired=%v", store.deletedResource, store.deletedDesired)
+	}
+}
+
+func TestHealthMonitorPersistsCompleteResourceState(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	for i := range svc.conf.Services {
+		svc.conf.Services[i].Restart = "always"
+	}
+	svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"api": true}})
+	store.resources = nil
+
+	hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+	if err := hm.check(context.Background()); err != nil {
+		t.Fatalf("health check: %v", err)
+	}
+	if len(store.resources) == 0 {
+		t.Fatal("expected health recovery to persist resource state")
+	}
+	latest := store.resources[len(store.resources)-1]
+	api := latest.ResourceByName("api")
+	if api == nil || api.ProviderID == "" {
+		t.Fatalf("api missing from persisted recovery state: %#v", latest.Resources)
+	}
+}
+
+func TestHealthMonitorFailedRecoveryPersistsFailedStatus(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	for i := range svc.conf.Services {
+		svc.conf.Services[i].Restart = "always"
+	}
+	svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"api": true}})
+	tp.createErr = errors.New("create failed")
+	store.resources = nil
+
+	hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+	if err := hm.check(context.Background()); err == nil {
+		t.Fatal("expected health recovery to fail")
+	}
+
+	if len(store.resources) == 0 {
+		t.Fatal("expected failed recovery to persist resource state")
+	}
+	latest := store.resources[len(store.resources)-1]
+	api := latest.ResourceByName("api")
+	if api == nil {
+		t.Fatalf("api missing from persisted failed state: %#v", latest.Resources)
+	}
+	if api.Status != model.ResStatusFailed {
+		t.Fatalf("api status = %q, want %q", api.Status, model.ResStatusFailed)
+	}
+	if api.ProviderID != "" {
+		t.Fatalf("api provider ID = %q, want cleared", api.ProviderID)
+	}
+}
+
+func TestHealthMonitorFailedRecoveryPreservesIDWhenRemovalFails(t *testing.T) {
+	tp := newTestProvider()
+	store := &recordingStateStore{}
+	svc := clusterWithStore(tp, store)
+	if err := svc.CreateCluster(context.Background()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	for i := range svc.conf.Services {
+		svc.conf.Services[i].Restart = "always"
+	}
+	svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"api": true}})
+	oldID := svc.ResourceState().ResourceByName("api").ProviderID
+	tp.removeErr = errors.New("remove failed")
+	tp.createErr = errors.New("create failed")
+	store.resources = nil
+
+	hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+	if err := hm.check(context.Background()); err == nil {
+		t.Fatal("expected health recovery to fail")
+	}
+
+	if len(store.resources) == 0 {
+		t.Fatal("expected failed recovery to persist resource state")
+	}
+	latest := store.resources[len(store.resources)-1]
+	api := latest.ResourceByName("api")
+	if api == nil {
+		t.Fatalf("api missing from persisted failed state: %#v", latest.Resources)
+	}
+	if api.Status != model.ResStatusFailed {
+		t.Fatalf("api status = %q, want %q", api.Status, model.ResStatusFailed)
+	}
+	if api.ProviderID != oldID {
+		t.Fatalf("api provider ID = %q, want preserved %q", api.ProviderID, oldID)
 	}
 }

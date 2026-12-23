@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/google/uuid"
 )
 
@@ -113,7 +114,7 @@ func normalizeService(s HService) normalizedService {
 		EnvFile:     s.EnvFile,
 		Ports:       sortedMap(s.Ports),
 		Volumes:     sortedMap(s.Volumes),
-		Environment: sortedMap(s.Environment),
+		Environment: sortedMap(secret.RedactMap(s.Environment)),
 		Labels:      sortedMap(s.Labels),
 		Expose:      sortedStrings(s.Expose),
 		Networks:    sortedStrings(s.Networks),
@@ -124,36 +125,17 @@ func normalizeService(s HService) normalizedService {
 		ns.Build = &normalizedBuild{
 			Context:    s.Build.Context,
 			Dockerfile: s.Build.Dockerfile,
-			Args:       sortedMap(s.Build.Args),
+			Args:       sortedMap(secret.RedactMap(s.Build.Args)),
 			Target:     s.Build.Target,
 		}
 	}
 
 	if len(s.Healthchecks) > 0 {
-		hcs := make([]normalizedHC, len(s.Healthchecks))
+		healthchecks := make([]compute.Healthcheck, len(s.Healthchecks))
 		for i, hc := range s.Healthchecks {
-			hcs[i] = normalizedHC{
-				Name:                   hc.Name,
-				Interval:               hc.Interval,
-				Timeout:                hc.Timeout,
-				Test:                   hc.Test,
-				HTTP:                   hc.HTTP,
-				Method:                 hc.Method,
-				TCP:                    hc.TCP,
-				UDP:                    hc.UDP,
-				GRPC:                   hc.GRPC,
-				Args:                   hc.Args,
-				TLSSkipVerify:          hc.TLSSkipVerify,
-				GRPCUseTLS:             hc.GRPCUseTLS,
-				Retries:                hc.Retries,
-				StartPeriod:            hc.StartPeriod,
-				SuccessBeforePassing:   hc.SuccessBeforePassing,
-				FailuresBeforeCritical: hc.FailuresBeforeCritical,
-				DeregisterAfter:        hc.DeregisterAfter,
-			}
+			healthchecks[i] = hc.ToCompute()
 		}
-		sort.Slice(hcs, func(i, j int) bool { return hcs[i].Name < hcs[j].Name })
-		ns.Healthchecks = hcs
+		ns.Healthchecks = normalizedHealthchecks(healthchecks)
 	}
 
 	if s.Resources != nil {
@@ -189,10 +171,47 @@ type normalizedNode struct {
 	Networks     []string             `json:"networks,omitempty"`
 	DependsOn    []string             `json:"depends_on,omitempty"`
 	Context      *compute.Context     `json:"context,omitempty"`
-	Healthcheck  *compute.Healthcheck `json:"healthcheck,omitempty"`
+	Healthchecks []normalizedHC       `json:"healthchecks,omitempty"`
 	Resources    *compute.Resources   `json:"resources,omitempty"`
 	Tags         []string             `json:"tags,omitempty"`
 	Properties   [][2]json.RawMessage `json:"properties,omitempty"`
+}
+
+func normalizedHealthchecks(healthchecks []compute.Healthcheck) []normalizedHC {
+	if len(healthchecks) == 0 {
+		return nil
+	}
+	hcs := make([]normalizedHC, len(healthchecks))
+	for i, hc := range healthchecks {
+		hcs[i] = normalizedHC{
+			Name:                   hc.Name,
+			Interval:               hc.Interval,
+			Timeout:                hc.Timeout,
+			Test:                   hc.Test,
+			HTTP:                   hc.HTTP,
+			Method:                 hc.Method,
+			TCP:                    hc.TCP,
+			UDP:                    hc.UDP,
+			GRPC:                   hc.GRPC,
+			Args:                   append([]string(nil), hc.Args...),
+			TLSSkipVerify:          hc.TLSSkipVerify,
+			GRPCUseTLS:             hc.GRPCUseTLS,
+			Retries:                hc.Retries,
+			StartPeriod:            hc.StartPeriod,
+			SuccessBeforePassing:   hc.SuccessBeforePassing,
+			FailuresBeforeCritical: hc.FailuresBeforeCritical,
+			DeregisterAfter:        hc.DeregisterAfter,
+		}
+	}
+	sort.Slice(hcs, func(i, j int) bool {
+		if hcs[i].Name != hcs[j].Name {
+			return hcs[i].Name < hcs[j].Name
+		}
+		left, _ := json.Marshal(hcs[i])
+		right, _ := json.Marshal(hcs[j])
+		return string(left) < string(right)
+	})
+	return hcs
 }
 
 func normalizeNode(n *compute.Node) normalizedNode {
@@ -211,16 +230,16 @@ func normalizeNode(n *compute.Node) normalizedNode {
 		EnvFile:      n.EnvFile,
 		Ports:        sortedMap(portsToMap(n.Ports)),
 		Volumes:      sortedMap(n.Volumes),
-		Env:          sortedMap(n.Env),
+		Env:          sortedMap(secret.RedactMap(n.Env)),
 		Labels:       sortedMap(n.Labels),
 		Expose:       sortedStrings(n.Expose),
 		Networks:     sortedStrings(n.Networks),
 		DependsOn:    sortedStrings(n.DependsOn),
-		Context:      n.Context,
-		Healthcheck:  n.Healthcheck,
+		Context:      normalizedContext(n.Context),
+		Healthchecks: normalizedHealthchecks(n.AllHealthchecks()),
 		Resources:    n.Resources,
 		Tags:         sortedStrings(n.Tags),
-		Properties:   canonicalProperties(n.Properties),
+		Properties:   canonicalProperties(secret.RedactAnyMap(n.Properties)),
 	}
 }
 
@@ -233,6 +252,15 @@ func portsToMap(p compute.Ports) map[string]string {
 		m[k] = v
 	}
 	return m
+}
+
+func normalizedContext(ctx *compute.Context) *compute.Context {
+	if ctx == nil {
+		return nil
+	}
+	out := *ctx
+	out.Args = secret.RedactMap(ctx.Args)
+	return &out
 }
 
 func sortedMap(m map[string]string) [][2]string {

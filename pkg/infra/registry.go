@@ -2,6 +2,7 @@ package infra
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -82,6 +83,9 @@ func (r *Registry) Providers() []Provider {
 	for _, p := range r.providers {
 		result = append(result, p)
 	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].Name() < result[j].Name()
+	})
 	return result
 }
 
@@ -93,6 +97,9 @@ func (r *Registry) SupportedTypes() []compute.ResourceType {
 	for rt := range r.typeMap {
 		result = append(result, rt)
 	}
+	sort.Slice(result, func(i, j int) bool {
+		return result[i] < result[j]
+	})
 	return result
 }
 

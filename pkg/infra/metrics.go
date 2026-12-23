@@ -5,6 +5,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/secret"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -29,14 +30,32 @@ type Metrics struct {
 	// Contention metrics
 	opQueued metric.Int64UpDownCounter
 
-	tracer trace.Tracer
+	tracer   trace.Tracer
+	redactor *secret.Redactor
+}
+
+// MetricsOption configures metric/trace redaction.
+type MetricsOption func(*Metrics)
+
+// WithMetricsRedactor redacts configured values and common secret-shaped
+// attributes before they reach metrics or traces.
+func WithMetricsRedactor(redactor *secret.Redactor) MetricsOption {
+	return func(m *Metrics) {
+		m.redactor = redactor
+	}
 }
 
 // NewMetrics creates a Metrics using the global OTel meter/tracer providers.
-func NewMetrics() *Metrics {
+func NewMetrics(opts ...MetricsOption) *Metrics {
 	meter := otel.Meter(meterName)
 	m := &Metrics{
 		tracer: otel.Tracer(tracerName),
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	if m.redactor == nil {
+		m.redactor = secret.NewRedactor()
 	}
 
 	var err error
@@ -87,6 +106,17 @@ func NewMetrics() *Metrics {
 	return m
 }
 
+func (m *Metrics) redactorOrDefault() *secret.Redactor {
+	if m != nil && m.redactor != nil {
+		return m.redactor
+	}
+	return secret.NewRedactor()
+}
+
+func (m *Metrics) attr(key, value string) attribute.KeyValue {
+	return attribute.String(key, m.redactorOrDefault().Redact(value))
+}
+
 // RecordOperationStart records the start of an operation.
 func (m *Metrics) RecordOperationStart(ctx context.Context, cluster, opType, opID, revision string) (context.Context, trace.Span) {
 	if m == nil {
@@ -94,12 +124,12 @@ func (m *Metrics) RecordOperationStart(ctx context.Context, cluster, opType, opI
 	}
 
 	attrs := []attribute.KeyValue{
-		attribute.String("cluster", cluster),
-		attribute.String("operation.type", opType),
-		attribute.String("operation.id", opID),
+		m.attr("cluster", cluster),
+		m.attr("operation.type", opType),
+		m.attr("operation.id", opID),
 	}
 	if revision != "" {
-		attrs = append(attrs, attribute.String("revision", revision))
+		attrs = append(attrs, m.attr("revision", revision))
 	}
 
 	m.opActive.Add(ctx, 1, metric.WithAttributes(attrs...))
@@ -118,16 +148,16 @@ func (m *Metrics) RecordOperationEnd(ctx context.Context, cluster, opType, outco
 	}
 
 	attrs := []attribute.KeyValue{
-		attribute.String("cluster", cluster),
-		attribute.String("operation.type", opType),
-		attribute.String("outcome", outcome),
+		m.attr("cluster", cluster),
+		m.attr("operation.type", opType),
+		m.attr("outcome", outcome),
 	}
 
 	m.opCount.Add(ctx, 1, metric.WithAttributes(attrs...))
 	m.opDuration.Record(ctx, duration.Seconds(), metric.WithAttributes(attrs...))
 	m.opActive.Add(ctx, -1, metric.WithAttributes(
-		attribute.String("cluster", cluster),
-		attribute.String("operation.type", opType),
+		m.attr("cluster", cluster),
+		m.attr("operation.type", opType),
 	))
 }
 
@@ -138,8 +168,8 @@ func (m *Metrics) RecordReconcile(ctx context.Context, cluster string, duration 
 	}
 
 	attrs := []attribute.KeyValue{
-		attribute.String("cluster", cluster),
-		attribute.String("convergence", convergenceStatus),
+		m.attr("cluster", cluster),
+		m.attr("convergence", convergenceStatus),
 	}
 
 	m.reconcileCount.Add(ctx, 1, metric.WithAttributes(attrs...))
@@ -154,7 +184,7 @@ func (m *Metrics) RecordQueuedOp(ctx context.Context, cluster string) {
 	if m == nil {
 		return
 	}
-	m.opQueued.Add(ctx, 1, metric.WithAttributes(attribute.String("cluster", cluster)))
+	m.opQueued.Add(ctx, 1, metric.WithAttributes(m.attr("cluster", cluster)))
 }
 
 // RecordDequeuedOp decrements the queued operations gauge.
@@ -162,7 +192,7 @@ func (m *Metrics) RecordDequeuedOp(ctx context.Context, cluster string) {
 	if m == nil {
 		return
 	}
-	m.opQueued.Add(ctx, -1, metric.WithAttributes(attribute.String("cluster", cluster)))
+	m.opQueued.Add(ctx, -1, metric.WithAttributes(m.attr("cluster", cluster)))
 }
 
 // StartTaskSpan starts a trace span for a task within an operation.
@@ -173,9 +203,9 @@ func (m *Metrics) StartTaskSpan(ctx context.Context, taskID, resourceName, actio
 
 	return m.tracer.Start(ctx, "task.execute",
 		trace.WithAttributes(
-			attribute.String("task.id", taskID),
-			attribute.String("resource", resourceName),
-			attribute.String("action", action),
+			m.attr("task.id", taskID),
+			m.attr("resource", resourceName),
+			m.attr("action", action),
 		),
 		trace.WithSpanKind(trace.SpanKindInternal))
 }

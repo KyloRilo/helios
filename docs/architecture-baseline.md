@@ -12,9 +12,10 @@ Helios is a Go-based container orchestrator built on Proto.Actor (clustering), H
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  CLI (cmd/cli)                                                      │
-│    validate / plan / graph  → local HCL eval + graph operations     │
+│    validate / graph         → local HCL eval + graph operations     │
 │    up / down                → local CoreService + Docker directly    │
-│    apply / status           → Proto.Actor request → Leader grain    │
+│    plan / apply / status    → Proto.Actor request → Leader grain    │
+│    ops / convergence        → Proto.Actor request → Leader grain    │
 └────────────────────────────────┬────────────────────────────────────┘
                                  │ cluster.Request("Leader", msg)
                                  ▼
@@ -48,7 +49,7 @@ The CLI has two fundamentally different execution paths:
 
 **Local path (up/down):** The CLI instantiates CoreService directly in-process, talks to Docker without any cluster infrastructure. Used for development and standalone operation.
 
-**Remote path (apply/status):** The CLI creates a Proto.Actor cluster client, discovers the Leader grain through Consul, and sends protobuf messages. The leader processes the request, coordinating Docker operations and optionally delegating builds to workers.
+**Remote path (plan/apply/status/ops/convergence):** The CLI creates a Proto.Actor cluster client, discovers the Leader grain through Consul, and sends protobuf messages. The leader processes the request, coordinating Docker operations and optionally delegating builds to workers. `plan` uses the same snapshot-bound `PlanUpdateRequest` as the planning phase of `apply`; it renders leader actions and performs no mutation.
 
 ### 2.2 Bootstrap lifecycle
 
@@ -56,7 +57,7 @@ When a cluster is first created (`HELIOS_BOOTSTRAP=true` or manifest path provid
 
 1. **Phase 1 — Infrastructure.** Parse and validate HCL manifest. Classify services into infra (consul, vault, otel — image-based), workers (Dockerfile + "worker" in name), and leaders (Dockerfile + "leader" in name). Create and start infra containers in topological order.
 
-2. **Phase 2 — Consul init.** Wait for Consul to become healthy. Initialize ConsulController. Acquire bootstrap lock by writing `"locked"` to `helios/bootstrap/<cluster>/lock`.
+2. **Phase 2 — Consul init.** Wait for Consul to become healthy. Initialize ConsulController. Acquire the `helios/bootstrap/<cluster>/lock` key as an atomic, session-backed Consul lock with a 15-second TTL and 1-second lock-delay. Transient session-create and lock-acquisition failures retry up to 3 attempts with bounded 250ms/500ms backoff; permanent failures and context cancellation fail immediately. A crash stops session renewal, so Consul expires the session and releases the lock without manual KV cleanup.
 
 3. **Phase 3 — Actor cluster.** Initialize Proto.Actor cluster, join as member.
 
@@ -64,7 +65,7 @@ When a cluster is first created (`HELIOS_BOOTSTRAP=true` or manifest path provid
 
 5. **Phase 5 — Leaders.** Create leader containers from the `helios:local` image. These become the permanent cluster leaders.
 
-6. **Phase 7 — State migration.** Migrate cluster state from the file-based state store to Consul KV. Release bootstrap lock by deleting the KV key.
+6. **Phase 7 — State migration.** Save the final in-memory state to the local file, then migrate it to Consul KV through `MigrateStateContext`. The destination store is fenced by the acquired bootstrap lease session: each state-key mutation is a Consul transaction that first checks `helios/bootstrap/{cluster}/lock` still belongs to that exact session. Losing the session or cancelling the bootstrap context prevents further writes; the cluster state spans multiple keys, so the overall migration is not one atomic transaction. Release the owned session-backed lock before shutdown; a deferred release also covers failure paths.
 
 7. **Shutdown.** The bootstrap leader shuts down its actor cluster membership and exits. The permanent leaders take over.
 
@@ -72,27 +73,39 @@ When a cluster is first created (`HELIOS_BOOTSTRAP=true` or manifest path provid
 
 After bootstrap, permanent leaders execute `WaitAndOrganize()` (`leader.go:785`):
 
-1. Poll `IsBootstrapLocked()` until the bootstrap lock is released (up to 300s).
+1. Poll `InspectBootstrapLock()` until the bootstrap lock is free or its session has expired/released (up to 300s). Query failures are retried with the last error surfaced on timeout; malformed legacy ownership fails immediately.
 2. Build a Raft server list from configured peers.
 3. Race via `CASKey("helios/bootstrap/<cluster>/raft-bootstrapped", nodeID)` with `ModifyIndex: 0` (create-if-not-exists). The winner calls `BootstrapRaft(servers)`. Losers join as Raft followers.
 4. After Raft election settles, call `SpinUp()` which starts the Proto.Actor cluster membership and the HealthMonitor.
 
-### 2.4 Apply/deploy flow
+### 2.4 Plan preview and apply/deploy flow
 
-When the CLI sends an `ApplyPlanRequest`:
+`helios plan` and `helios apply` share the leader's planning path. The CLI evaluates the desired manifest once (including `-var`, var-file, auto-var, and environment overrides), serializes the normalized `DesiredState`, and binds it to the desired revision plus SHA-256 snapshot digest. `PlanUpdateRequest` carries that binding; `ApplyPlanRequest` reuses the exact same snapshot bytes, revision, and digest. Snapshot-bound requests omit `manifest_path`. Legacy path-only callers remain supported and still undergo revision and cluster identity checks.
 
-1. **Leader receives** the message via `Receive()` → `handleApplyPlan()`.
-2. **requireLeader()** checks `raft.State() == raft.Leader`. Rejects if not leader.
-3. **Acquire write lock** (`l.mtx.Lock()`).
-4. **Read manifest** from the filesystem path provided in the request.
-5. **Compute plan** via `CoreService.PlanUpdate()` — builds a `DiffTarget` list, runs `graph.Diff()`.
-6. **Apply plan** via `CoreService.ApplyPlan()` — iterates plan levels in topological order:
-   - `OpCreate` → create container, start it, register with Consul.
-   - `OpUpdate` → deregister old, stop old, remove old, create new, start new, register new. (Destroy-and-recreate; no in-place update.)
-   - `OpDestroy` → deregister, stop, remove.
-   - `OpNoop` → skip.
-7. **Rebuild graph** from the desired config, merge node IDs and statuses from the applied nodes.
-8. **Release lock**, respond to CLI.
+**Preview path (`helios plan`):**
+
+1. **Validate local inputs** — `runPlan` loads both manifests, requires matching cluster names, and builds the desired snapshot binding. The current manifest is a local consistency check; only the desired snapshot is sent.
+2. **Leader receives** `PlanUpdateRequest` via `Receive()` → `handlePlanUpdate()`.
+3. **requireLeader()** checks `raft.State() == raft.Leader`; **requireReady()** rejects an unhydrated/unavailable leader.
+4. **Validate the snapshot** — decode, verify digest/revision, validate structure and provider support, and require the snapshot's cluster name and deterministic cluster ID to match the leader.
+5. **Read-only plan** — `LeaderService.PlanUpdate` takes `l.mtx.RLock()` and calls `CoreService.PlanUpdate`, which expands desired state, provider-validates it, and runs `infra.InfraPlanner.Plan` against current resource state. No desired/resource state is persisted and no provider mutation occurs.
+6. **Render leader actions** — `handlePlanUpdate` (`pkg/service/leader/leader.go`) calls `planPreviewLevels`, which uses `InfraPlan.ExecutionLevels()`: create/update/replace actions run in forward dependency order, then deletes in reverse dependency order, matching `PlanExecutor`. Non-executing `noop`/`unknown` actions do not create or shift mutating levels; they are appended to level 0, or form level 0 when no mutating levels exist. `renderPlan` (`cmd/cli/main.go`) renders the leader's `create`/`update`/`replace`/`delete`/`noop`/`unknown` vocabulary in `LEVEL`, `SERVICE`, `OP`, and `REASON` rows. A non-clean plan prints `Plan: <summary>` first. Only a successful plan with no reported changes and an empty or all-`noop` action list prints `No changes detected. Cluster is up to date.`; an `unknown` action is rendered, not treated as clean.
+
+**Apply path (`helios apply`):**
+
+1. **Plan first** — repeat the preview request and render the same plan. Any `PlanUpdateResponse.error`, revision mismatch, or digest mismatch exits non-zero without sending `ApplyPlanRequest`; a clean plan stops before apply.
+2. **Leader receives** `ApplyPlanRequest` via `Receive()` → `handleApplyPlan()`. It validates the same snapshot binding and recomputes the plan against current resource state (there is no server-side plan cache).
+3. **Persist intent before mutation** — `ApplyPlan` takes `l.mtx.Lock()`; Core persists the desired state and leader config snapshot before provider mutation. A no-change apply saves desired state and runs retention without provider mutation.
+4. **Execute plan** via `CoreService.ApplyPlan()` / `infra.PlanExecutor` in dependency order:
+   - `create` → create provider resource, start when required, register.
+   - `update` → remove old resource, create/start replacement (recreate; no in-place update).
+   - `replace` → remove any remnant of a failed attempt, create/start replacement.
+   - `delete` → remove provider resource and mark state destroyed.
+   - `noop` / `unknown` → no provider mutation.
+5. **Persist outcome** — flush resource state, prune old desired revisions after the successful desired write, and re-register active nodes. Pruning failures do not roll back provider mutations.
+6. **Confirm binding** — successful `OperationResponse` echoes the applied `desired_revision` and `snapshot_sha256`; the CLI requires both to match the reviewed snapshot before reporting success. Responses missing those fields fail closed, so an older leader cannot apply its own manifest and report legacy success.
+
+Planning failures are returned in `PlanUpdateResponse.error` (not `summary`). `PlanUpdateResponse.snapshot_sha256` is empty for legacy manifest-only requests and echoes the digest only for caller-supplied snapshots.
 
 ### 2.5 Teardown flow
 
@@ -113,34 +126,26 @@ The CLI `down` command:
 |---|---|
 | **Storage** | Two BoltDB files per node: `logs.dat` (Raft log store) and `stable.dat` (term, vote). Plus file-based snapshots (retain 3). |
 | **What is replicated** | Election metadata (term, vote, cluster config) **plus operation records and per-cluster active-operation ownership** (HELIOS-020/021/023). |
-| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `update_operation`, `update_task`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes all operations and active-op assignments. Create rejects invalid operation/task state and duplicate operation IDs; active-op commands reject empty cluster/operation IDs. |
+| **FSM** | `OperationFSM` (`pkg/controller/raft/fsm.go`) stores operation records and active-operation-per-cluster state. Commands: `create_operation`, `submit_operation`, `acquire_operation`, `start_operation`, `update_operation`, `update_task`, `complete_operation`, `set_active_op`, `clear_active_op`. Typed JSON command envelope. Snapshot/restore serializes operations, active-op assignments, and per-cluster fencing generations. Create rejects invalid operation/task state and duplicate operation IDs; active-op commands reject empty cluster/operation IDs. |
 | **What is NOT replicated** | Cluster infrastructure state (node IDs, container status), observed state, health data — these remain in Consul KV or in-memory. |
-| **Fencing** | `set_active_op` enforces monotonically increasing fencing tokens per cluster. A stale token is rejected by the FSM. `RaftService.LastIndex()` provides a monotonic base for token generation. |
-| **Per-cluster serialization** | Only one active operation per cluster can exist in the FSM. `set_active_op` replaces only with a higher fencing token. `clear_active_op` requires matching operation ID and token. |
+| **Fencing** | `submit_operation` / `acquire_operation` allocate a monotonically increasing per-cluster fencing generation inside the FSM apply path and return it in the command response; there is no read-then-propose allocation. `start_operation`, fenced `update_operation` / `update_task`, and `complete_operation` require the exact active operation ID and token. |
+| **Per-cluster serialization** | `submit_operation` persists at most one new active operation per cluster; another active mutation returns `ErrClusterBusy` and is not persisted. `clear_active_op` requires matching operation ID and token. `complete_operation` applies the outcome and releases ownership atomically for terminal and retryable failure statuses; exact retries are idempotent, while stale/mismatched tokens are rejected. `SetActiveOp` rejects tokens equal to a previously allocated generation. |
 | **Read queries** | `GetOperation`, `ListOperations`, `NonTerminalOperations`, `GetActiveOp`, `CurrentFencingToken` — served from FSM in-memory state (not through Raft log). Operation results and snapshots deep-copy tasks and pointer timestamps so callers cannot mutate FSM state. |
-| **Snapshot/restore safety** | `Snapshot()` clones operations under the FSM read lock and releases it before persistence, so `Persist` writes an immutable point-in-time copy without blocking mutations. `Restore` rejects unsupported schema versions, malformed JSON, inconsistent operation/task IDs and statuses, and duplicate idempotency keys, then swaps state atomically only after full validation. |
+| **Snapshot/restore safety** | `Snapshot()` clones operations under the FSM read lock and releases it before persistence, so `Persist` writes an immutable point-in-time copy without blocking mutations. `Restore` rejects unsupported schema versions, malformed JSON, inconsistent operation/task IDs and statuses, and duplicate idempotency keys, then swaps state atomically only after full validation. Per-cluster generation counters survive restore so a completed operation's token cannot be reused. |
 | **Operation history retention** | **Currently unbounded.** All operations and idempotency entries are retained indefinitely in memory and included in every Raft snapshot. Monitor memory/snapshot growth; retention/compaction is not yet implemented. |
 
 ### 3.2 Consul KV
 
-| Key pattern | Data | Writer | Reader |
-|---|---|---|---|
-| `helios/clusters/<cluster>/state` | `ClusterMeta` JSON: cluster name, network, manifest path | Bootstrap leader (state migration), CLI | CLI `down`, `ConsulStateStore.Load()` |
-| `helios/clusters/<cluster>/nodes/<name>` | `NodeState` JSON: name, container ID, status, depends_on | Bootstrap leader (state migration), HealthMonitor (on restart) | CLI `down`, `ConsulStateStore.Load()` |
-| `helios/bootstrap/<cluster>/lock` | Literal `"locked"` | Bootstrap leader (Phase 2) | Normal leaders polling `IsBootstrapLocked()` |
-| `helios/bootstrap/<cluster>/raft-bootstrapped` | NodeID of CAS winner | First leader to win the CAS race | Same CAS call (read-modify-write) |
+Consul owns the durable cluster/node, desired-state, resource-state, and bootstrap-lock records. The canonical key layout, write semantics, and retention rules live in [Consul KV State Store](clustering.md#consul-kv-state-store); this baseline intentionally does not duplicate them. The `helios/bootstrap/<cluster>/raft-bootstrapped` key is the Raft election race guard and is separate from application state.
 
-**Consistency mode:** All reads use Consul's default consistency (leader-forwarded). No explicit `QueryOptions` are set — `nil` is passed in every `Get`, `List`, and `Health().Service()` call.
-
-**CAS usage:** One CAS operation exists: `CASKey()` in `consul.go:123-133`, using `ModifyIndex: 0` (create-if-not-exists). Used exclusively for the Raft bootstrap race. All other writes are unconditional `Put` operations.
-
-**Sessions/locks:** Not used. The bootstrap lock is a plain KV key, not a Consul session-based lock.
+The bootstrap lock uses a Consul session with a 15-second TTL, automatic renewal, `release` behavior, and a 1-second lock-delay. The KV value records the owner for diagnostics; `AcquireBootstrapLock` uses Consul's atomic lock acquire/release operations rather than an unconditional `Put`. `CASKey()` uses `ModifyIndex: 0` for the Raft bootstrap race. State reads use Consul's default consistency; bootstrap lock inspection uses `RequireConsistent: true` so lock decisions are not based on stale follower state. Renewal termination closes the lease's `Lost` channel and cancels the bootstrap context before the next mutation; explicit local release does not count as lease loss. Bootstrap state writes are also fenced by that exact session: each Consul transaction checks the lock key's session before mutating one state key, so a stale owner cannot write after a new owner acquires the lock. Cancellation and session checks stop subsequent key writes but do not roll back already-written keys.
 
 ### 3.3 In-memory state (Leader process)
 
 | Component | State held | Persistence |
 |---|---|---|
-| `CoreService.graph` | `ClusterGraph` — node IDs, statuses, topology | Written to Consul KV only during bootstrap migration and HealthMonitor restarts. Not written during normal apply operations. |
+| `CoreService.state` | `ClusterResourceState` — provider IDs, statuses, desired revisions, observation/operation metadata | Persisted through Core's production resource store; see [CoreService durable state](service-orchestration.md#coreservice). |
+| `CoreService.desired` | Expanded desired state used for planning/execution | Persisted through Core's desired-state store; see [Consul KV State Store](clustering.md#consul-kv-state-store). |
 | `CoreService.conf` | The `HCluster` config (parsed HCL) | Never persisted. Re-read from filesystem on each request. |
 | `LeaderService.mtx` | `sync.RWMutex` guarding graph | Process-local only. |
 | `HealthMonitor.restartRecord` | Restart counts and backoff per node | Lost on restart. |
@@ -190,14 +195,14 @@ Runs every 30 seconds on the Raft leader only (`health_monitor.go`).
 3. Deregister from Consul → stop container → remove container.
 4. Create new container from service config (up to 3 creation attempts).
 5. Start new container → register with Consul.
-6. Update node ID and status in graph.
-7. If Consul persister is available, write updated node state to KV.
+6. Update resource provider ID and status.
+7. Persist the complete resource state through Core's production store and the legacy node state through the Consul persister (if configured). Persistence errors are returned from the health check.
 
 **Circuit breaker:** After 5 restarts for a node, the monitor stops retrying and logs the breach.
 
 ### 4.2 What recovery does not cover
 
-- **Interrupted operations.** If the leader crashes mid-apply, there is no mechanism to detect or resume partial state. Some containers may be created/started but the graph and Consul KV are not updated.
+- **Interrupted operations.** If the leader crashes mid-apply, there is no mechanism to detect or resume partial state. Apply persists the requested desired revision before provider mutation, so convergence sees the in-flight intent and the revision survives a leader crash. Core also persists resource state when an operation returns, so completed apply/destroy results and failed-resource state survive, but a crash can still lose progress within an in-flight operation.
 - **Leader recovery.** A new leader does not load state from Consul KV on startup. The `ConsulStateStore.Load()` path exists but is only used by the CLI `down` command.
 - **Worker orphaning.** Workers execute builds independently. If the leader crashes after dispatching a build but before receiving the response, the build completes with no consumer for the result.
 
@@ -267,39 +272,38 @@ NewNode() → Ready
 
 ### 7.1 Operation serialization via Raft FSM (partially mitigated)
 
-Per-cluster operation serialization and fencing tokens are now enforced in the Raft FSM (`pkg/controller/raft/fsm.go`). The `set_active_op` command rejects stale fencing tokens; `clear_active_op` requires matching operation ID and token. This prevents concurrent operations on the same cluster at the Raft consensus level.
+Per-cluster operation serialization and fencing tokens are enforced in the Raft FSM (`pkg/controller/raft/fsm.go`). HELIOS-210 adds atomic submit/acquire/complete commands and a consumer-side `infra.OperationCoordinator` adapter. Fencing generations are allocated inside the FSM apply path, persisted across snapshots, and required for operation/task updates and completion. `clear_active_op` requires matching operation ID and token.
 
 **Remaining gaps:**
-- The `requireLeader()` check is still a point-in-time poll, not a lease. There is a window between Raft leadership change and the old leader discovering it lost leadership. During this window, the old leader could attempt to dispatch tasks — though the FSM will reject stale fencing tokens on the next Raft write.
+- The `requireLeader()` / `VerifyLeader()` checks are point-in-time, not leases. There is a window between leadership loss and an in-flight provider call returning. The executor validates the lease before each provider action and the FSM rejects stale outcome writes, but an already-dispatched provider side effect cannot be undone; worker-side fencing and recovery-time observation remain HELIOS-213/256.
 - Fencing tokens are not yet propagated to workers. Workers execute any request from any cluster member without validating the coordinator's fencing token.
-- Operation records exist in the FSM but are not yet submitted/persisted through Raft from the apply/teardown paths — CoreService currently creates only in-memory operations.
+- CoreService apply/teardown and reconciliation still use the in-memory `ExecuteWithOperation` path. Durable execution is available through `ExecuteDurable` but is not wired into those workflows until HELIOS-255/222.
 
 ### 7.2 Idempotency (partially mitigated)
 
 Operation submission idempotency is now enforced in the Raft FSM (HELIOS-022):
 - `NewOperation` derives a deterministic `IdempotencyKey` from (clusterName, opType, revision).
-- The FSM maintains an in-memory idempotency index rebuilt from operations on snapshot restore.
-- Duplicate submissions (same key, same payload) return the existing operation. Same key with different payload returns a conflict error.
+- The FSM maintains an in-memory idempotency index keyed by `(cluster name, idempotency key)` and rebuilt from operations on snapshot restore, so caller-supplied keys are independent across clusters.
+- Duplicate submissions (same cluster, key, and payload) return the existing operation. Same cluster/key with different payload returns a conflict error.
 - Duplicate terminal status updates on operations and tasks are no-ops.
 
 **Remaining gaps:**
 - CoreService does not yet submit operations through the FSM, so idempotency is not wired into actual apply/teardown paths.
 - Worker builds are not deduplicated. `delegateBuild()` sends a build request with no dedup key.
 
-### 7.3 Bootstrap lock is not crash-safe
+**HELIOS-210 primitive behavior:** `submit_operation` performs idempotency deduplication in the same Raft apply that persists the operation, allocates its fencing token, and records active ownership. `PayloadFingerprint` now covers the operation's cluster, type, revision, and sorted task resource/action intents, so reusing a key for a different plan with the same revision conflicts.
 
-`SetBootstrapLock` writes a plain KV key. It is not a Consul session-based lock. If the bootstrap leader crashes before `ReleaseBootstrapLock()`, the key persists and all real leaders wait until the 300-second timeout expires. The lock also needs atomic/ownership-checked acquisition. Tracked by HELIOS-262.
+### 7.3 Bootstrap lock ownership and recovery
 
-### 7.4 State divergence between memory and Consul KV
+The bootstrap lock is an atomic Consul session lock. `AcquireBootstrapLock` uses a 15-second TTL, session renewal, `release` behavior, and a 1-second lock-delay. Session creation and lock acquisition are retried up to 3 attempts with bounded backoff for transient Consul errors; permanent errors and cancellation fail immediately. A crashed leader stops renewing its session; Consul then invalidates it and releases the lock automatically. Renewal termination also closes `BootstrapLockLease.Lost()`, so the owning process stops mutating; explicit local release does not report lease loss. `InspectBootstrapLock` distinguishes held, expired/released, malformed legacy ownership, and Consul query failures. Only the owning lease can release the lock, and repeated releases are safe. If the session is lost after real leaders exist, cancellation stops subsequent work and each fenced state write atomically verifies the lease session before mutating a key; already-written keys are not rolled back. Tracked by HELIOS-262.
 
-The in-memory graph is authoritative during operation, but Consul KV is what survives restarts. These diverge because:
-- Normal apply operations update the graph but do not write to Consul KV.
-- Only the HealthMonitor writes individual node updates to Consul KV (and only on restart events).
-- A leader crash after apply but before the next health monitor tick loses all apply state from KV.
+### 7.4 State durability and remaining divergence
 
-### 7.5 Manifest read from filesystem at request time
+Create, apply, start, stop, wait-for-exit, health recovery, and teardown now persist resource state when they return; apply also persists the requested desired state before provider mutation. A leader crash no longer loses the requested apply revision or completed apply state. The remaining gaps are that normal leaders do not yet hydrate Core state before serving requests (HELIOS-221), reconcile only runs as a one-shot create pass (HELIOS-222), and in-flight operations interrupted mid-action still require recovery (HELIOS-210/212).
 
-`handleApplyPlan()` reads the manifest from a filesystem path provided in the request message. If the file changes between plan and apply, the apply uses a different config than the plan showed. There is no content hash or revision binding.
+### 7.5 Manifest snapshot binding
+
+`handleApplyPlan()` still supports a filesystem path for legacy callers, but the production CLI path sends a serialized `DesiredState` snapshot in both plan and apply requests. The desired revision and a SHA-256 digest of the exact snapshot bytes bind the two requests together, so a file changing between plan and apply cannot alter the applied config and CLI variable overrides are not lost. The leader validates the snapshot before planning/persisting, but this is not yet a server-side plan cache: apply recomputes the plan against current resource state using the bound snapshot. `PlanUpdateResponse.snapshot_sha256` is empty for legacy manifest-only requests (no snapshot bytes were supplied); it is populated only when the caller sent a snapshot. Successful `OperationResponse` values echo the applied `desired_revision` and `snapshot_sha256`, and the CLI requires both to match. Snapshot-bound requests omit `manifest_path`, so an older leader cannot fall back to its local manifest and return an unconfirmed legacy success; responses without the binding fields fail closed.
 
 ### 7.6 Health monitor assumes healthy on query failure
 
@@ -318,9 +322,10 @@ Workers respond to any request from any cluster member. They have no concept of 
 - Bootstrap lifecycle (ephemeral leader → infra → Raft bootstrap → permanent leaders)
 - Raft leader election with `requireLeader()` gate
 - Raft FSM for operation records, task progress, per-cluster active-op serialization, and fencing token enforcement (HELIOS-020/021/023)
+- Durable operation coordinator primitives: atomic submit/deduplicate, fencing-generation allocation, lease validation, fenced task/operation writes, and atomic terminal ownership release (HELIOS-210). `ExecuteDurable` is the available executor path; Core/reconciliation wiring is tracked by HELIOS-255/222.
 - CoreService: CreateCluster, StartCluster, StopCluster, TeardownCluster, PlanUpdate, ApplyPlan
 - Topological ordering for create (forward) and destroy (reverse)
-- Plan/diff engine (`graph.Diff`)
+- Leader-backed plan preview and apply planning through `infra.InfraPlanner`; legacy `graph.Diff` remains a compatibility API, not the CLI path
 - HealthMonitor with restart loop, exponential backoff, circuit breaker
 - Consul KV state store (cluster metadata + node state)
 - Consul service registration and health checking
@@ -344,12 +349,11 @@ Workers respond to any request from any cluster member. They have no concept of 
 
 ### Not implemented
 
-- Wiring idempotency into the apply/teardown paths (FSM dedup exists but CoreService doesn't submit operations through it yet)
-- Observed state persistence (model exists per HELIOS-011; not yet stored in Consul or wired into reconciliation)
-- Desired state versioning or content hashing (DesiredState model, identity, and revision exist per HELIOS-002/010; not yet wired into operations or persistence)
+- Wiring durable operation submission, idempotency, and operation records into the apply/teardown paths (coordinator primitives and `ExecuteDurable` exist but CoreService only uses in-memory operations today)
+- Observed state persistence as a separately queryable Consul record (observation snapshots are embedded in resource state; not yet stored as an independent observation history or wired into a reconciliation loop)
 - Reconciliation loop (beyond the health monitor)
+- Normal leader hydration from persisted state before serving requests (HELIOS-221)
 - Leader recovery of interrupted operations
-- Wiring operation records into apply/teardown paths (FSM exists but CoreService only creates in-memory operations today)
 - Fencing token propagation to workers
 - Operation timeout, retry, or manual-intervention policies
 
@@ -432,27 +436,4 @@ Workers respond to any request from any cluster member. They have no concept of 
 
 ## 10. Consul KV schema reference
 
-```
-helios/
-├── clusters/
-│   └── <cluster-name>/
-│       ├── state                    # ClusterMeta JSON
-│       │                            #   { cluster, network, manifest }
-│       │                            #   Written: bootstrap migration, CLI
-│       │                            #   Read: CLI down, state reload
-│       └── nodes/
-│           └── <node-name>          # NodeState JSON
-│                                    #   { name, id, status, depends_on }
-│                                    #   Written: bootstrap migration,
-│                                    #            HealthMonitor restart
-│                                    #   Read: CLI down, state reload
-└── bootstrap/
-    └── <cluster-name>/
-        ├── lock                     # Literal "locked"
-        │                            #   Written: bootstrap Phase 2
-        │                            #   Deleted: bootstrap Phase 7
-        │                            #   Read: leaders polling
-        └── raft-bootstrapped        # NodeID of CAS winner
-                                     #   CAS-written: leader self-org
-                                     #   ModifyIndex: 0 (create-if-not-exists)
-```
+The canonical key layout, write semantics, and retention rules are maintained in [Consul KV State Store](clustering.md#consul-kv-state-store). This baseline intentionally does not duplicate them.

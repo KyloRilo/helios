@@ -3,10 +3,10 @@ package provider
 import (
 	"context"
 	"fmt"
-	"regexp"
 
 	"github.com/KyloRilo/helios/pkg/infra"
 	dockerprovider "github.com/KyloRilo/helios/pkg/provider/docker"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 // NewRegistry builds a registry from the supplied providers.
@@ -28,15 +28,6 @@ func NewRegistry(providers ...infra.Provider) (*infra.Registry, error) {
 // requiring a live Docker daemon.
 type RegistryFactory func(ctx context.Context) (*infra.Registry, error)
 
-const sensitiveKeyPattern = `(?:[a-z0-9]+[_-])*(?:secret[_-]?access[_-]?key|client[_-]?secret|secret|token|password|passwd|api[_-]?key|access[_-]?key(?:[_-]?id)?|session[_-]?token)`
-
-var (
-	secretPattern                = regexp.MustCompile(`(?i)(` + sensitiveKeyPattern + `)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;]+)`)
-	jsonSecretDoubleQuotePattern = regexp.MustCompile(`(?i)("` + sensitiveKeyPattern + `"\s*:\s*)"(?:\\.|[^"\\])*"`)
-	jsonSecretSingleQuotePattern = regexp.MustCompile(`(?i)('` + sensitiveKeyPattern + `'\s*:\s*)'(?:\\.|[^'\\])*'`)
-	awsAccessKeyPattern          = regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`)
-)
-
 // safeError keeps the original error available to errors.Is/errors.As while
 // redacting common secret assignments from the text emitted to logs and CLIs.
 type safeError struct {
@@ -44,10 +35,7 @@ type safeError struct {
 }
 
 func (e *safeError) Error() string {
-	msg := jsonSecretDoubleQuotePattern.ReplaceAllString(e.err.Error(), `$1"[REDACTED]"`)
-	msg = jsonSecretSingleQuotePattern.ReplaceAllString(msg, `$1'[REDACTED]'`)
-	msg = secretPattern.ReplaceAllString(msg, "$1$2[REDACTED]")
-	return awsAccessKeyPattern.ReplaceAllString(msg, "[REDACTED]")
+	return secret.RedactText(e.err.Error())
 }
 
 func (e *safeError) Unwrap() error { return e.err }

@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,10 +23,41 @@ import (
 	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/KyloRilo/helios/pkg/provider"
 	awsprov "github.com/KyloRilo/helios/pkg/provider/aws"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	"github.com/asynkron/protoactor-go/cluster"
 	"github.com/zclconf/go-cty/cty"
 )
+
+var cliSecretRedactor = secret.NewRedactor()
+
+func sanitizeCLIError(err error) error {
+	return secret.NewSafeError(err, cliSecretRedactor)
+}
+
+func cliRedact(text string) string {
+	if cliSecretRedactor == nil {
+		return text
+	}
+	return cliSecretRedactor.Redact(text)
+}
+
+// truncateRedacted redacts before truncating and never cuts a redaction
+// marker into an invalid fragment. The full marker is kept when the value
+// containing it has to be shortened.
+func truncateRedacted(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	redacted := cliRedact(text)
+	if len(redacted) <= limit {
+		return redacted
+	}
+	if markerAt := strings.Index(redacted, secret.Marker); markerAt >= 0 && markerAt < limit {
+		return redacted[:markerAt] + secret.Marker
+	}
+	return redacted[:limit]
+}
 
 const usage = `helios - AI-first Docker/compute orchestrator
 
@@ -93,7 +127,7 @@ func main() {
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", err)
+		fmt.Fprintf(os.Stderr, "error: %s\n", cliRedact(err.Error()))
 		os.Exit(1)
 	}
 }
@@ -177,6 +211,9 @@ func clusterFromManifest(manifest *model.HManifest) (*model.HCluster, error) {
 	}
 	if len(manifest.Clusters) == 0 {
 		return nil, fmt.Errorf("manifest contains no clusters")
+	}
+	if _, err := manifest.Clusters[0].IsValid(); err != nil {
+		return nil, err
 	}
 	return &manifest.Clusters[0], nil
 }
@@ -295,51 +332,16 @@ func runInfraGraph(cluster *model.HCluster, dot bool) error {
 	}
 
 	ig := infra.BuildInfraGraph(expanded)
+	if ig.Err != nil {
+		return fmt.Errorf("infrastructure graph is invalid: %w", ig.Err)
+	}
 
 	if dot {
 		fmt.Print(ig.RenderDOT())
 	} else {
 		fmt.Print(ig.RenderText())
 	}
-
 	return nil
-}
-
-func buildClusterGraph(cluster *model.HCluster) (*graph.ClusterGraph, error) {
-	nodes := make([]*compute.Node, 0, len(cluster.Services))
-	deps := make(map[string][]string, len(cluster.Services))
-
-	for _, svc := range cluster.Services {
-		deps[svc.Name] = svc.DependsOn
-		opts := []compute.NodeOption{
-			compute.WithName(svc.Name),
-			compute.WithCmd(svc.Command),
-			compute.WithEntrypoint(svc.Entrypoint),
-			compute.WithPorts(svc.Ports),
-			compute.WithVolumes(svc.Volumes),
-			compute.WithEnv(svc.Environment),
-			compute.WithHostname(svc.Hostname),
-			compute.WithDependsOn(svc.DependsOn),
-		}
-		if svc.Build != nil {
-			opts = append(opts, compute.WithContext(&compute.Context{
-				Path:   svc.Build.Context,
-				File:   svc.Build.Dockerfile,
-				Args:   svc.Build.Args,
-				Target: svc.Build.Target,
-			}))
-		} else {
-			opts = append(opts, compute.WithImage(svc.Image))
-		}
-		nodes = append(nodes, compute.NewNode(opts...))
-	}
-
-	topo, err := graph.New(deps)
-	if err != nil {
-		return nil, fmt.Errorf("building topology: %w", err)
-	}
-
-	return graph.NewClusterGraph(topo, nodes)
 }
 
 func runPlan(args []string, varFlags []string, varFileFlags []string) error {
@@ -347,55 +349,46 @@ func runPlan(args []string, varFlags []string, varFileFlags []string) error {
 		return fmt.Errorf("usage: helios plan <current-manifest> <desired-manifest>")
 	}
 
-	currentManifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	current, err := loadDesiredStateForCLI(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return fmt.Errorf("current: %w", err)
 	}
-	currentCluster, err := clusterFromManifest(currentManifest)
-	if err != nil {
-		return fmt.Errorf("current: %w", err)
-	}
-
-	desiredManifest, err := loadManifest(args[1], varFlags, varFileFlags)
+	desired, err := loadDesiredStateForCLI(args[1], varFlags, varFileFlags)
 	if err != nil {
 		return fmt.Errorf("desired: %w", err)
 	}
-	desiredCluster, err := clusterFromManifest(desiredManifest)
+	if current.ClusterName != desired.ClusterName {
+		return fmt.Errorf("current cluster %q does not match desired cluster %q", current.ClusterName, desired.ClusterName)
+	}
+
+	binding, err := bindDesiredSnapshot(desired)
 	if err != nil {
-		return fmt.Errorf("desired: %w", err)
+		return err
 	}
 
-	currentGraph, err := buildClusterGraph(currentCluster)
+	cc, err := requireConsulForApply()
 	if err != nil {
-		return fmt.Errorf("building current graph: %w", err)
+		return err
 	}
-
-	desired := model.NewDesiredState(*desiredCluster)
-	plan, err := graph.Diff(desired.DiffTargets(), desired.DependencyMap(), currentGraph)
+	client, err := newApplyClient(cc, desired.ClusterName)
 	if err != nil {
-		return fmt.Errorf("computing plan: %w", err)
+		return err
+	}
+	defer client.Shutdown()
+
+	planResp, err := leaderRequest(client, desired.ClusterName, binding.planRequest())
+	if err != nil {
+		return fmt.Errorf("requesting plan: %w", err)
+	}
+	plan, err := decodePlanResponse(planResp)
+	if err != nil {
+		return err
+	}
+	if err := validatePlanResponse(plan, binding.revision, binding.digest); err != nil {
+		return err
 	}
 
-	if !plan.HasChanges() {
-		fmt.Println("No changes detected.")
-		return nil
-	}
-
-	fmt.Printf("Plan: %s\n\n", plan.Summary())
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "LEVEL\tSERVICE\tOP\tREASON")
-	for i, level := range plan.Levels() {
-		for _, action := range level {
-			reason := action.Reason
-			if reason == "" {
-				reason = "-"
-			}
-			fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", i, action.Name, action.Op, reason)
-		}
-	}
-	w.Flush()
-
+	renderPlan(plan)
 	return nil
 }
 
@@ -489,30 +482,30 @@ func initStateStore(cc *consul.ConsulController) model.StateStore {
 	return cc.StateStore()
 }
 
-func saveState(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) {
+func saveState(store model.StateStore, state *model.ClusterState, nodes []*compute.Node) error {
 	state.UpdateNodes(nodes)
 	if err := store.Save(state); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to save state: %s\n", err)
+		return fmt.Errorf("saving cluster state: %w", err)
 	}
+	return nil
 }
 
-func resourceStatusFromNode(status compute.Status) model.ResourceStatus {
-	switch status {
-	case compute.Ready:
-		return model.ResStatusPending
-	case compute.Created:
-		return model.ResStatusCreating
-	case compute.Up, compute.Updating:
-		return model.ResStatusActive
-	case compute.Down:
-		return model.ResStatusActive
-	case compute.Error:
-		return model.ResStatusFailed
-	case compute.Destroyed:
-		return model.ResStatusDestroyed
-	default:
-		return model.ResStatusUnknown
+func teardownCluster(ctx context.Context, cs core.CoreService) error {
+	if err := cs.TeardownCluster(ctx); err != nil {
+		return fmt.Errorf("tearing down cluster: %w", err)
 	}
+	return nil
+}
+
+func teardownAndPersistClusterState(ctx context.Context, cs core.CoreService, store model.StateStore, state *model.ClusterState) error {
+	teardownError := teardownCluster(ctx, cs)
+	if teardownError == nil {
+		return nil
+	}
+	if saveErr := saveState(store, state, cs.GetNodes()); saveErr != nil {
+		return fmt.Errorf("%w; saving partial teardown state for retry: %v", teardownError, saveErr)
+	}
+	return fmt.Errorf("%w; partial teardown state saved for retry", teardownError)
 }
 
 func cleanObjectTmpDir() {
@@ -588,77 +581,29 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 		return err
 	}
 
-	cc := initConsul()
-	store := initStateStore(cc)
-
-	state, err := store.Load(cluster.Name)
+	cc, err := requireConsulForDown()
 	if err != nil {
-		return fmt.Errorf("no state found for cluster %q — nothing to tear down", cluster.Name)
+		return fmt.Errorf("connecting to cluster leader for teardown: %w", err)
 	}
-
-	deps := make(map[string][]string, len(state.Nodes))
-	nodes := make([]*compute.Node, 0, len(state.Nodes))
-	for _, ns := range state.Nodes {
-		deps[ns.Name] = ns.DependsOn
-		nodes = append(nodes, compute.NewNode(
-			compute.WithName(ns.Name),
-			compute.WithId(ns.Id),
-			compute.WithStatus(ns.Status),
-			compute.WithDependsOn(ns.DependsOn),
-		))
-	}
-
-	topo, err := graph.New(deps)
+	client, err := newDownClient(cc, cluster.Name)
 	if err != nil {
-		return fmt.Errorf("rebuilding topology from state: %w", err)
+		return fmt.Errorf("connecting to cluster leader for teardown: %w", err)
 	}
+	defer client.Shutdown()
 
-	cg, err := graph.NewClusterGraph(topo, nodes)
+	resp, err := leaderRequest(client, cluster.Name, &pb.TeardownClusterRequest{})
 	if err != nil {
-		return fmt.Errorf("rebuilding graph from state: %w", err)
+		return fmt.Errorf("requesting teardown: %w", err)
 	}
-
-	cs, err := newCoreService(cluster, cc)
-	if err != nil {
-		return err
+	result, ok := resp.(*pb.OperationResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp)
 	}
-
-	resourceState := &model.ClusterResourceState{
-		ClusterID:   state.ClusterID,
-		ClusterName: state.Cluster,
-	}
-	for _, node := range cg.Nodes() {
-		resourceState.Resources = append(resourceState.Resources, model.ResourceState{
-			ID: model.ResourceID{
-				Cluster: state.Cluster,
-				Name:    node.Name,
-			},
-			Provider:     "docker",
-			ProviderID:   node.Id,
-			ResourceType: node.EffectiveType(),
-			Status:       resourceStatusFromNode(node.Status),
-			Managed:      true,
-			DependsOn:    node.DependsOn,
-		})
-	}
-	cs.SetResourceState(resourceState)
-
-	ctx := context.Background()
-
-	fmt.Printf("Stopping cluster %q...\n", cluster.Name)
-	if err := cs.StopCluster(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "warning during stop: %s\n", err)
-	}
-	saveState(store, state, cs.GetNodes())
-
-	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
-	if err := cs.TeardownCluster(ctx); err != nil {
-		saveState(store, state, cs.GetNodes())
-		return fmt.Errorf("tearing down cluster: %w", err)
-	}
-
-	if err := store.Remove(cluster.Name); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to remove state: %s\n", err)
+	if !result.Success {
+		if result.Error == "" {
+			result.Error = "leader rejected teardown"
+		}
+		return fmt.Errorf("tearing down cluster: %s", result.Error)
 	}
 
 	cleanObjectTmpDir()
@@ -686,7 +631,27 @@ func initClusterClient(cc *consul.ConsulController, clusterName string) (*actorC
 	return client, nil
 }
 
-func leaderRequest(client *actorCtrl.ActorSysController, clusterName string, msg interface{}) (interface{}, error) {
+type requestClient interface {
+	Request(identity, kind string, msg interface{}, opts ...cluster.GrainCallOption) (interface{}, error)
+}
+
+type applyClient interface {
+	requestClient
+	Shutdown()
+}
+
+var (
+	requireConsulForApply = requireConsul
+	newApplyClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
+		return initClusterClient(cc, clusterName)
+	}
+	requireConsulForDown = requireConsul
+	newDownClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
+		return initClusterClient(cc, clusterName)
+	}
+)
+
+func leaderRequest(client requestClient, clusterName string, msg interface{}) (interface{}, error) {
 	return client.Request(clusterName, "Leader", msg, cluster.WithTimeout(10*time.Second))
 }
 
@@ -721,93 +686,96 @@ func runOps(args []string, varFlags []string, varFileFlags []string) error {
 	return runOpsList(client, clstr.Name)
 }
 
-func runOpsList(client *actorCtrl.ActorSysController, clusterName string) error {
+func runOpsList(client requestClient, clusterName string) error {
 	resp, err := leaderRequest(client, clusterName, &pb.ListOperationsRequest{ClusterName: clusterName})
 	if err != nil {
-		return fmt.Errorf("listing operations: %w", err)
+		return sanitizeCLIError(fmt.Errorf("listing operations: %w", err))
 	}
 
 	list, ok := resp.(*pb.ListOperationsResponse)
 	if !ok {
 		return fmt.Errorf("unexpected response type: %T", resp)
 	}
+	return renderOpsList(os.Stdout, list)
+}
 
-	if len(list.Operations) == 0 {
-		fmt.Println("No operations found.")
+func renderOpsList(w io.Writer, list *pb.ListOperationsResponse) error {
+	if list == nil || len(list.Operations) == 0 {
+		fmt.Fprintln(w, "No operations found.")
 		return nil
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tTYPE\tSTATUS\tREVISION\tTASKS\tCREATED")
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tTYPE\tSTATUS\tREVISION\tTASKS\tCREATED")
 	for _, op := range list.Operations {
-		id := op.Id
-		if len(id) > 8 {
-			id = id[:8]
-		}
-		rev := op.Revision
-		if len(rev) > 8 {
-			rev = rev[:8]
-		}
+		id := truncateRedacted(op.Id, 8)
+		rev := truncateRedacted(op.Revision, 8)
 		tasks := fmt.Sprintf("%d/%d", op.SucceededTasks, op.TotalTasks)
 		if op.FailedTasks > 0 {
 			tasks += fmt.Sprintf(" (%d failed)", op.FailedTasks)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", id, op.Type, op.Status, rev, tasks, op.CreatedAt)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", id, cliRedact(op.Type), cliRedact(op.Status), rev, tasks, cliRedact(op.CreatedAt))
 	}
-	w.Flush()
+	tw.Flush()
 
 	return nil
 }
 
-func runOpsDetail(client *actorCtrl.ActorSysController, clusterName string, opID string) error {
+func runOpsDetail(client requestClient, clusterName string, opID string) error {
 	resp, err := leaderRequest(client, clusterName, &pb.GetOperationRequest{OperationId: opID})
 	if err != nil {
-		return fmt.Errorf("getting operation: %w", err)
+		return sanitizeCLIError(fmt.Errorf("getting operation: %w", err))
 	}
 
 	detail, ok := resp.(*pb.GetOperationResponse)
 	if !ok {
 		return fmt.Errorf("unexpected response type: %T", resp)
 	}
+	return renderOpsDetail(os.Stdout, detail)
+}
 
+func renderOpsDetail(w io.Writer, detail *pb.GetOperationResponse) error {
+	if detail == nil {
+		return fmt.Errorf("empty operation response")
+	}
 	if detail.Error != "" {
-		return fmt.Errorf("%s", detail.Error)
+		return fmt.Errorf("%s", cliRedact(detail.Error))
 	}
 
 	op := detail.Operation
-	fmt.Printf("Operation: %s\n", op.Id)
-	fmt.Printf("Cluster:   %s\n", op.ClusterName)
-	fmt.Printf("Type:      %s\n", op.Type)
-	fmt.Printf("Status:    %s\n", op.Status)
-	fmt.Printf("Revision:  %s\n", op.Revision)
-	fmt.Printf("Created:   %s\n", op.CreatedAt)
+	if op == nil {
+		return fmt.Errorf("operation detail missing")
+	}
+	fmt.Fprintf(w, "Operation: %s\n", cliRedact(op.Id))
+	fmt.Fprintf(w, "Cluster:   %s\n", cliRedact(op.ClusterName))
+	fmt.Fprintf(w, "Type:      %s\n", cliRedact(op.Type))
+	fmt.Fprintf(w, "Status:    %s\n", cliRedact(op.Status))
+	fmt.Fprintf(w, "Revision:  %s\n", cliRedact(op.Revision))
+	fmt.Fprintf(w, "Created:   %s\n", cliRedact(op.CreatedAt))
 	if op.StartedAt != "" {
-		fmt.Printf("Started:   %s\n", op.StartedAt)
+		fmt.Fprintf(w, "Started:   %s\n", cliRedact(op.StartedAt))
 	}
 	if op.CompletedAt != "" {
-		fmt.Printf("Completed: %s\n", op.CompletedAt)
+		fmt.Fprintf(w, "Completed: %s\n", cliRedact(op.CompletedAt))
 	}
 	if op.FencingToken != "" && op.FencingToken != "0" {
-		fmt.Printf("Fencing:   %s\n", op.FencingToken)
+		fmt.Fprintf(w, "Fencing:   %s\n", cliRedact(op.FencingToken))
 	}
 
 	if len(op.Tasks) > 0 {
-		fmt.Printf("\nTasks (%d):\n", len(op.Tasks))
-		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "  RESOURCE\tACTION\tSTATUS\tATTEMPTS\tPROVIDER ID\tERROR")
+		fmt.Fprintf(w, "\nTasks (%d):\n", len(op.Tasks))
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "  RESOURCE\tACTION\tSTATUS\tATTEMPTS\tPROVIDER ID\tERROR")
 		for _, t := range op.Tasks {
-			provID := t.ProviderId
-			if len(provID) > 12 {
-				provID = provID[:12]
+			provID := truncateRedacted(t.ProviderId, 12)
+			errMsg := truncateRedacted(t.Error, 40)
+			if len(cliRedact(t.Error)) > 40 && !strings.HasSuffix(errMsg, secret.Marker) {
+				errMsg += "..."
 			}
-			errMsg := t.Error
-			if len(errMsg) > 40 {
-				errMsg = errMsg[:40] + "..."
-			}
-			fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\t%s\n",
-				t.ResourceName, t.Action, t.Status, t.Attempts, provID, errMsg)
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%d\t%s\t%s\n",
+				cliRedact(t.ResourceName), cliRedact(t.Action), cliRedact(t.Status), t.Attempts, provID, errMsg)
 		}
-		w.Flush()
+		tw.Flush()
 	}
 
 	return nil
@@ -848,22 +816,59 @@ func runStatus(args []string, varFlags []string, varFileFlags []string) error {
 		return fmt.Errorf("unexpected response type: %T", resp)
 	}
 
-	fmt.Printf("Cluster: %s\n", status.ClusterName)
-	fmt.Printf("Network: %s\n", status.Network)
-	fmt.Printf("Nodes:   %d\n\n", len(status.Nodes))
+	printClusterStatus(os.Stdout, status)
+	return nil
+}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NODE\tID\tSTATUS")
+func printClusterStatus(w io.Writer, status *pb.ClusterStatusResponse) {
+	if !status.Ready {
+		fmt.Fprintln(w, "Status: Not Ready")
+		if status.ReadinessReason != "" {
+			fmt.Fprintf(w, "Reason: %s\n", status.ReadinessReason)
+		}
+		if status.ReadinessMessage != "" {
+			fmt.Fprintf(w, "Message: %s\n", status.ReadinessMessage)
+		}
+	}
+	if status.ClusterName != "" {
+		fmt.Fprintf(w, "Cluster: %s\n", status.ClusterName)
+	}
+	if status.Network != "" {
+		fmt.Fprintf(w, "Network: %s\n", status.Network)
+	}
+	if status.Ready {
+		fmt.Fprintf(w, "Nodes:   %d\n", len(status.Nodes))
+	}
+	if retention := status.DesiredRetention; retention != nil {
+		fmt.Fprintf(w, "Desired Revisions: %d (retention %d)\n", retention.RetainedRevisions, retention.ConfiguredRetention)
+		if retention.PruneRunsTotal > 0 {
+			fmt.Fprintf(w, "Prune Runs: %d, Pruned Revisions: %d\n", retention.PruneRunsTotal, retention.PrunedRevisionsTotal)
+		}
+		if retention.PruneFailuresTotal > 0 {
+			fmt.Fprintf(w, "Prune Failures: %d\n", retention.PruneFailuresTotal)
+		}
+		if retention.LastPruneError != "" {
+			fmt.Fprintf(w, "Last Prune Error: %s\n", retention.LastPruneError)
+		}
+		if retention.StatusError != "" {
+			fmt.Fprintf(w, "Retention Status Error: %s\n", retention.StatusError)
+		}
+	}
+	fmt.Fprintln(w)
+
+	if len(status.Nodes) == 0 {
+		return
+	}
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "NODE\tID\tSTATUS")
 	for _, n := range status.Nodes {
 		id := n.Id
 		if len(id) > 12 {
 			id = id[:12]
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\n", n.Name, id, n.Status)
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", n.Name, id, n.Status)
 	}
-	w.Flush()
-
-	return nil
+	tw.Flush()
 }
 
 func runConvergence(args []string, varFlags []string, varFileFlags []string) error {
@@ -977,48 +982,222 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		return fmt.Errorf("usage: helios apply <manifest>")
 	}
 
-	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	desired, err := loadDesiredStateForCLI(args[0], varFlags, varFileFlags)
+	if err != nil {
+		return err
+	}
+	binding, err := bindDesiredSnapshot(desired)
 	if err != nil {
 		return err
 	}
 
-	desired, err := clusterFromManifest(manifest)
+	cc, err := requireConsulForApply()
 	if err != nil {
 		return err
 	}
-
-	cc, err := requireConsul()
-	if err != nil {
-		return err
-	}
-
-	client, err := initClusterClient(cc, desired.Name)
+	client, err := newApplyClient(cc, desired.ClusterName)
 	if err != nil {
 		return err
 	}
 	defer client.Shutdown()
 
-	absPath, err := filepath.Abs(args[0])
-	if err != nil {
-		return err
-	}
-
-	planResp, err := leaderRequest(client, desired.Name, &pb.PlanUpdateRequest{ManifestPath: absPath})
+	// Bind planning and apply to one immutable snapshot. The leader must not
+	// re-read the manifest: doing so loses CLI variable overrides and can apply
+	// a different configuration than the one just reviewed. Requests omit
+	// manifest_path so an older leader cannot fall back to its local manifest.
+	planResp, err := leaderRequest(client, desired.ClusterName, binding.planRequest())
 	if err != nil {
 		return fmt.Errorf("requesting plan: %w", err)
 	}
 
-	plan, ok := planResp.(*pb.PlanUpdateResponse)
-	if !ok {
-		return fmt.Errorf("unexpected response type: %T", planResp)
+	plan, err := decodePlanResponse(planResp)
+	if err != nil {
+		return err
+	}
+	if err := validatePlanResponse(plan, binding.revision, binding.digest); err != nil {
+		return err
 	}
 
+	renderPlan(plan)
 	if !plan.HasChanges {
-		fmt.Println("No changes detected. Cluster is up to date.")
 		return nil
 	}
 
-	fmt.Printf("Plan: %s\n\n", plan.Summary)
+	fmt.Printf("\nApplying changes to cluster %q...\n", desired.ClusterName)
+	applyResp, err := leaderRequest(client, desired.ClusterName, binding.applyRequest())
+	if err != nil {
+		return fmt.Errorf("applying plan: %w", err)
+	}
+
+	result, err := decodeApplyResponse(applyResp)
+	if err != nil {
+		return err
+	}
+
+	if !result.Success {
+		return fmt.Errorf("apply failed: %s", result.Error)
+	}
+	if err := validateApplyResponse(result, binding.revision, binding.digest); err != nil {
+		return err
+	}
+
+	fmt.Printf("Cluster %q updated successfully\n", desired.ClusterName)
+	return nil
+}
+
+func decodePlanResponse(resp interface{}) (*pb.PlanUpdateResponse, error) {
+	plan, ok := resp.(*pb.PlanUpdateResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp)
+	}
+	return plan, nil
+}
+
+func decodeApplyResponse(resp interface{}) (*pb.OperationResponse, error) {
+	result, ok := resp.(*pb.OperationResponse)
+	if !ok {
+		return nil, fmt.Errorf("unexpected response type: %T", resp)
+	}
+	return result, nil
+}
+
+func configureCLIRedactorFromCluster(cluster *model.HCluster) {
+	if cluster == nil {
+		return
+	}
+	if cliSecretRedactor == nil {
+		cliSecretRedactor = secret.NewRedactor()
+	}
+	for _, svc := range cluster.Services {
+		for key, value := range svc.Environment {
+			if value != "" && secret.IsSensitiveKey(key) && !secret.IsVaultReference(value) {
+				cliSecretRedactor.Add(value)
+			}
+		}
+		if svc.Build != nil {
+			for key, value := range svc.Build.Args {
+				if value != "" && secret.IsSensitiveKey(key) && !secret.IsVaultReference(value) {
+					cliSecretRedactor.Add(value)
+				}
+			}
+		}
+	}
+}
+
+type snapshotBinding struct {
+	snapshot []byte
+	revision string
+	digest   string
+}
+
+func loadDesiredStateForCLI(path string, varFlags []string, varFileFlags []string) (*model.DesiredState, error) {
+	manifest, err := loadManifest(path, varFlags, varFileFlags)
+	if err != nil {
+		return nil, err
+	}
+	cluster, err := clusterFromManifest(manifest)
+	if err != nil {
+		return nil, err
+	}
+	configureCLIRedactorFromCluster(cluster)
+	return model.NewDesiredState(*cluster), nil
+}
+
+func bindDesiredSnapshot(desired *model.DesiredState) (snapshotBinding, error) {
+	snapshot, err := desiredSnapshot(desired)
+	if err != nil {
+		return snapshotBinding{}, err
+	}
+	return snapshotBinding{
+		snapshot: snapshot,
+		revision: desired.Revision,
+		digest:   snapshotDigest(snapshot),
+	}, nil
+}
+
+func (b snapshotBinding) planRequest() *pb.PlanUpdateRequest {
+	return &pb.PlanUpdateRequest{
+		DesiredState:    b.snapshot,
+		DesiredRevision: b.revision,
+		SnapshotSha256:  b.digest,
+	}
+}
+
+func (b snapshotBinding) applyRequest() *pb.ApplyPlanRequest {
+	return &pb.ApplyPlanRequest{
+		DesiredState:    b.snapshot,
+		DesiredRevision: b.revision,
+		SnapshotSha256:  b.digest,
+	}
+}
+
+func desiredSnapshot(desired *model.DesiredState) ([]byte, error) {
+	if desired == nil {
+		return nil, fmt.Errorf("desired state is nil")
+	}
+	snapshot, err := desired.Marshal()
+	if err != nil {
+		return nil, fmt.Errorf("encoding desired state: %w", err)
+	}
+	return snapshot, nil
+}
+
+func snapshotDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func validateApplyResponse(result *pb.OperationResponse, expectedRevision, expectedDigest string) error {
+	if result == nil {
+		return fmt.Errorf("apply failed: empty response from leader")
+	}
+	// An older leader does not understand snapshot binding and may have applied
+	// its local manifest instead. Fail closed rather than report success for the
+	// reviewed snapshot.
+	if result.DesiredRevision == "" {
+		return fmt.Errorf("apply failed: leader did not confirm the applied desired revision")
+	}
+	if expectedRevision != "" && result.DesiredRevision != expectedRevision {
+		return fmt.Errorf("apply revision mismatch: requested %q, leader applied %q", expectedRevision, result.DesiredRevision)
+	}
+	if result.SnapshotSha256 == "" {
+		return fmt.Errorf("apply failed: leader did not return an applied snapshot digest")
+	}
+	if expectedDigest != "" && result.SnapshotSha256 != expectedDigest {
+		return fmt.Errorf("apply snapshot mismatch: requested %q, leader applied %q", expectedDigest, result.SnapshotSha256)
+	}
+	return nil
+}
+
+func validatePlanResponse(plan *pb.PlanUpdateResponse, expectedRevision, expectedDigest string) error {
+	if plan == nil {
+		return fmt.Errorf("planning failed: empty response from leader")
+	}
+	if plan.Error != "" {
+		return fmt.Errorf("planning failed: %s", plan.Error)
+	}
+	if plan.DesiredRevision == "" {
+		return fmt.Errorf("planning failed: leader did not return a desired revision")
+	}
+	if expectedRevision != "" && plan.DesiredRevision != expectedRevision {
+		return fmt.Errorf("planning revision mismatch: requested %q, leader planned %q", expectedRevision, plan.DesiredRevision)
+	}
+	if plan.SnapshotSha256 == "" {
+		return fmt.Errorf("planning failed: leader did not return a snapshot digest")
+	}
+	if expectedDigest != "" && plan.SnapshotSha256 != expectedDigest {
+		return fmt.Errorf("planning snapshot mismatch: requested %q, leader planned %q", expectedDigest, plan.SnapshotSha256)
+	}
+	return nil
+}
+
+func renderPlan(plan *pb.PlanUpdateResponse) {
+	if planIsCleanNoop(plan) {
+		fmt.Println("No changes detected. Cluster is up to date.")
+		return
+	}
+
+	fmt.Printf("Plan: %s\n\n", cliRedact(plan.Summary))
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "LEVEL\tSERVICE\tOP\tREASON")
@@ -1027,25 +1206,19 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		if reason == "" {
 			reason = "-"
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", action.Level, action.Name, action.Op, reason)
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", action.Level, cliRedact(action.Name), cliRedact(action.Op), cliRedact(reason))
 	}
 	w.Flush()
+}
 
-	fmt.Printf("\nApplying changes to cluster %q...\n", desired.Name)
-	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{ManifestPath: absPath})
-	if err != nil {
-		return fmt.Errorf("applying plan: %w", err)
+func planIsCleanNoop(plan *pb.PlanUpdateResponse) bool {
+	if plan == nil || plan.Error != "" || plan.HasChanges {
+		return false
 	}
-
-	result, ok := applyResp.(*pb.OperationResponse)
-	if !ok {
-		return fmt.Errorf("unexpected response type: %T", applyResp)
+	for _, action := range plan.Actions {
+		if action.Op != string(infra.InfraOpNoop) {
+			return false
+		}
 	}
-
-	if !result.Success {
-		return fmt.Errorf("apply failed: %s", result.Error)
-	}
-
-	fmt.Printf("Cluster %q updated successfully\n", desired.Name)
-	return nil
+	return true
 }

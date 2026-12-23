@@ -294,8 +294,9 @@ func (cg *ClusterGraph) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// UnmarshalJSON deserializes a ClusterGraph from JSON.
-// Returns an error for unsupported schema versions.
+// UnmarshalJSON deserializes and validates a ClusterGraph from JSON.
+// The serialized node list and dependency topology must describe exactly the
+// same identities and edges; neither side is trusted independently.
 func (cg *ClusterGraph) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		SchemaVersion int `json:"schema_version"`
@@ -312,13 +313,14 @@ func (cg *ClusterGraph) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	topo, err := New(sg.Dependencies)
-	if err != nil {
-		return fmt.Errorf("reconstruct topology: %w", err)
-	}
-
 	nodeMap := make(map[string]*compute.Node, len(sg.Nodes))
 	for _, n := range sg.Nodes {
+		if n == nil {
+			return fmt.Errorf("graph contains a nil node")
+		}
+		if n.Name == "" {
+			return fmt.Errorf("graph contains a node with an empty name")
+		}
 		key := compute.ResourceKey(n)
 		if _, exists := nodeMap[key]; exists {
 			return fmt.Errorf("duplicate resource identity %q", key)
@@ -326,13 +328,50 @@ func (cg *ClusterGraph) UnmarshalJSON(data []byte) error {
 		nodeMap[key] = n
 	}
 
-	for _, key := range topo.NodeNames() {
+	for key := range sg.Dependencies {
 		if _, ok := nodeMap[key]; !ok {
-			return fmt.Errorf("topology node %q has no matching compute node", key)
+			return fmt.Errorf("dependency entry %q has no matching compute node", key)
 		}
 	}
-	if len(nodeMap) != len(topo.NodeNames()) {
-		return fmt.Errorf("node count %d does not match topology count %d", len(nodeMap), len(topo.NodeNames()))
+	if len(sg.Dependencies) != len(nodeMap) {
+		missing := make([]string, 0)
+		for key := range nodeMap {
+			if _, ok := sg.Dependencies[key]; !ok {
+				missing = append(missing, key)
+			}
+		}
+		sort.Strings(missing)
+		return fmt.Errorf("topology is missing dependency entries for nodes: %v", missing)
+	}
+
+	keysByName := make(map[string][]string, len(nodeMap))
+	keySet := make(map[string]bool, len(nodeMap))
+	for key, n := range nodeMap {
+		keySet[key] = true
+		keysByName[n.Name] = append(keysByName[n.Name], key)
+	}
+	for name := range keysByName {
+		sort.Strings(keysByName[name])
+	}
+
+	canonicalDeps := make(map[string][]string, len(nodeMap))
+	for key, n := range nodeMap {
+		fromNode := dedupeStrings(resolveNodeDependencies(n, keysByName, keySet))
+		fromTopology := dedupeStrings(append([]string(nil), sg.Dependencies[key]...))
+		sort.Strings(fromNode)
+		sort.Strings(fromTopology)
+		if strings.Join(fromNode, "\x00") != strings.Join(fromTopology, "\x00") {
+			return fmt.Errorf("node %q dependencies %v do not match serialized topology %v", key, fromNode, fromTopology)
+		}
+		canonicalDeps[key] = fromTopology
+	}
+
+	topo, err := New(canonicalDeps)
+	if err != nil {
+		return fmt.Errorf("reconstruct topology: %w", err)
+	}
+	if err := topo.Validate(); err != nil {
+		return fmt.Errorf("validate topology: %w", err)
 	}
 
 	cg.topology = topo

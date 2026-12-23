@@ -3,6 +3,7 @@ package consul
 import (
 	"fmt"
 	"os"
+	"sync"
 
 	"github.com/hashicorp/consul/api"
 )
@@ -11,6 +12,9 @@ type ConsulController struct {
 	client *api.Client
 	addr   string
 	config *api.Config
+
+	locksMu        sync.Mutex
+	bootstrapLocks map[string]*BootstrapLockLease
 }
 
 func NewConsulController() (*ConsulController, error) {
@@ -89,33 +93,6 @@ func (c *ConsulController) ClusterProviderConfig() *api.Config {
 
 func bootstrapLockKey(cluster string) string {
 	return fmt.Sprintf("helios/bootstrap/%s/lock", cluster)
-}
-
-func (c *ConsulController) SetBootstrapLock(cluster string) error {
-	_, err := c.client.KV().Put(&api.KVPair{
-		Key:   bootstrapLockKey(cluster),
-		Value: []byte("locked"),
-	}, nil)
-	if err != nil {
-		return fmt.Errorf("setting bootstrap lock: %w", err)
-	}
-	return nil
-}
-
-func (c *ConsulController) ReleaseBootstrapLock(cluster string) error {
-	_, err := c.client.KV().Delete(bootstrapLockKey(cluster), nil)
-	if err != nil {
-		return fmt.Errorf("releasing bootstrap lock: %w", err)
-	}
-	return nil
-}
-
-func (c *ConsulController) IsBootstrapLocked(cluster string) (bool, error) {
-	pair, _, err := c.client.KV().Get(bootstrapLockKey(cluster), nil)
-	if err != nil {
-		return false, fmt.Errorf("checking bootstrap lock: %w", err)
-	}
-	return pair != nil, nil
 }
 
 // CASKey performs a compare-and-swap write that only succeeds if the key
