@@ -171,9 +171,9 @@ The API image was removed because no API server exists. `bin/helios/local.cluste
 
 **`pkg/api/proto/helios.proto`** — defines protobuf messages for cluster, plan, status, operation, and convergence RPC-shaped payloads. `pkg/api/proto/helios.pb.go` is the generated, tracked Go representation. There are currently no protobuf `service`/RPC declarations.
 
-## Consul KV Migration (`pkg/controller/consul/migration.go`)
+## Consul KV Migration (`pkg/controller/consul/migration.go`, `migration_progress.go`, `migration_backup.go`, `migration_rollback.go`)
 
-The `Migrator` converts legacy Consul KV records (v0: `ClusterMeta` + `NodeState[]`) to the current schema (v1: `ClusterResourceState` with `ResourceState[]`).
+The `Migrator` converts legacy Consul KV records (v0: `ClusterMeta` + `NodeState[]`) to the current schema (v1: `ClusterResourceState` with `ResourceState[]`). Legacy cluster/node keys are retained; migration adds the current resource records rather than replacing the legacy tree. At the implementation head these operations are Go methods on `Migrator`; no CLI command invokes them.
 
 **Key schema evolution:**
 
@@ -185,17 +185,108 @@ The `Migrator` converts legacy Consul KV records (v0: `ClusterMeta` + `NodeState
 | — | `helios/clusters/{name}/desired/revisions/{rev}` → immutable snapshots |
 | — | `helios/clusters/{name}/resources/state` → `ClusterResourceState` |
 | — | `helios/clusters/{name}/resources/items/{name}` → individual `ResourceState` |
+| — | `helios/clusters/{name}/config/current` → `LeaderConfigSnapshot` (copied by backups when present) |
+
+Migration-control and rollback keys live outside the cluster tree:
+
+```
+helios/migration/version                                  → global migration version (JSON integer)
+helios/migration/progress/{cluster}                       → per-cluster MigrationProgress
+helios/migration/backup/{cluster}/{backupID}/             → validated cluster-key copies
+helios/migration/backup/{cluster}/{backupID}/manifest.json → backup manifest and checksums
+helios/migration/staging/{cluster}/{id}/data/             → staged backup being restored
+helios/migration/staging/{cluster}/{id}/before/           → pre-rollback snapshot for recovery
+helios/migration/recovery/{cluster}                       → rollback recovery marker
+```
+
+Backup IDs combine a UTC nanosecond timestamp with 8 crypto-random bytes encoded as 16 hex characters, removing the previous second-resolution collision mode. Staging IDs use the same timestamp-plus-random-suffix construction. `MigrationVersion` is `1`; `MigrationVersionKey` is `helios/migration/version`.
 
 **Migration flow:**
-1. `Inventory()` lists all keys grouped by cluster
-2. `NeedsMigration(cluster)` checks for legacy state without resource state
-3. `Backup(cluster)` copies all keys to `helios/migration/backup/{cluster}/{timestamp}/`
-4. `MigrateCluster(cluster, opts)` converts nodes → resources, validates status values, writes `ClusterResourceState`
-5. `Rollback(cluster, backupPrefix)` restores from backup
-6. `ValidateRecord(key, data)` identifies record type and reports incompatibilities
-7. `MigrateAll(opts)` runs for all clusters; supports `DryRun` mode
+1. `Inventory()` lists keys under `helios/clusters/`, grouped by their first path segment; `MigrateAll` also enumerates clusters from that prefix via `ListClusters()`.
+2. `NeedsMigration(cluster)` classifies legacy, current, mixed-version, and in-progress state.
+3. `MigrateCluster(cluster, opts)` validates cluster metadata/nodes, claims per-cluster progress, takes a validated backup, writes `ClusterResourceState`, and marks progress complete. Re-runs are idempotent.
+4. `MigrateAll(opts)` runs every cluster in sorted order and advances the global version only after all clusters are complete.
+5. `Rollback(cluster, backupPrefix)` validates the entire backup, stages the restore and a pre-rollback snapshot, then swaps them into place with recovery protection.
+6. `ValidateRecord(key, data)` identifies a record's type and reports incompatibilities. It is a type probe, not a cluster-identity or checksum validator.
 
-**Status mapping:** `UP`/`CREATED` → Active, `DESTROYED` → Destroyed, `ERROR` → Failed, all others → Pending.
+### Per-cluster progress and resumable steps
+
+`helios/migration/progress/{cluster}` is a `MigrationProgress` record containing cluster ID/name, `source_version` (currently `0`), `target_version` (`1`), status (`in_progress`, `completed`, `failed`), phase, backup key, owner, source revision/network/manifest, timestamps, last error, and step records. Phases are `inventory`, `validate`, `backup`, `write-resource`, `write-progress`, and `completed`; steps use `pending`, `in_progress`, `completed`, or `failed` with per-step timestamps and errors. The initial inventory and validation steps are recorded as completed before the backup step begins.
+
+Progress creation uses create-only CAS (`ModifyIndex == 0`). Existing progress is claimed with a CAS against its current `ModifyIndex`; concurrent modification retries up to `maxCASRetries = 8`. A different owner cannot claim an `in_progress` record updated less than the 5-minute `migrationProgressLease` ago; stale or failed records can be reclaimed. Completed progress always short-circuits to the idempotent skip path. Reclamation is a handoff, not an advisory lease: every `writeProgress` call re-reads the persisted record and refuses to write if it disappeared or its owner no longer matches the caller, returning `errMigrationOwnershipLost`. The owner check is applied before the CAS and retried up to 8 times against the latest `ModifyIndex`, so the old owner cannot overwrite the new owner's progress after a lease handoff (`TestStaleMigrationOwnerCannotOverwriteReclaimedProgress`). A backup in flight under the old owner can still finish, but subsequent progress writes fail; the stale owner cannot mark the migration complete.
+
+Each step is persisted before its work and marked complete afterward. An interrupted backup is repeated, but a completed backup step with a recorded `BackupKey` is reused so resume does not create another backup. `ensureResourceState` accepts an already-written resource state only when its cluster identity and resource set match the legacy source; a mismatched or partial pre-existing resource state is an error. The terminal `write-progress` step marks the record completed last, so an interruption before that point remains resumable and is never mistaken for completion.
+
+### Status mapping and metadata preservation
+
+| Legacy `NodeState.Status` | `ResourceState.Status` |
+|---|---|
+| `INIT` | `pending` |
+| `READY` | `pending` |
+| `CREATED` | `creating` |
+| `UPDATING` | `updating` |
+| `UP` | `active` |
+| `DOWN` | `unknown` |
+| `DESTROYED` | `destroyed` |
+| `ERROR` | `failed` |
+| empty | `unknown` |
+
+`INIT` and `READY` intentionally collapse to `pending`; `DOWN` becomes `unknown` rather than remaining active; empty status also becomes `unknown`. Unknown non-empty statuses are rejected by validation before any migration writes. The original status is retained in `ResourceState.Outputs["legacy_status"]`, so the collapse is auditable. Dependencies and container ID are copied (`DependsOn`, `ProviderID`), resources are marked managed with provider `docker`, and a non-empty container ID gets a `LastObservation` with `found`/`unknown` health. Cluster ID comes from legacy metadata (falling back to the cluster name), while source revision, network, and manifest are copied into the progress record. Resource timestamps are set to migration time; `NodeState` has no creation timestamp to preserve.
+
+### Mixed-version and partial-failure behavior
+
+`NeedsMigration` distinguishes these cases:
+
+| State | Behavior |
+|---|---|
+| Legacy metadata exists, no resource state, no progress | Migrate. |
+| Legacy and resource state both exist without progress | Error: conflicting mixed-version state; no migration writes. |
+| Current resource/desired state only, no legacy metadata | Skip with `no legacy state found`. |
+| Incomplete progress exists | Resume; legacy and already-written current records may coexist. |
+| Completed progress exists | Skip as `migration already completed`, even if legacy keys remain. |
+| Progress exists but legacy metadata is missing | Error rather than recreating or deleting state. |
+| Legacy metadata identity does not match the key's cluster | Error. |
+
+A backup taken from a migrated cluster can legitimately contain both legacy and current-format records; each record is validated by type, so mixed versions inside a backup are not blindly accepted or rejected. A backup manifest whose `target_version` is newer than the supported `MigrationVersion` is rejected. Per-cluster migration failures are isolated in `MigrateAll`: successful clusters stay migrated, failed clusters keep non-complete progress, and the report retains per-cluster errors/skips. The global version is not advanced on any error or incomplete result. `MigrateAll` separately checks each enumerated cluster's progress record, so a skipped cluster that has no completed progress record (for example a new-format-only cluster) also prevents advancement. A failed run does not downgrade or clear a version written by an earlier successful run. Re-running resumes failed/incomplete clusters without duplicating completed work.
+
+### Dry-run semantics
+
+`MigrationOptions{DryRun: true}` performs the same initial cluster-name, `NeedsMigration`, metadata/node loading, and legacy validation as a real run, then stops before claiming progress or writing anything. It creates no progress, backup, resource, staging, recovery, or global-version records. The returned `MigrationResult` is distinguishable from an executed migration:
+
+| Field | Dry-run that finds work | Executed migration |
+|---|---|---|
+| `DryRun` | `true` | `false` |
+| `WouldMigrate` | `true` | `false` |
+| `Executed` | `false` | `true` only after writes and completion succeed |
+| `Migrated` | `false` | `true` after successful completion |
+| `BackupKey` | empty | the reused or newly created backup prefix |
+
+A dry-run against an already-completed cluster takes the normal skip path: `Skipped=true`, `Migrated=true`, `WouldMigrate=false`, and no writes. A failed dry-run returns errors with `Executed=false`. `MigrateAll` leaves its report `Version` at `0` for dry runs and never writes `helios/migration/version`.
+
+### Backup format and validation
+
+`Backup(cluster)` lists every key under `helios/clusters/{cluster}/`, requires at least one key, validates each record before writing the backup, and sorts keys for deterministic manifests. Supported records are legacy `state` and `nodes/{name}`, current `resources/state`, `resources/items/{key}`, `desired/current`, `desired/revisions/{rev}`, and `config/current`. Unknown keys, malformed records, wrong-cluster identities, duplicate resources, and invalid statuses abort the backup. Cluster names and relative key paths are validated to reject empty/traversal/backslash/absolute segments.
+
+The `manifest.json` records `backup_id`, cluster ID/name, creation time, source/target versions, a `keys` array of `{key, type, sha256}`, and an aggregate checksum. The aggregate is a SHA-256 over records sorted by key, with key and per-key SHA-256 separated by NUL bytes; record types are not part of that checksum. Every copied key and the manifest itself are read back and SHA-256-verified after writing. Failure removes the incomplete backup tree. Each backup has a unique ID and remains until explicitly deleted; migration and rollback do not prune old backups.
+
+Validation before rollback requires a non-empty backup and manifest, matching backup ID and cluster name, a non-empty cluster ID (and agreement with current legacy metadata when present), `target_version <= MigrationVersion`, a valid aggregate checksum, and at least one data key. Every manifest record must be complete, unique, path-safe, present, type-correct, and match its recorded SHA-256; extra keys absent from the manifest are rejected. No current cluster key is read for modification or deleted until all of these checks pass.
+
+Manifests contain metadata, key names, record types, and hashes rather than record values. Validation errors identify keys, types, and checksum failures without embedding record payloads; `TestBackupPreservesSecretValuesOutOfManifestAndErrors` guards a sentinel secret against leakage in the manifest or rollback error. See [Consul KV Guarantees](consul-kv-guarantees.md) for the underlying CAS consistency and value-size constraints.
+
+### Rollback validation, staging, and recovery
+
+`Rollback(cluster, backupPrefix)` validates the cluster name, then loads any recovery marker before normal backup validation. If the marker is `recovery-required`, it restores the staged `before/` snapshot without first validating the original backup, then reports that the original was restored and requires a fresh rollback call. This ordering is necessary because the backup itself may be missing, malformed, or from another cluster after an interrupted attempt; `TestRollbackRecoveryRequiredRestoresOriginalWithoutValidBackup` proves recovery still completes. Otherwise the prefix must be exactly `helios/migration/backup/{cluster}/{backupID}/` (one non-traversal ID segment), so another cluster's or an escaping prefix is rejected before validation. The full backup checks above then run before any destructive action. Missing, empty, malformed, wrong-cluster, tampered, extra-key, and unsupported-newer-version backups therefore leave current state untouched.
+
+After validation, rollback stages two copies under a unique `helios/migration/staging/{cluster}/{id}/` prefix:
+
+1. Backup data keys (excluding `manifest.json`) go to `data/`, each written and read-back verified.
+2. The entire current `helios/clusters/{cluster}/` tree goes to `before/`, also verified. This snapshot is what makes restoration possible.
+3. Only after both copies succeed, `helios/migration/recovery/{cluster}` is written with the backup/staging prefixes and phase `applying`.
+4. The current cluster tree is deleted, then `data/` is copied back and each restored key is verified. Success removes the recovery marker and staging tree. Keys present now but absent from the backup are removed by the swap.
+
+If deletion has started and a subsequent staging/restore step fails, `restoreOriginalAfterFailedRollback` deletes the partial restore, copies `before/` back (verifying each key), removes staging and the recovery marker on success, and returns an error that says the original state was restored. If restoring the original also fails, the marker is changed to `recovery-required` with the error, and the returned error says recovery is required.
+
+A retry with the same backup while the marker is `applying` reuses the existing staged `data/` and `before/` copies. A different backup is refused while any earlier recovery marker exists. A `recovery-required` retry first restores the original state from `before/`; on success it reports that the earlier rollback required recovery and the caller must invoke rollback again for a fresh attempt. On failure the marker remains for another safe retry. The `recovery-required` path runs before backup-prefix validation, the recovery-marker backup match check, and `validateBackup`; the staged `before/` snapshot is authoritative, so recovery does not depend on the original backup still being valid. Staging or validation failures before the recovery marker exists leave the current tree untouched; recovery records are per-cluster, so one cluster's rollback recovery does not block another cluster.
 
 ## Known Issues
 
