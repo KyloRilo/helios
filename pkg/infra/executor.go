@@ -105,6 +105,43 @@ type operationContext struct {
 	coordinator     OperationCoordinator
 	fencingRejected atomic.Bool
 	redactor        *secret.Redactor
+
+	persistResult func(ActionResult) error
+	persistMu     sync.Mutex
+	persistErr    error
+	persisted     map[string]bool
+}
+
+func (c *operationContext) persist(ar ActionResult) error {
+	if c == nil || c.persistResult == nil || ar.FencingError {
+		return nil
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	if c.persistErr != nil {
+		return c.persistErr
+	}
+	if c.persisted != nil && c.persisted[ar.ResourceName] {
+		return nil
+	}
+	if err := c.persistResult(ar); err != nil {
+		c.persistErr = err
+		return err
+	}
+	if c.persisted == nil {
+		c.persisted = make(map[string]bool)
+	}
+	c.persisted[ar.ResourceName] = true
+	return nil
+}
+
+func (c *operationContext) persistenceFailed() error {
+	if c == nil {
+		return nil
+	}
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	return c.persistErr
 }
 
 const stateLockStripes = 64
@@ -230,6 +267,9 @@ func (e *PlanExecutor) execute(
 			break
 		}
 		if opCtx != nil && opCtx.fencingRejected.Load() {
+			break
+		}
+		if err := opCtx.persistenceFailed(); err != nil {
 			break
 		}
 
@@ -359,28 +399,7 @@ func collectPropertyValue(redactor *secret.Redactor, key string, value any) {
 }
 
 func (e *PlanExecutor) buildLevels(plan *InfraPlan) [][]InfraAction {
-	var creates, deletes []*InfraAction
-	for i := range plan.Actions {
-		a := &plan.Actions[i]
-		switch a.Op {
-		case InfraOpNoop, InfraOpUnknown:
-			continue
-		case InfraOpDelete:
-			deletes = append(deletes, a)
-		default:
-			creates = append(creates, a)
-		}
-	}
-
-	var levels [][]InfraAction
-
-	// Forward dependency order for create/update/replace
-	levels = append(levels, actionLevels(creates, false)...)
-
-	// Reverse dependency order for deletes — dependents removed before deps
-	levels = append(levels, actionLevels(deletes, true)...)
-
-	return levels
+	return plan.ExecutionLevels()
 }
 
 // actionLevels groups actions into topological levels using model/graph.Graph.
@@ -540,17 +559,29 @@ func (e *PlanExecutor) executeAction(
 
 	switch action.Op {
 	case InfraOpCreate:
-		return e.executeCreate(ctx, action, clusterState, opCtx, node)
+		ar = e.executeCreate(ctx, action, clusterState, opCtx, node)
 	case InfraOpUpdate:
-		return e.executeUpdate(ctx, action, clusterState, opCtx, node)
+		ar = e.executeUpdate(ctx, action, clusterState, opCtx, node)
 	case InfraOpReplace:
-		return e.executeReplace(ctx, action, clusterState, opCtx, node)
+		ar = e.executeReplace(ctx, action, clusterState, opCtx, node)
 	case InfraOpDelete:
-		return e.executeDelete(ctx, action, clusterState, opCtx, node)
+		ar = e.executeDelete(ctx, action, clusterState, opCtx, node)
 	case InfraOpNoop, InfraOpUnknown:
 		ar.Success = true
 	}
 
+	return persistActionResult(opCtx, ar)
+}
+
+func persistActionResult(opCtx *operationContext, ar ActionResult) ActionResult {
+	if opCtx == nil {
+		return ar
+	}
+	if err := opCtx.persist(ar); err != nil {
+		ar.Success = false
+		ar.Error = err.Error()
+		return ar
+	}
 	return ar
 }
 

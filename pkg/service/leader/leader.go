@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -682,6 +683,26 @@ func (l *LeaderService) desiredForRequest(manifestPath string, snapshot []byte, 
 	return desired, nil
 }
 
+func planPreviewLevels(plan *infra.InfraPlan) [][]infra.InfraAction {
+	levels := plan.ExecutionLevels()
+	var nonExecuting []infra.InfraAction
+	for _, action := range plan.Actions {
+		if !action.Op.IsMutating() {
+			nonExecuting = append(nonExecuting, action)
+		}
+	}
+	if len(nonExecuting) == 0 {
+		return levels
+	}
+	// The executor skips noop/unknown actions. Keep them visible in previews
+	// without letting them create dependency levels for mutating actions.
+	if len(levels) == 0 {
+		return [][]infra.InfraAction{nonExecuting}
+	}
+	levels[0] = append(levels[0], nonExecuting...)
+	return levels
+}
+
 func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpdateResponse {
 	if err := l.requireLeader(); err != nil {
 		return &pb.PlanUpdateResponse{Error: err.Error()}
@@ -705,7 +726,7 @@ func (l *LeaderService) handlePlanUpdate(msg *pb.PlanUpdateRequest) *pb.PlanUpda
 		DesiredRevision: desired.Revision,
 		SnapshotSha256:  snapshotDigestForResponse(msg.DesiredState),
 	}
-	for i, level := range plan.Levels() {
+	for i, level := range planPreviewLevels(plan) {
 		for _, action := range level {
 			resp.Actions = append(resp.Actions, &pb.PlanAction{
 				Name:   action.ResourceName,
@@ -769,6 +790,12 @@ func (l *LeaderService) handleListOperations(msg *pb.ListOperationsRequest) *pb.
 		return &pb.ListOperationsResponse{}
 	}
 	ops := l.raft.FSM().ListOperations(msg.ClusterName)
+	sort.Slice(ops, func(i, j int) bool {
+		if ops[i].CreatedAt.Equal(ops[j].CreatedAt) {
+			return ops[i].ID < ops[j].ID
+		}
+		return ops[i].CreatedAt.After(ops[j].CreatedAt)
+	})
 	resp := &pb.ListOperationsResponse{
 		Operations: make([]*pb.OperationSummary, len(ops)),
 	}
@@ -1015,6 +1042,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 	normalLeader := !args.Stub && args.Conf != nil && args.Conf.ManifestPath == ""
 	if normalLeader {
 		coreArgs.HydrationRequired = true
+		coreArgs.RequireOperationCoordinator = true
 	}
 	cs := core.NewCoreService(ctx, coreArgs)
 
@@ -1071,6 +1099,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 			return nil, fmt.Errorf("leader: raft init: %w", err)
 		}
 		l.raft = raftSvc
+		l.core.SetOperationCoordinator(heliosRaft.NewOperationCoordinator(raftSvc))
 	}
 
 	// Normal (non-bootstrap) leaders use Consul for durable desired/resource

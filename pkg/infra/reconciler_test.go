@@ -3,6 +3,7 @@ package infra
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model"
@@ -671,5 +672,160 @@ func TestReconciler_WithoutExpanders_SkipsExpansion(t *testing.T) {
 
 	if !result.IsConverged() {
 		t.Errorf("expected converged without expanders, got %s", result.Status)
+	}
+}
+
+func TestReconciler_AutoCorrectUsesDurableCoordinator(t *testing.T) {
+	coord := &recordingCoordinator{}
+	prov := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			coord.mu.Lock()
+			defer coord.mu.Unlock()
+			if coord.submitted == nil {
+				t.Fatal("provider mutation happened before durable submit")
+			}
+			return "id-web", nil
+		},
+	}
+	rc := newExecRC(prov)
+	reconciler := NewReconciler(
+		NewClusterObserver(rc),
+		NewInfraPlanner(),
+		NewOperationExecutor(NewPlanExecutor(rc)),
+		WithReconcilePolicy(PolicyAutoCorrect),
+		WithOperationCoordinator(coord),
+	)
+
+	desired := &model.DesiredState{
+		ClusterName: "prod",
+		Revision:    "rev2",
+		Resources: []model.DesiredResource{
+			{ID: model.ResourceID{Cluster: "prod", Name: "web"}, Provider: "docker", Service: model.ServiceSpec{Image: "nginx:1.25"}},
+		},
+	}
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "container-1"
+	crs := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+
+	result := reconciler.Reconcile(context.Background(), desired, crs)
+	if result.Status != ReconcileCorrected {
+		t.Fatalf("status = %s, error = %s", result.Status, result.Error)
+	}
+	if result.Operation == nil {
+		t.Fatal("expected durable operation")
+	}
+	coord.mu.Lock()
+	defer coord.mu.Unlock()
+	if coord.submitted == nil || coord.submitted.Operation.Type != model.OpTypeApply {
+		t.Fatalf("submitted = %#v", coord.submitted)
+	}
+	if coord.startCalls != 1 || coord.completeCalls != 1 || coord.lastStatus != model.OpSucceeded {
+		t.Fatalf("coordinator calls start=%d complete=%d status=%s", coord.startCalls, coord.completeCalls, coord.lastStatus)
+	}
+	if len(coord.submitted.Operation.Tasks) != 1 {
+		t.Fatalf("tasks = %#v", coord.submitted.Operation.Tasks)
+	}
+}
+
+func TestReconciler_SubmitFailureDoesNotMutateOrReportCorrected(t *testing.T) {
+	coord := &recordingCoordinator{
+		submitFunc: func(ctx context.Context, op *model.Operation) (*SubmittedOperation, error) {
+			return nil, fmt.Errorf("injected submit failure")
+		},
+	}
+	createCalled := false
+	prov := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			createCalled = true
+			return "id-web", nil
+		},
+	}
+	rc := newExecRC(prov)
+	reconciler := NewReconciler(
+		NewClusterObserver(rc),
+		NewInfraPlanner(),
+		NewOperationExecutor(NewPlanExecutor(rc)),
+		WithReconcilePolicy(PolicyAutoCorrect),
+		WithOperationCoordinator(coord),
+	)
+
+	desired := &model.DesiredState{
+		ClusterName: "prod",
+		Revision:    "rev2",
+		Resources: []model.DesiredResource{
+			{ID: model.ResourceID{Cluster: "prod", Name: "web"}, Provider: "docker", Service: model.ServiceSpec{Image: "nginx:1.25"}},
+		},
+	}
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "container-1"
+	crs := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+
+	result := reconciler.Reconcile(context.Background(), desired, crs)
+	if result.Status != ReconcileFailed {
+		t.Fatalf("status = %s, want failed", result.Status)
+	}
+	if !strings.Contains(result.Error, "injected submit failure") {
+		t.Fatalf("error = %q", result.Error)
+	}
+	if createCalled {
+		t.Fatal("provider must not be called after submit failure")
+	}
+	if coord.completeCalls != 0 {
+		t.Fatalf("Complete called %d times", coord.completeCalls)
+	}
+}
+
+func TestReconciler_ProgressPersistenceFailureFailsResult(t *testing.T) {
+	coord := &recordingCoordinator{
+		updateFunc: func(ctx context.Context, lease OperationLease, taskID string, status model.TaskStatus, providerID, errMsg string) error {
+			if status == model.TaskSucceeded {
+				return fmt.Errorf("injected progress failure")
+			}
+			return nil
+		},
+	}
+	prov := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(ctx context.Context, n *compute.Node) (string, error) {
+			return "id-web", nil
+		},
+	}
+	rc := newExecRC(prov)
+	reconciler := NewReconciler(
+		NewClusterObserver(rc),
+		NewInfraPlanner(),
+		NewOperationExecutor(NewPlanExecutor(rc)),
+		WithReconcilePolicy(PolicyAutoCorrect),
+		WithOperationCoordinator(coord),
+	)
+
+	desired := &model.DesiredState{
+		ClusterName: "prod",
+		Revision:    "rev2",
+		Resources: []model.DesiredResource{
+			{ID: model.ResourceID{Cluster: "prod", Name: "web"}, Provider: "docker", Service: model.ServiceSpec{Image: "nginx:1.25"}},
+		},
+	}
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "container-1"
+	crs := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+
+	result := reconciler.Reconcile(context.Background(), desired, crs)
+	if result.Status != ReconcileFailed {
+		t.Fatalf("status = %s, want failed", result.Status)
+	}
+	if !strings.Contains(result.Error, "injected progress failure") {
+		t.Fatalf("error = %q", result.Error)
+	}
+	if coord.completeCalls != 0 {
+		t.Fatalf("Complete called %d times", coord.completeCalls)
 	}
 }

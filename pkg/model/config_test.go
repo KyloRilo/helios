@@ -401,6 +401,24 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	if len(lastService.DependsOn) != 8 {
 		t.Errorf("expected worker to have 8 deps (leaders + consul servers + otel-collector + vault) but got %d: %v", len(lastService.DependsOn), lastService.DependsOn)
 	}
+
+	for i := 1; i <= 2; i++ {
+		worker := services[7+i]
+		expectedName := fmt.Sprintf("helios-worker-%d", i)
+		if worker.Name != expectedName {
+			t.Fatalf("service[%d]: expected %q but got %q", 8+i, expectedName, worker.Name)
+		}
+		if worker.Hostname != expectedName {
+			t.Errorf("%s hostname: expected %q but got %q", expectedName, expectedName, worker.Hostname)
+		}
+		if got := worker.Environment["CONSUL_NODE_NAME"]; got != expectedName {
+			t.Errorf("%s CONSUL_NODE_NAME: expected %q but got %q", expectedName, expectedName, got)
+		}
+		key := filepath.Join(".helios", "tmp", fmt.Sprintf("worker_cfg-%d", i-1))
+		if got := worker.Volumes[key]; got != "/helios/config/config.hcl" {
+			t.Errorf("%s config volume: expected worker_cfg-%d mounted at /helios/config/config.hcl but got %q", expectedName, i-1, got)
+		}
+	}
 }
 
 func TestClusterConfig(t *testing.T) {

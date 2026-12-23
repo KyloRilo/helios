@@ -12,6 +12,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/asynkron/protoactor-go/actor"
+	"github.com/google/uuid"
 )
 
 type ServiceRegistrar interface {
@@ -99,6 +100,9 @@ type CoreService struct {
 	opExecutor *infra.OperationExecutor
 	observer   *infra.ClusterObserver
 	expanders  *infra.ExpanderRegistry
+
+	operationCoordinator        infra.OperationCoordinator
+	requireOperationCoordinator bool
 
 	// Runtime state. The mutex is held by pointer so CoreService can continue
 	// to be returned and passed by value by existing callers; go vet would
@@ -266,6 +270,74 @@ func (cs *CoreService) SetLeaderConfigStore(store model.LeaderConfigStore) {
 	cs.mutex().Lock()
 	defer cs.mutex().Unlock()
 	cs.leaderConfigStore = store
+}
+
+// SetOperationCoordinator installs the durable coordinator used by apply,
+// teardown, and reconciliation mutations, and propagates it to the
+// reconciler.
+func (cs *CoreService) SetOperationCoordinator(coordinator infra.OperationCoordinator) {
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
+	cs.operationCoordinator = coordinator
+	if cs.reconciler != nil {
+		cs.reconciler.SetOperationCoordinator(coordinator)
+	}
+}
+
+// OperationCoordinator returns the currently configured durable coordinator.
+func (cs *CoreService) OperationCoordinator() infra.OperationCoordinator {
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
+	return cs.operationCoordinator
+}
+
+func (cs *CoreService) durableCoordinator() (infra.OperationCoordinator, error) {
+	cs.mutex().RLock()
+	coordinator := cs.operationCoordinator
+	required := cs.requireOperationCoordinator
+	cs.mutex().RUnlock()
+	if coordinator == nil && required {
+		return nil, fmt.Errorf("operation coordinator is not configured")
+	}
+	return coordinator, nil
+}
+
+// executeDurable runs a mutation through the durable coordinator when one is
+// configured or required. Normal leaders set RequireOperationCoordinator so a
+// missing coordinator fails before provider mutation; legacy/unit-test Core
+// constructions retain the in-memory path.
+func (cs *CoreService) executeDurable(
+	ctx context.Context,
+	plan *infra.InfraPlan,
+	state *model.ClusterResourceState,
+	opType model.OpType,
+) (*infra.ExecutionResult, *model.Operation, error) {
+	coordinator, err := cs.durableCoordinator()
+	if err != nil {
+		return &infra.ExecutionResult{ClusterName: plan.ClusterName}, nil, err
+	}
+	if coordinator == nil {
+		result, op := cs.opExecutor.ExecuteWithOperation(ctx, plan, state, opType)
+		return result, op, nil
+	}
+	result, op, err := cs.opExecutor.ExecuteDurable(ctx, coordinator, plan, state, opType)
+	if err != nil {
+		return result, op, err
+	}
+	// A duplicate submission returns the original operation. It must not be
+	// treated as a fresh success when that original operation did not complete
+	// successfully; otherwise callers could delete state for unfinished work.
+	if op != nil {
+		switch op.Status {
+		case model.OpSucceeded:
+			return result, op, nil
+		case model.OpAccepted, model.OpRunning, model.OpPending:
+			return result, op, fmt.Errorf("durable operation %s already exists with status %s", op.ID, op.Status)
+		default:
+			return result, op, fmt.Errorf("durable operation %s already exists with status %s", op.ID, op.Status)
+		}
+	}
+	return result, op, nil
 }
 
 // Hydrated reports whether Core has completed a successful hydration.
@@ -693,6 +765,7 @@ func initResourceState(desired *model.DesiredState) *model.ClusterResourceState 
 	crs := &model.ClusterResourceState{
 		ClusterID:   desired.ClusterID,
 		ClusterName: desired.ClusterName,
+		Incarnation: uuid.New().String(),
 		UpdatedAt:   time.Now().UTC(),
 	}
 	for _, dr := range desired.Resources {
@@ -746,6 +819,9 @@ func (cs *CoreService) expandAndPrepare(desired *model.DesiredState) (*model.Des
 // to create all resources in dependency order.
 func (cs *CoreService) CreateCluster(ctx context.Context) error {
 	if err := cs.ensureHydrated(); err != nil {
+		return err
+	}
+	if _, err := cs.durableCoordinator(); err != nil {
 		return err
 	}
 	if err := cs.ValidateCluster(); err != nil {
@@ -921,11 +997,17 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	if err := cs.ensureHydrated(); err != nil {
 		return err
 	}
+	if _, err := cs.durableCoordinator(); err != nil {
+		return err
+	}
 	if err := cs.ValidateCluster(); err != nil {
 		return err
 	}
 	if cs.state == nil {
 		return fmt.Errorf("no cluster state")
+	}
+	if cs.state.Incarnation == "" {
+		cs.state.Incarnation = uuid.New().String()
 	}
 
 	// Deregister all from service discovery first
@@ -933,11 +1015,15 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 
 	var teardownErr error
 	plan := cs.planner.DestroyPlan(cs.state)
+	preProviderFailure := false
 	if plan.HasChanges() {
-		execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeDestroy)
+		execResult, _, execErr := cs.executeDurable(ctx, plan, cs.state, model.OpTypeDestroy)
+		preProviderFailure = execErr != nil && (execResult == nil || len(execResult.Results) == 0)
 		teardownErr = cs.persistState()
 
-		if execResult.HasFailures() {
+		if execErr != nil {
+			teardownErr = errors.Join(execErr, teardownErr)
+		} else if execResult.HasFailures() {
 			failed := make(map[string]string)
 			for _, ar := range execResult.Results {
 				if !ar.Success {
@@ -950,9 +1036,11 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 
 	var networkErr error
 	networkName := "helios-" + cs.conf.Name
-	if nm, ok := cs.networkManager(); ok {
-		if err := nm.RemoveNetwork(ctx, networkName); err != nil {
-			networkErr = fmt.Errorf("removing network %q: %w", networkName, err)
+	if !preProviderFailure {
+		if nm, ok := cs.networkManager(); ok {
+			if err := nm.RemoveNetwork(ctx, networkName); err != nil {
+				networkErr = fmt.Errorf("removing network %q: %w", networkName, err)
+			}
 		}
 	}
 	if cleanupErr := errors.Join(teardownErr, networkErr); cleanupErr != nil {
@@ -1056,14 +1144,19 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 	}
 
 	// Ensure every desired resource is tracked before execution so the
-	// executor can persist provider IDs and operation metadata.
-	execResult, _ := cs.opExecutor.ExecuteWithOperation(ctx, plan, cs.state, model.OpTypeApply)
+	// executor can persist provider IDs and operation metadata. Durable
+	// coordinator failures are returned and stop subsequent provider work where
+	// the executor can observe them.
+	execResult, _, execErr := cs.executeDurable(ctx, plan, cs.state, model.OpTypeApply)
 	persistErr := cs.persistResourceState()
 	pruneErr := cs.pruneDesiredState()
 
 	// Register successfully created resources
 	cs.registerAllActiveNodes()
 
+	if execErr != nil {
+		return errors.Join(execErr, persistErr, pruneErr)
+	}
 	if execResult.HasFailures() {
 		failed := make(map[string]string)
 		for _, ar := range execResult.Results {
@@ -1245,9 +1338,11 @@ type CoreArgs struct {
 		model.DesiredStateStore
 		model.ResourceStateStore
 	}
-	DesiredStateRetention model.DesiredStateRetentionPolicy
-	RevisionProtector     model.RevisionProtector
-	RetentionMetrics      *infra.RetentionMetrics
+	OperationCoordinator        infra.OperationCoordinator
+	RequireOperationCoordinator bool
+	DesiredStateRetention       model.DesiredStateRetentionPolicy
+	RevisionProtector           model.RevisionProtector
+	RetentionMetrics            *infra.RetentionMetrics
 }
 
 func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
@@ -1269,6 +1364,7 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 	reconciler := infra.NewReconciler(observer, planner, opExecutor,
 		infra.WithReconcilePolicy(infra.PolicyAutoCorrect),
 		infra.WithExpanders(expanders),
+		infra.WithOperationCoordinator(args.OperationCoordinator),
 	)
 
 	desiredStore := args.DesiredStateStore
@@ -1289,23 +1385,25 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 	retention := NewDesiredStateRetentionManager(policy, args.RevisionProtector, args.RetentionMetrics)
 
 	return CoreService{
-		ActorService:      model.NewBaseActorService("Core"),
-		mu:                &sync.RWMutex{},
-		conf:              args.Conf,
-		hydrationRequired: args.HydrationRequired,
-		registrar:         args.Registrar,
-		registry:          reg,
-		controller:        controller,
-		observer:          observer,
-		planner:           planner,
-		executor:          executor,
-		opExecutor:        opExecutor,
-		reconciler:        reconciler,
-		expanders:         expanders,
-		desiredStore:      desiredStore,
-		resourceStore:     resourceStore,
-		leaderConfigStore: leaderConfigStore,
-		desiredRetention:  retention,
+		ActorService:                model.NewBaseActorService("Core"),
+		mu:                          &sync.RWMutex{},
+		conf:                        args.Conf,
+		hydrationRequired:           args.HydrationRequired,
+		registrar:                   args.Registrar,
+		registry:                    reg,
+		controller:                  controller,
+		observer:                    observer,
+		planner:                     planner,
+		executor:                    executor,
+		opExecutor:                  opExecutor,
+		reconciler:                  reconciler,
+		expanders:                   expanders,
+		desiredStore:                desiredStore,
+		resourceStore:               resourceStore,
+		leaderConfigStore:           leaderConfigStore,
+		desiredRetention:            retention,
+		operationCoordinator:        args.OperationCoordinator,
+		requireOperationCoordinator: args.RequireOperationCoordinator,
 	}
 }
 

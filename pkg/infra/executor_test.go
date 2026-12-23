@@ -3,6 +3,7 @@ package infra
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -960,6 +961,74 @@ func TestExpandPlanExecute_DockerServiceFieldsAndOutputs(t *testing.T) {
 	}
 	if state.ResourceByName("api").ProviderID == "" || state.ResourceByName("api").Status != model.ResStatusActive {
 		t.Fatalf("state not updated: %#v", state.ResourceByName("api"))
+	}
+}
+
+func TestExecutor_LocalDevConfigVolumesReachCreatedNodes(t *testing.T) {
+	desired := &model.DesiredState{
+		ClusterID:   "local-dev",
+		ClusterName: "local-dev",
+		Revision:    "rev1",
+		Resources: []model.DesiredResource{
+			{
+				ID:       model.ResourceID{Cluster: "local-dev", Name: "helios-worker-1"},
+				Provider: "docker",
+				Service: model.ServiceSpec{
+					Image:    "helios:local",
+					Hostname: "helios-worker-1",
+					Volumes: map[string]string{
+						".helios/tmp/worker_cfg-0": "/helios/config/config.hcl",
+						"/var/run/docker.sock":     "/var/run/docker.sock",
+					},
+					Environment: map[string]string{"CONSUL_NODE_NAME": "helios-worker-1"},
+				},
+			},
+			{
+				ID:       model.ResourceID{Cluster: "local-dev", Name: "otel-collector"},
+				Provider: "docker",
+				Service: model.ServiceSpec{
+					Image:   "otel/opentelemetry-collector-contrib:latest",
+					Volumes: map[string]string{".helios/tmp/otel_cfg": "/etc/otelcol/config.yaml"},
+				},
+			},
+		},
+	}
+	expanded, err := ExpandServices(desired, NewDefaultExpanderRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	created := make(map[string]*compute.Node)
+	prov := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(_ context.Context, n *compute.Node) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			created[n.Name] = n
+			return "id-" + n.Name, nil
+		},
+	}
+	plan := NewInfraPlanner().Plan(expanded, &model.ClusterResourceState{ClusterName: "local-dev"}, nil)
+	result := NewPlanExecutor(newExecRC(prov)).Execute(t.Context(), plan, &model.ClusterResourceState{ClusterName: "local-dev"})
+	if result.HasFailures() {
+		t.Fatalf("execution failed: %#v", result.FailedResources())
+	}
+
+	worker := created["helios-worker-1"]
+	if worker == nil {
+		t.Fatalf("worker not created: %#v", created)
+	}
+	if worker.Volumes[".helios/tmp/worker_cfg-0"] != "/helios/config/config.hcl" {
+		t.Errorf("worker config mount missing: %v", worker.Volumes)
+	}
+	otel := created["otel-collector"]
+	if otel == nil {
+		t.Fatalf("otel collector not created: %#v", created)
+	}
+	if otel.Volumes[".helios/tmp/otel_cfg"] != "/etc/otelcol/config.yaml" {
+		t.Errorf("otel config mount missing: %v", otel.Volumes)
 	}
 }
 

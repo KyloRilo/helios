@@ -457,6 +457,17 @@ func TestOperationCoordinator_CanceledExecutionCommitsInterruptedAndReleasesOwne
 	if stored == nil || stored.Status != model.OpInterrupted {
 		t.Fatalf("stored operation = %#v, want interrupted", stored)
 	}
+	webTask := stored.TaskByResource("web")
+	if webTask == nil || webTask.Status != model.TaskSucceeded || webTask.ProviderID != "id-web" || webTask.Attempts != 1 {
+		t.Fatalf("completed task = %#v, want succeeded id-web with one attempt", webTask)
+	}
+	if webTask.DispatchedAt == nil || webTask.StartedAt == nil || webTask.EndedAt == nil {
+		t.Fatalf("completed task timestamps missing: %#v", webTask)
+	}
+	apiTask := stored.TaskByResource("api")
+	if apiTask == nil || apiTask.Status != model.TaskPending || apiTask.Attempts != 0 {
+		t.Fatalf("unscheduled task = %#v, want pending with no attempts", apiTask)
+	}
 	if active := svc.FSM().GetActiveOp("prod"); active != nil {
 		t.Fatalf("interrupted completion left active ownership: %#v", active)
 	}

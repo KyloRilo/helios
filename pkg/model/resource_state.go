@@ -244,6 +244,7 @@ func (rs *ResourceState) RecordOperation(opID string, opType OpType, revision st
 type ClusterResourceState struct {
 	ClusterID   string          `json:"cluster_id"`
 	ClusterName string          `json:"cluster_name"`
+	Incarnation string          `json:"incarnation,omitempty"`
 	Resources   []ResourceState `json:"resources"`
 	UpdatedAt   time.Time       `json:"updated_at"`
 }

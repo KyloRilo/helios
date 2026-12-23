@@ -42,6 +42,19 @@ cluster "prod" {
 		t.Fatal(err)
 	}
 
+	base := &fakeApplyClient{plan: &pb.PlanUpdateResponse{
+		HasChanges: true,
+		Summary:    "password=" + cliSecretSentinel,
+		Actions: []*pb.PlanAction{{
+			Level: 0, Name: "app", Op: "update", Reason: "token=" + cliSecretSentinel,
+		}},
+	}}
+	client := &hookApplyClient{fake: base, onPlan: func(req *pb.PlanUpdateRequest) {
+		base.plan.DesiredRevision = req.DesiredRevision
+		base.plan.SnapshotSha256 = req.SnapshotSha256
+	}}
+	withFakeApply(t, client)
+
 	output, err := captureStdout(t, func() error {
 		return runPlan([]string{current, desired}, nil, nil)
 	})
@@ -49,6 +62,9 @@ cluster "prod" {
 		t.Fatalf("plan: %v", err)
 	}
 	assertCLINoSecret(t, output, cliSecretSentinel)
+	if !strings.Contains(output, secret.Marker) {
+		t.Fatal("expected plan output to redact secret-shaped values")
+	}
 
 	invalid := filepath.Join(dir, "invalid.hcl")
 	if err := os.WriteFile(invalid, []byte(`
