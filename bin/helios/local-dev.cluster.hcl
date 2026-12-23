@@ -265,7 +265,7 @@ cluster "local-dev" {
         dockerfile = "bin/docker/leader.Dockerfile"
       }
 
-      hostname   = local.leader_names[each.value]
+      hostname   = local.worker_names[each.value]
       restart    = "always"
       entrypoint = "./worker-entrypoint.sh"
       volumes = {
@@ -274,7 +274,7 @@ cluster "local-dev" {
       }
       environment = {
         "CONSUL_RETRY_JOIN" = local.consul_join
-        "CONSUL_NODE_NAME"  = local.leader_names[each.value]
+        "CONSUL_NODE_NAME"  = local.worker_names[each.value]
         "CONSUL_HTTP_TOKEN" = var.consul_token
       }
 

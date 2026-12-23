@@ -552,7 +552,7 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 			}
 			binds = append(binds, abs+":"+dst)
 		}
-		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+		opts = append(opts, container.WithAdditionalHostConfigModifier(func(hc *dockerContainer.HostConfig) {
 			hc.Binds = append(hc.Binds, binds...)
 		}))
 	}
@@ -610,7 +610,7 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 	}
 
 	if n.Restart != "" {
-		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+		opts = append(opts, container.WithAdditionalHostConfigModifier(func(hc *dockerContainer.HostConfig) {
 			hc.RestartPolicy = parseRestartPolicy(n.Restart)
 		}))
 	}
@@ -620,7 +620,7 @@ func (d DockerCtrl) createNode(ctx context.Context, n *compute.Node) (string, er
 		if err != nil {
 			return "", fmt.Errorf("invalid resources for %s: %w", n.Name, err)
 		}
-		opts = append(opts, container.WithHostConfigModifier(func(hc *dockerContainer.HostConfig) {
+		opts = append(opts, container.WithAdditionalHostConfigModifier(func(hc *dockerContainer.HostConfig) {
 			hc.Resources = res
 		}))
 	}
