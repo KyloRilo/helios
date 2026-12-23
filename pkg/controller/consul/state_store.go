@@ -72,6 +72,10 @@ func resourceStateKey(cluster string) string {
 	return fmt.Sprintf("%s/%s/resources/state", kvPrefix, cluster)
 }
 
+func leaderConfigKey(cluster string) string {
+	return fmt.Sprintf("%s/%s/config/current", kvPrefix, cluster)
+}
+
 func singleResourceKey(cluster, resourceName string) string {
 	return fmt.Sprintf("%s/%s/resources/items/%s", kvPrefix, cluster, url.PathEscape(resourceName))
 }
@@ -761,6 +765,25 @@ func (s *StateStore) deleteResourceState(ctx context.Context, cluster string) er
 		return err
 	}
 	return s.deleteTreeContext(ctx, singleResourcePrefix(cluster))
+}
+
+func (s *StateStore) SaveLeaderConfig(cluster string, data []byte) error {
+	return s.putBytes(leaderConfigKey(cluster), data)
+}
+
+func (s *StateStore) LoadLeaderConfig(cluster string) ([]byte, error) {
+	pair, _, err := s.kv.Get(leaderConfigKey(cluster), nil)
+	if err != nil {
+		return nil, fmt.Errorf("consul kv get leader config for %q: %w", cluster, err)
+	}
+	if pair == nil {
+		return nil, &KeyNotFoundError{Key: leaderConfigKey(cluster)}
+	}
+	return pair.Value, nil
+}
+
+func (s *StateStore) DeleteLeaderConfig(cluster string) error {
+	return s.delete(leaderConfigKey(cluster))
 }
 
 // SaveSingleResource writes a single resource state entry. New entries use

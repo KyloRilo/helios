@@ -233,6 +233,7 @@ type Node struct {
 	Replicas     int               `json:"replicas,omitempty"`
 	Networks     []string          `json:"networks,omitempty"`
 	Healthcheck  *Healthcheck      `json:"healthcheck,omitempty"`
+	Healthchecks []Healthcheck     `json:"healthchecks,omitempty"`
 	Resources    *Resources        `json:"resources,omitempty"`
 	Entrypoint   string            `json:"entrypoint,omitempty"`
 	WorkingDir   string            `json:"working_dir,omitempty"`
@@ -370,6 +371,19 @@ func WithNetworks(networks []string) NodeOption {
 func WithHealthcheck(hc *Healthcheck) NodeOption {
 	return func(node *Node) {
 		node.Healthcheck = hc
+		if hc != nil {
+			healthcheck := *hc
+			healthcheck.Args = append([]string(nil), hc.Args...)
+			node.Healthchecks = []Healthcheck{healthcheck}
+		} else {
+			node.Healthchecks = nil
+		}
+	}
+}
+
+func WithHealthchecks(healthchecks []Healthcheck) NodeOption {
+	return func(node *Node) {
+		node.SetHealthchecks(healthchecks)
 	}
 }
 

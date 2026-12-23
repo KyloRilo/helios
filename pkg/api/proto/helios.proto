@@ -25,6 +25,9 @@ message ClusterStatusResponse {
   string network = 2;
   repeated NodeStatus nodes = 3;
   DesiredStateRetentionStatus desired_retention = 4;
+  bool ready = 5;
+  string readiness_reason = 6;
+  string readiness_message = 7;
 }
 
 message NodeStatus {

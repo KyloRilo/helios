@@ -558,6 +558,76 @@ func TestStateStoreFencedCancelledContextStopsMutation(t *testing.T) {
 	}
 }
 
+func TestStateStoreLeaderConfigRoundTripAndNotFound(t *testing.T) {
+	fake := newFakeKV()
+	store := testStateStore(fake)
+
+	cluster := model.HCluster{
+		Name: "prod",
+		Services: []model.HService{{
+			Name:        "api",
+			Image:       "nginx:1.27",
+			Environment: map[string]string{"LOG_LEVEL": "info"},
+		}},
+	}
+	snapshot := model.NewLeaderConfigSnapshot(cluster, "sha256:rev1")
+	data, err := snapshot.Marshal()
+	if err != nil {
+		t.Fatalf("marshal config: %v", err)
+	}
+	if err := store.SaveLeaderConfig("prod", data); err != nil {
+		t.Fatalf("save leader config: %v", err)
+	}
+	got, err := store.LoadLeaderConfig("prod")
+	if err != nil {
+		t.Fatalf("load leader config: %v", err)
+	}
+	decoded, err := model.UnmarshalLeaderConfigSnapshot(got)
+	if err != nil {
+		t.Fatalf("decode leader config: %v", err)
+	}
+	if decoded.Cluster.Name != "prod" || decoded.Revision != "sha256:rev1" {
+		t.Fatalf("decoded snapshot = %#v", decoded)
+	}
+	if decoded.Cluster.Services[0].Environment["LOG_LEVEL"] != model.RedactedEnvValue() {
+		t.Fatal("leader config must redact literal environment values")
+	}
+	if _, ok := fake.data[leaderConfigKey("prod")]; !ok {
+		t.Fatalf("expected config key %q", leaderConfigKey("prod"))
+	}
+
+	if _, err := store.LoadLeaderConfig("missing"); !IsKeyNotFound(err) {
+		t.Fatalf("expected key-not-found, got %v", err)
+	}
+
+	if err := store.DeleteLeaderConfig("prod"); err != nil {
+		t.Fatalf("delete leader config: %v", err)
+	}
+	if _, err := store.LoadLeaderConfig("prod"); !IsKeyNotFound(err) {
+		t.Fatalf("expected key-not-found after delete, got %v", err)
+	}
+}
+
+func TestConsulStateStoreLeaderConfigRoundTrip(t *testing.T) {
+	fake := newFakeKV()
+	store := &ConsulStateStore{store: testStateStore(fake)}
+	cluster := model.HCluster{
+		Name:     "prod",
+		Services: []model.HService{{Name: "api", Image: "nginx:1.27"}},
+	}
+	snapshot := model.NewLeaderConfigSnapshot(cluster, "sha256:rev1")
+	if err := store.SaveLeaderConfigSnapshot(snapshot); err != nil {
+		t.Fatalf("SaveLeaderConfigSnapshot: %v", err)
+	}
+	got, err := store.LoadLeaderConfigSnapshot("prod")
+	if err != nil {
+		t.Fatalf("LoadLeaderConfigSnapshot: %v", err)
+	}
+	if got.Cluster.Name != "prod" || got.Revision != "sha256:rev1" {
+		t.Fatalf("snapshot = %#v", got)
+	}
+}
+
 func TestStateStoreSaveSingleResourceCreateOnlyAndRetries(t *testing.T) {
 	fake := newFakeKV()
 	store := testStateStore(fake)

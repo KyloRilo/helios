@@ -113,6 +113,20 @@ type ResourceStateStore interface {
 	DeleteResourceState(clusterName string) error
 }
 
+// LeaderConfigStore persists the effective config snapshot required by normal
+// leader hydration. It is intentionally separate from desired-state snapshots:
+// desired state is normalized and cannot restore all authored config fields.
+type LeaderConfigStore interface {
+	SaveLeaderConfigSnapshot(snapshot *LeaderConfigSnapshot) error
+	LoadLeaderConfigSnapshot(clusterName string) (*LeaderConfigSnapshot, error)
+}
+
+// LeaderConfigDeleter is implemented by config stores that can remove the
+// effective config artifact when a cluster is torn down.
+type LeaderConfigDeleter interface {
+	DeleteLeaderConfigSnapshot(clusterName string) error
+}
+
 func MigrateState(clusterName string, src, dst StateStore) error {
 	return MigrateStateContext(context.Background(), clusterName, src, dst)
 }

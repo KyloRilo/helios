@@ -875,9 +875,24 @@ func runStatus(args []string, varFlags []string, varFileFlags []string) error {
 }
 
 func printClusterStatus(w io.Writer, status *pb.ClusterStatusResponse) {
-	fmt.Fprintf(w, "Cluster: %s\n", status.ClusterName)
-	fmt.Fprintf(w, "Network: %s\n", status.Network)
-	fmt.Fprintf(w, "Nodes:   %d\n", len(status.Nodes))
+	if !status.Ready {
+		fmt.Fprintln(w, "Status: Not Ready")
+		if status.ReadinessReason != "" {
+			fmt.Fprintf(w, "Reason: %s\n", status.ReadinessReason)
+		}
+		if status.ReadinessMessage != "" {
+			fmt.Fprintf(w, "Message: %s\n", status.ReadinessMessage)
+		}
+	}
+	if status.ClusterName != "" {
+		fmt.Fprintf(w, "Cluster: %s\n", status.ClusterName)
+	}
+	if status.Network != "" {
+		fmt.Fprintf(w, "Network: %s\n", status.Network)
+	}
+	if status.Ready {
+		fmt.Fprintf(w, "Nodes:   %d\n", len(status.Nodes))
+	}
 	if retention := status.DesiredRetention; retention != nil {
 		fmt.Fprintf(w, "Desired Revisions: %d (retention %d)\n", retention.RetainedRevisions, retention.ConfiguredRetention)
 		if retention.PruneRunsTotal > 0 {
@@ -895,6 +910,9 @@ func printClusterStatus(w io.Writer, status *pb.ClusterStatusResponse) {
 	}
 	fmt.Fprintln(w)
 
+	if len(status.Nodes) == 0 {
+		return
+	}
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "NODE\tID\tSTATUS")
 	for _, n := range status.Nodes {

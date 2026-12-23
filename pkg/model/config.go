@@ -155,6 +155,10 @@ func (svc HService) IsValid() (bool, error) {
 		return false, fmt.Errorf("Service %s replicas must be non-negative", svc.Name)
 	}
 
+	if err := compute.ValidateHealthcheckProbes(healthcheckProbes(svc.Healthchecks)); err != nil {
+		return false, fmt.Errorf("Service %s has invalid healthchecks: %w", svc.Name, err)
+	}
+
 	return true, nil
 }
 

@@ -151,6 +151,13 @@ func cloneNodeWithMode(node *compute.Node, strict bool) (*compute.Node, error) {
 		contextCopy.Args = cloneStringMap(node.Context.Args)
 		clone.Context = &contextCopy
 	}
+	if node.Healthchecks != nil {
+		clone.Healthchecks = make([]compute.Healthcheck, len(node.Healthchecks))
+		for i, healthcheck := range node.Healthchecks {
+			clone.Healthchecks[i] = healthcheck
+			clone.Healthchecks[i].Args = append([]string(nil), healthcheck.Args...)
+		}
+	}
 	if node.Healthcheck != nil {
 		healthcheck := *node.Healthcheck
 		healthcheck.Args = append([]string(nil), node.Healthcheck.Args...)

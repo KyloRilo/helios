@@ -782,26 +782,7 @@ func mergeDesiredService(node *compute.Node, resource model.DesiredResource) {
 	node.Expose = svc.Expose
 	node.Networks = svc.Networks
 	if len(svc.Healthchecks) > 0 {
-		hc := svc.Healthchecks[0]
-		node.Healthcheck = &compute.Healthcheck{
-			Name:                   hc.Name,
-			Test:                   hc.Test,
-			HTTP:                   hc.HTTP,
-			Method:                 hc.Method,
-			TCP:                    hc.TCP,
-			UDP:                    hc.UDP,
-			GRPC:                   hc.GRPC,
-			Args:                   hc.Args,
-			Interval:               hc.Interval,
-			Timeout:                hc.Timeout,
-			Retries:                hc.Retries,
-			StartPeriod:            hc.StartPeriod,
-			TLSSkipVerify:          hc.TLSSkipVerify,
-			GRPCUseTLS:             hc.GRPCUseTLS,
-			SuccessBeforePassing:   hc.SuccessBeforePassing,
-			FailuresBeforeCritical: hc.FailuresBeforeCritical,
-			DeregisterAfter:        hc.DeregisterAfter,
-		}
+		node.SetHealthchecks(model.HealthcheckSpecsToCompute(svc.Healthchecks))
 	}
 	if svc.Resources != nil {
 		node.Resources = &compute.Resources{

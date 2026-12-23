@@ -14,6 +14,7 @@ var _ model.StateStore = (*ConsulStateStore)(nil)
 var _ model.ContextStateStore = (*ConsulStateStore)(nil)
 var _ model.DesiredStateStore = (*ConsulStateStore)(nil)
 var _ model.ResourceStateStore = (*ConsulStateStore)(nil)
+var _ model.LeaderConfigStore = (*ConsulStateStore)(nil)
 
 // ConsulStateStore implements model.StateStore backed by Consul KV.
 type ConsulStateStore struct {
@@ -257,4 +258,24 @@ func (c *ConsulStateStore) SaveSingleResourceState(clusterName string, rs *model
 
 func (c *ConsulStateStore) DeleteResourceState(clusterName string) error {
 	return c.store.DeleteResourceState(clusterName)
+}
+
+func (c *ConsulStateStore) SaveLeaderConfigSnapshot(snapshot *model.LeaderConfigSnapshot) error {
+	data, err := snapshot.Marshal()
+	if err != nil {
+		return fmt.Errorf("marshaling leader config snapshot: %w", err)
+	}
+	return c.store.SaveLeaderConfig(snapshot.Cluster.Name, data)
+}
+
+func (c *ConsulStateStore) LoadLeaderConfigSnapshot(clusterName string) (*model.LeaderConfigSnapshot, error) {
+	data, err := c.store.LoadLeaderConfig(clusterName)
+	if err != nil {
+		return nil, err
+	}
+	return model.UnmarshalLeaderConfigSnapshot(data)
+}
+
+func (c *ConsulStateStore) DeleteLeaderConfigSnapshot(clusterName string) error {
+	return c.store.DeleteLeaderConfig(clusterName)
 }
