@@ -36,6 +36,7 @@ type normalizedCluster struct {
 
 type normalizedService struct {
 	Name         string           `json:"name"`
+	Provider     string           `json:"provider"`
 	Image        string           `json:"image,omitempty"`
 	Build        *normalizedBuild `json:"build,omitempty"`
 	Command      string           `json:"command,omitempty"`
@@ -103,6 +104,7 @@ func normalizeCluster(c HCluster) normalizedCluster {
 func normalizeService(s HService) normalizedService {
 	ns := normalizedService{
 		Name:        s.Name,
+		Provider:    effectiveProvider(s.Provider),
 		Image:       s.Image,
 		Command:     s.Command,
 		Entrypoint:  s.Entrypoint,
@@ -321,9 +323,21 @@ func ResourceRevision(n *compute.Node) string {
 	return fmt.Sprintf("sha256:%x", sum)
 }
 
+type normalizedDesiredResource struct {
+	Provider string         `json:"provider"`
+	Node     normalizedNode `json:"node"`
+}
+
 // ResourceRevisionForDesired computes a content hash for a normalized desired
-// resource. It uses the same canonical node representation as provider
-// translation, ensuring every deployment-relevant field is covered.
+// resource. It combines the effective provider with the same canonical node
+// representation used by provider translation, so provider-only changes are
+// visible without changing ResourceRevision's compute.Node input semantics.
 func ResourceRevisionForDesired(r DesiredResource) string {
-	return ResourceRevision(r.CanonicalNode())
+	norm := normalizedDesiredResource{
+		Provider: effectiveProvider(r.Provider),
+		Node:     normalizeNode(r.CanonicalNode()),
+	}
+	data, _ := json.Marshal(norm)
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("sha256:%x", sum)
 }

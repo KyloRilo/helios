@@ -525,6 +525,110 @@ func TestPlanner_ActionCarriesIsolatedDesiredResource(t *testing.T) {
 	}
 }
 
+func TestPlanner_ProviderOnlyChangeUpdatesWithSHARevision(t *testing.T) {
+	planner := NewInfraPlanner()
+	base := model.HCluster{
+		Name: "prod",
+		Services: []model.HService{
+			{Name: "web", Image: "nginx:1.27", Provider: "docker", DependsOn: nil},
+		},
+	}
+	before := model.NewDesiredState(base)
+	current := clusterState(
+		resourceState("web", "docker", compute.ResContainer, model.ResourceRevisionForDesired(before.Resources[0]), model.ResStatusActive),
+	)
+
+	changed := base
+	changed.Services = append([]model.HService(nil), base.Services...)
+	changed.Services[0].Provider = "aws"
+	after := model.NewDesiredState(changed)
+
+	if before.Revision == after.Revision {
+		t.Fatal("fixture error: ConfigRevision must change when provider changes")
+	}
+	if model.ResourceRevisionForDesired(before.Resources[0]) == model.ResourceRevisionForDesired(after.Resources[0]) {
+		t.Fatal("fixture error: per-resource revision must change when provider changes")
+	}
+
+	plan := planner.Plan(after, current, nil)
+	action := plan.ActionByName("web")
+	if action == nil {
+		t.Fatal("expected web action")
+	}
+	if action.Op != InfraOpUpdate {
+		t.Fatalf("expected update for provider-only change, got %s", action.Op)
+	}
+	if action.CurrentRev == action.DesiredRev {
+		t.Fatalf("expected current and desired revisions to differ, both %s", action.DesiredRev)
+	}
+	if action.Provider != "aws" {
+		t.Fatalf("expected desired provider aws, got %q", action.Provider)
+	}
+	if !plan.HasChanges() {
+		t.Fatal("plan should have changes")
+	}
+}
+
+func TestPlanner_SameProviderUnchangedNoopWithSHARevision(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider string
+	}{
+		{name: "default omitted", provider: ""},
+		{name: "explicit docker", provider: "docker"},
+		{name: "unchanged aws", provider: "aws"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			planner := NewInfraPlanner()
+			cluster := model.HCluster{
+				Name: "prod",
+				Services: []model.HService{
+					{Name: "web", Image: "nginx:1.27", Provider: tt.provider, DependsOn: []string{"db"}},
+					{Name: "db", Image: "postgres:16", Provider: tt.provider},
+				},
+			}
+			desired := model.NewDesiredState(cluster)
+			current := clusterState(
+				resourceState("web", desired.Resources[1].Provider, compute.ResContainer, model.ResourceRevisionForDesired(desired.Resources[1]), model.ResStatusActive),
+				resourceState("db", desired.Resources[0].Provider, compute.ResContainer, model.ResourceRevisionForDesired(desired.Resources[0]), model.ResStatusActive),
+			)
+
+			plan := planner.Plan(desired, current, nil)
+			if len(plan.Actions) != 2 {
+				t.Fatalf("expected 2 actions, got %d", len(plan.Actions))
+			}
+			web := plan.ActionByName("web")
+			db := plan.ActionByName("db")
+			if web == nil || db == nil {
+				t.Fatalf("expected web and db actions, got %#v", plan.Actions)
+			}
+			if web.Op != InfraOpNoop || db.Op != InfraOpNoop {
+				t.Fatalf("expected noop for same provider and inputs, got web=%s db=%s", web.Op, db.Op)
+			}
+			if plan.HasChanges() {
+				t.Fatal("same-provider plan should have no changes")
+			}
+			if web.DesiredRev != model.ResourceRevisionForDesired(desired.Resources[1]) {
+				t.Fatalf("web desired revision mismatch: %s", web.DesiredRev)
+			}
+			if web.CurrentRev != web.DesiredRev {
+				t.Fatalf("web current revision should match desired: current=%s desired=%s", web.CurrentRev, web.DesiredRev)
+			}
+			if web.Provider != desired.Resources[1].Provider {
+				t.Fatalf("web provider = %q, want %q", web.Provider, desired.Resources[1].Provider)
+			}
+			if len(web.DependsOn) != 1 || web.DependsOn[0] != "db" {
+				t.Fatalf("web dependencies should be preserved, got %v", web.DependsOn)
+			}
+			if len(db.DependsOn) != 0 {
+				t.Fatalf("db dependencies should be empty, got %v", db.DependsOn)
+			}
+		})
+	}
+}
+
 func TestPlanner_PerResourceRevisionOnlyUpdatesChangedResource(t *testing.T) {
 	planner := NewInfraPlanner()
 

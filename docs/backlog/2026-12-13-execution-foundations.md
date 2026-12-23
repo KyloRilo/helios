@@ -320,6 +320,8 @@ go vet ./...               PASS
 - [x] Planner revision comparison uses the corrected resource revision rather than a cluster-wide revision as a proxy.
 - [x] Tests cover typed properties, `ResourceRef`, every field class, and marshal/unmarshal stability.
 
+> **Qualification (2026-12-23, HELIOS-301/#140):** the completed claim above did not include provider identity: both `ConfigRevision` and `ResourceRevisionForDesired` dropped it, so provider-only changes could be invisible. HELIOS-301 adds effective-provider canonicalization (`""` and `"docker"` are equivalent) to both revision inputs and preserves same-provider/default-provider noop planning. Multi-healthcheck coverage remains owned by HELIOS-265; the historical criteria above are qualified, not rewritten.
+
 ### Verification
 
 ```text

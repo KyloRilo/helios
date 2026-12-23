@@ -557,6 +557,115 @@ func TestResourceRevisionForDesired_CompleteAndDeterministic(t *testing.T) {
 	}
 }
 
+func TestConfigRevision_ProviderOnlyChangeDiffers(t *testing.T) {
+	base := HCluster{
+		Name:     "prod",
+		Services: []HService{{Name: "web", Image: "nginx:1.27", Provider: "docker"}},
+	}
+	changed := base
+	changed.Services = append([]HService(nil), base.Services...)
+	changed.Services[0].Provider = "aws"
+
+	if ConfigRevision(base) == ConfigRevision(changed) {
+		t.Fatal("provider-only change must change the config revision")
+	}
+}
+
+func TestConfigRevision_DefaultProviderEquivalentToDocker(t *testing.T) {
+	base := HCluster{
+		Name:     "prod",
+		Services: []HService{{Name: "web", Image: "nginx:1.27"}},
+	}
+	explicit := base
+	explicit.Services = append([]HService(nil), base.Services...)
+	explicit.Services[0].Provider = "docker"
+
+	if ConfigRevision(base) != ConfigRevision(explicit) {
+		t.Fatal("empty provider and explicit docker must produce the same config revision")
+	}
+}
+
+func TestConfigRevision_ExplicitProviderDeterministic(t *testing.T) {
+	cluster := HCluster{
+		Name:     "prod",
+		Services: []HService{{Name: "web", Image: "nginx:1.27", Provider: "aws"}},
+	}
+	if ConfigRevision(cluster) != ConfigRevision(cluster) {
+		t.Fatal("same explicit provider must produce a deterministic config revision")
+	}
+}
+
+func TestResourceRevisionForDesired_ProviderOnlyChangeDiffers(t *testing.T) {
+	resource := DesiredResource{
+		ID:       ResourceID{Cluster: "prod", Scope: "app", Name: "api"},
+		Provider: "docker",
+		Service: ServiceSpec{
+			Image:       "myapp:v1",
+			Environment: map[string]string{"A": "1"},
+		},
+	}
+	changed := resource.Clone()
+	changed.Provider = "aws"
+
+	if ResourceRevisionForDesired(resource) == ResourceRevisionForDesired(changed) {
+		t.Fatal("provider-only change must change the desired resource revision")
+	}
+}
+
+func TestResourceRevisionForDesired_DefaultProviderEquivalentToDocker(t *testing.T) {
+	resource := DesiredResource{
+		ID:      ResourceID{Cluster: "prod", Name: "api"},
+		Service: ServiceSpec{Image: "nginx:1.27"},
+	}
+	explicit := resource.Clone()
+	explicit.Provider = "docker"
+
+	if ResourceRevisionForDesired(resource) != ResourceRevisionForDesired(explicit) {
+		t.Fatal("empty provider and explicit docker must produce the same desired resource revision")
+	}
+	if resource.Provider != "" {
+		t.Fatalf("revision calculation mutated empty provider to %q", resource.Provider)
+	}
+	if explicit.Provider != "docker" {
+		t.Fatalf("revision calculation mutated explicit provider to %q", explicit.Provider)
+	}
+}
+
+func TestResourceRevisionForDesired_SameProviderAndInputsStable(t *testing.T) {
+	resource := DesiredResource{
+		ID:       ResourceID{Cluster: "prod", Name: "api"},
+		Provider: "aws",
+		Service: ServiceSpec{
+			Image:       "myapp:v1",
+			Environment: map[string]string{"A": "1"},
+			Ports:       map[string]string{"8080": "80"},
+		},
+		Properties: map[string]any{"tier": "backend"},
+	}
+	original := resource.Clone()
+
+	if ResourceRevisionForDesired(resource) != ResourceRevisionForDesired(original) {
+		t.Fatal("same provider and inputs must produce the same desired resource revision")
+	}
+	if resource.Provider != original.Provider {
+		t.Fatalf("revision calculation mutated provider: got %q, want %q", resource.Provider, original.Provider)
+	}
+}
+
+func TestResourceRevision_NodeShapeUnchangedByProviderWork(t *testing.T) {
+	node := compute.NewNode(
+		compute.WithName("api"),
+		compute.WithImage("nginx:1.27"),
+		compute.WithEnv(map[string]string{"A": "1"}),
+	)
+	before := ResourceRevision(node)
+	after := ResourceRevision(node)
+
+	if before != after {
+		t.Fatal("resource revision must remain deterministic for equivalent compute nodes")
+	}
+}
+
 func TestResourceRevision_PropertyNumericTypesCanonicalize(t *testing.T) {
 	intNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", int(2)))
 	int64Node := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", int64(2)))
