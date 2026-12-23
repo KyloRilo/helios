@@ -310,97 +310,51 @@ func runInfraGraph(cluster *model.HCluster, dot bool) error {
 	return nil
 }
 
-func buildClusterGraph(cluster *model.HCluster) (*graph.ClusterGraph, error) {
-	nodes := make([]*compute.Node, 0, len(cluster.Services))
-	deps := make(map[string][]string, len(cluster.Services))
-
-	for _, svc := range cluster.Services {
-		deps[svc.Name] = svc.DependsOn
-		opts := []compute.NodeOption{
-			compute.WithName(svc.Name),
-			compute.WithCmd(svc.Command),
-			compute.WithEntrypoint(svc.Entrypoint),
-			compute.WithPorts(svc.Ports),
-			compute.WithVolumes(svc.Volumes),
-			compute.WithEnv(svc.Environment),
-			compute.WithHostname(svc.Hostname),
-			compute.WithDependsOn(svc.DependsOn),
-		}
-		if svc.Build != nil {
-			opts = append(opts, compute.WithContext(&compute.Context{
-				Path:   svc.Build.Context,
-				File:   svc.Build.Dockerfile,
-				Args:   svc.Build.Args,
-				Target: svc.Build.Target,
-			}))
-		} else {
-			opts = append(opts, compute.WithImage(svc.Image))
-		}
-		nodes = append(nodes, compute.NewNode(opts...))
-	}
-
-	topo, err := graph.New(deps)
-	if err != nil {
-		return nil, fmt.Errorf("building topology: %w", err)
-	}
-
-	return graph.NewClusterGraph(topo, nodes)
-}
-
 func runPlan(args []string, varFlags []string, varFileFlags []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("usage: helios plan <current-manifest> <desired-manifest>")
 	}
 
-	currentManifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	current, err := loadDesiredStateForCLI(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return fmt.Errorf("current: %w", err)
 	}
-	currentCluster, err := clusterFromManifest(currentManifest)
-	if err != nil {
-		return fmt.Errorf("current: %w", err)
-	}
-
-	desiredManifest, err := loadManifest(args[1], varFlags, varFileFlags)
+	desired, err := loadDesiredStateForCLI(args[1], varFlags, varFileFlags)
 	if err != nil {
 		return fmt.Errorf("desired: %w", err)
 	}
-	desiredCluster, err := clusterFromManifest(desiredManifest)
+	if current.ClusterName != desired.ClusterName {
+		return fmt.Errorf("current cluster %q does not match desired cluster %q", current.ClusterName, desired.ClusterName)
+	}
+
+	binding, err := bindDesiredSnapshot(desired)
 	if err != nil {
-		return fmt.Errorf("desired: %w", err)
+		return err
 	}
 
-	currentGraph, err := buildClusterGraph(currentCluster)
+	cc, err := requireConsulForApply()
 	if err != nil {
-		return fmt.Errorf("building current graph: %w", err)
+		return err
 	}
-
-	desired := model.NewDesiredState(*desiredCluster)
-	plan, err := graph.Diff(desired.DiffTargets(), desired.DependencyMap(), currentGraph)
+	client, err := newApplyClient(cc, desired.ClusterName)
 	if err != nil {
-		return fmt.Errorf("computing plan: %w", err)
+		return err
+	}
+	defer client.Shutdown()
+
+	planResp, err := leaderRequest(client, desired.ClusterName, binding.planRequest())
+	if err != nil {
+		return fmt.Errorf("requesting plan: %w", err)
+	}
+	plan, err := decodePlanResponse(planResp)
+	if err != nil {
+		return err
+	}
+	if err := validatePlanResponse(plan, binding.revision, binding.digest); err != nil {
+		return err
 	}
 
-	if !plan.HasChanges() {
-		fmt.Println("No changes detected.")
-		return nil
-	}
-
-	fmt.Printf("Plan: %s\n\n", plan.Summary())
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "LEVEL\tSERVICE\tOP\tREASON")
-	for i, level := range plan.Levels() {
-		for _, action := range level {
-			reason := action.Reason
-			if reason == "" {
-				reason = "-"
-			}
-			fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", i, action.Name, action.Op, reason)
-		}
-	}
-	w.Flush()
-
+	renderPlan(plan)
 	return nil
 }
 
@@ -1036,12 +990,11 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		return fmt.Errorf("usage: helios apply <manifest>")
 	}
 
-	manifest, err := loadManifest(args[0], varFlags, varFileFlags)
+	desired, err := loadDesiredStateForCLI(args[0], varFlags, varFileFlags)
 	if err != nil {
 		return err
 	}
-
-	desired, err := clusterFromManifest(manifest)
+	binding, err := bindDesiredSnapshot(desired)
 	if err != nil {
 		return err
 	}
@@ -1050,8 +1003,7 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	if err != nil {
 		return err
 	}
-
-	client, err := newApplyClient(cc, desired.Name)
+	client, err := newApplyClient(cc, desired.ClusterName)
 	if err != nil {
 		return err
 	}
@@ -1061,18 +1013,7 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	// re-read the manifest: doing so loses CLI variable overrides and can apply
 	// a different configuration than the one just reviewed. Requests omit
 	// manifest_path so an older leader cannot fall back to its local manifest.
-	desiredState := model.NewDesiredState(*desired)
-	snapshot, err := desiredSnapshot(desiredState)
-	if err != nil {
-		return err
-	}
-	planReq := &pb.PlanUpdateRequest{
-		DesiredState:    snapshot,
-		DesiredRevision: desiredState.Revision,
-		SnapshotSha256:  snapshotDigest(snapshot),
-	}
-
-	planResp, err := leaderRequest(client, desired.Name, planReq)
+	planResp, err := leaderRequest(client, desired.ClusterName, binding.planRequest())
 	if err != nil {
 		return fmt.Errorf("requesting plan: %w", err)
 	}
@@ -1081,34 +1022,17 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	if err != nil {
 		return err
 	}
-	if err := validatePlanResponse(plan, desiredState.Revision, snapshotDigest(snapshot)); err != nil {
+	if err := validatePlanResponse(plan, binding.revision, binding.digest); err != nil {
 		return err
 	}
 
+	renderPlan(plan)
 	if !plan.HasChanges {
-		fmt.Println("No changes detected. Cluster is up to date.")
 		return nil
 	}
 
-	fmt.Printf("Plan: %s\n\n", plan.Summary)
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "LEVEL\tSERVICE\tOP\tREASON")
-	for _, action := range plan.Actions {
-		reason := action.Reason
-		if reason == "" {
-			reason = "-"
-		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", action.Level, action.Name, action.Op, reason)
-	}
-	w.Flush()
-
-	fmt.Printf("\nApplying changes to cluster %q...\n", desired.Name)
-	applyResp, err := leaderRequest(client, desired.Name, &pb.ApplyPlanRequest{
-		DesiredState:    snapshot,
-		DesiredRevision: desiredState.Revision,
-		SnapshotSha256:  snapshotDigest(snapshot),
-	})
+	fmt.Printf("\nApplying changes to cluster %q...\n", desired.ClusterName)
+	applyResp, err := leaderRequest(client, desired.ClusterName, binding.applyRequest())
 	if err != nil {
 		return fmt.Errorf("applying plan: %w", err)
 	}
@@ -1121,11 +1045,11 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	if !result.Success {
 		return fmt.Errorf("apply failed: %s", result.Error)
 	}
-	if err := validateApplyResponse(result, desiredState.Revision, snapshotDigest(snapshot)); err != nil {
+	if err := validateApplyResponse(result, binding.revision, binding.digest); err != nil {
 		return err
 	}
 
-	fmt.Printf("Cluster %q updated successfully\n", desired.Name)
+	fmt.Printf("Cluster %q updated successfully\n", desired.ClusterName)
 	return nil
 }
 
@@ -1143,6 +1067,52 @@ func decodeApplyResponse(resp interface{}) (*pb.OperationResponse, error) {
 		return nil, fmt.Errorf("unexpected response type: %T", resp)
 	}
 	return result, nil
+}
+
+type snapshotBinding struct {
+	snapshot []byte
+	revision string
+	digest   string
+}
+
+func loadDesiredStateForCLI(path string, varFlags []string, varFileFlags []string) (*model.DesiredState, error) {
+	manifest, err := loadManifest(path, varFlags, varFileFlags)
+	if err != nil {
+		return nil, err
+	}
+	cluster, err := clusterFromManifest(manifest)
+	if err != nil {
+		return nil, err
+	}
+	return model.NewDesiredState(*cluster), nil
+}
+
+func bindDesiredSnapshot(desired *model.DesiredState) (snapshotBinding, error) {
+	snapshot, err := desiredSnapshot(desired)
+	if err != nil {
+		return snapshotBinding{}, err
+	}
+	return snapshotBinding{
+		snapshot: snapshot,
+		revision: desired.Revision,
+		digest:   snapshotDigest(snapshot),
+	}, nil
+}
+
+func (b snapshotBinding) planRequest() *pb.PlanUpdateRequest {
+	return &pb.PlanUpdateRequest{
+		DesiredState:    b.snapshot,
+		DesiredRevision: b.revision,
+		SnapshotSha256:  b.digest,
+	}
+}
+
+func (b snapshotBinding) applyRequest() *pb.ApplyPlanRequest {
+	return &pb.ApplyPlanRequest{
+		DesiredState:    b.snapshot,
+		DesiredRevision: b.revision,
+		SnapshotSha256:  b.digest,
+	}
 }
 
 func desiredSnapshot(desired *model.DesiredState) ([]byte, error) {
@@ -1203,4 +1173,36 @@ func validatePlanResponse(plan *pb.PlanUpdateResponse, expectedRevision, expecte
 		return fmt.Errorf("planning snapshot mismatch: requested %q, leader planned %q", expectedDigest, plan.SnapshotSha256)
 	}
 	return nil
+}
+
+func renderPlan(plan *pb.PlanUpdateResponse) {
+	if planIsCleanNoop(plan) {
+		fmt.Println("No changes detected. Cluster is up to date.")
+		return
+	}
+
+	fmt.Printf("Plan: %s\n\n", plan.Summary)
+
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "LEVEL\tSERVICE\tOP\tREASON")
+	for _, action := range plan.Actions {
+		reason := action.Reason
+		if reason == "" {
+			reason = "-"
+		}
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", action.Level, action.Name, action.Op, reason)
+	}
+	w.Flush()
+}
+
+func planIsCleanNoop(plan *pb.PlanUpdateResponse) bool {
+	if plan == nil || plan.Error != "" || plan.HasChanges {
+		return false
+	}
+	for _, action := range plan.Actions {
+		if action.Op != string(infra.InfraOpNoop) {
+			return false
+		}
+	}
+	return true
 }

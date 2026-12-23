@@ -21,15 +21,30 @@ import (
 
 type recordingProvider struct {
 	*infra.FakeProvider
-	mu    sync.Mutex
-	nodes map[string]*compute.Node
+	mu      sync.Mutex
+	nodes   map[string]*compute.Node
+	removed map[string]int
 }
 
 func newRecordingProvider(name string) *recordingProvider {
 	return &recordingProvider{
 		FakeProvider: infra.NewFakeProvider(name),
 		nodes:        make(map[string]*compute.Node),
+		removed:      make(map[string]int),
 	}
+}
+
+func (p *recordingProvider) Remove(ctx context.Context, node *compute.Node) error {
+	p.mu.Lock()
+	p.removed[node.Name]++
+	p.mu.Unlock()
+	return p.FakeProvider.Remove(ctx, node)
+}
+
+func (p *recordingProvider) removeCount(name string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.removed[name]
 }
 
 func (p *recordingProvider) Create(ctx context.Context, node *compute.Node) (string, error) {
