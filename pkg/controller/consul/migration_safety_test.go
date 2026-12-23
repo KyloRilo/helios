@@ -840,6 +840,48 @@ func TestConcurrentMigrateClusterConverges(t *testing.T) {
 	}
 }
 
+func TestStaleMigrationOwnerCannotOverwriteReclaimedProgress(t *testing.T) {
+	kv := newFakeKV()
+	seedLegacyCluster(t, kv, "prod", ClusterMeta{Cluster: "prod"}, NodeState{Name: "api", Status: "UP"})
+	m := newMigrationTestMigrator(kv)
+
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return now }
+	meta := &ClusterMeta{Cluster: "prod", ClusterID: "prod-id"}
+
+	ownerA, claimed, _, err := m.claimMigration("prod", meta, "owner-a")
+	if err != nil || !claimed {
+		t.Fatalf("owner A claim = %v, %v", claimed, err)
+	}
+
+	now = now.Add(migrationProgressLease + time.Second)
+	ownerB, claimed, _, err := m.claimMigration("prod", meta, "owner-b")
+	if err != nil || !claimed {
+		t.Fatalf("owner B reclaim = %v, %v", claimed, err)
+	}
+
+	before := kvSnapshot(kv, migrationProgressRoot)
+	ownerA.Phase = MigrationPhaseBackup
+	ownerA.Status = MigrationStatusInProgress
+	if err := m.writeProgress(ownerA); err == nil {
+		t.Fatal("stale owner A write succeeded after owner B reclaimed")
+	}
+	assertSnapshotEqual(t, before, kv, migrationProgressRoot)
+
+	persisted, ok := readMigrationProgress(t, kv, "prod")
+	if !ok {
+		t.Fatal("progress missing after stale write")
+	}
+	if persisted.Owner != "owner-b" {
+		t.Fatalf("persisted owner = %q, want owner-b", persisted.Owner)
+	}
+
+	ownerB.Phase = MigrationPhaseWriteResource
+	if err := m.writeProgress(ownerB); err != nil {
+		t.Fatalf("current owner B write failed: %v", err)
+	}
+}
+
 func TestValidateBackupRecordsRejectsUnknownAndDuplicateResources(t *testing.T) {
 	kv := newFakeKV()
 	seedCurrentCluster(t, kv, "prod")

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"sort"
@@ -93,13 +94,36 @@ func (m *Migrator) loadProgress(cluster string) (*MigrationProgress, bool, error
 	return progress, ok, err
 }
 
+var errMigrationOwnershipLost = errors.New("migration ownership lost")
+
+// writeProgress writes progress only while the caller still owns the migration.
+// The CAS index comes from the current record, but the write is rejected unless
+// the persisted owner still matches, so a stale owner cannot overwrite a claim
+// that has moved to another owner.
 func (m *Migrator) writeProgress(progress *MigrationProgress) error {
-	progress.UpdatedAt = m.clock()
-	data, err := json.Marshal(progress)
-	if err != nil {
-		return fmt.Errorf("marshaling migration progress: %w", err)
+	if progress.Owner == "" {
+		return fmt.Errorf("writing migration progress for %q without an owner", progress.ClusterName)
 	}
-	return m.store.putBytes(migrationProgressKey(progress.ClusterName), data)
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		current, index, exists, err := m.loadProgressRecord(progress.ClusterName)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: progress for %q no longer exists", errMigrationOwnershipLost, progress.ClusterName)
+		}
+		if current.Owner != progress.Owner {
+			return fmt.Errorf("%w: %q is owned by %q", errMigrationOwnershipLost, progress.ClusterName, current.Owner)
+		}
+		ok, err := m.compareAndSwapProgress(progress, index)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+	}
+	return fmt.Errorf("writing migration progress for %q: concurrent modification", progress.ClusterName)
 }
 
 func (m *Migrator) compareAndSwapProgress(progress *MigrationProgress, index uint64) (bool, error) {

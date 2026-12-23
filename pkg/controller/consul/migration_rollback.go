@@ -95,12 +95,11 @@ func (m *Migrator) rollbackFail(phase string) error {
 }
 
 // Rollback validates the complete backup before touching current cluster state,
-// stages the restore, and only then swaps it into place.
+// stages the restore, and only then swaps it into place. When a previous attempt
+// left a recovery-required marker, the staged before/ snapshot is authoritative
+// and is restored before the original backup is validated.
 func (m *Migrator) Rollback(cluster, backupPrefix string) error {
-	if _, err := validateBackupPrefix(cluster, backupPrefix); err != nil {
-		return err
-	}
-	if _, err := m.validateBackup(cluster, backupPrefix); err != nil {
+	if err := validateMigrationClusterName(cluster); err != nil {
 		return err
 	}
 
@@ -108,15 +107,22 @@ func (m *Migrator) Rollback(cluster, backupPrefix string) error {
 	if err != nil {
 		return err
 	}
-	if hasRecovery && recovery.BackupPrefix != backupPrefix {
-		return fmt.Errorf("an earlier rollback for %q requires recovery", cluster)
-	}
 	if hasRecovery && recovery.Phase == "recovery-required" {
 		targetPrefix := fmt.Sprintf("%s/%s/", kvPrefix, cluster)
 		if err := m.restoreOriginalAfterFailedRollback(cluster, recovery.StagingPrefix, targetPrefix, fmt.Errorf("retrying a previously interrupted rollback")); err != nil {
 			return err
 		}
 		return fmt.Errorf("an earlier rollback for %q required recovery; original state was restored", cluster)
+	}
+
+	if _, err := validateBackupPrefix(cluster, backupPrefix); err != nil {
+		return err
+	}
+	if hasRecovery && recovery.BackupPrefix != backupPrefix {
+		return fmt.Errorf("an earlier rollback for %q requires recovery", cluster)
+	}
+	if _, err := m.validateBackup(cluster, backupPrefix); err != nil {
+		return err
 	}
 
 	stagingPrefix := ""

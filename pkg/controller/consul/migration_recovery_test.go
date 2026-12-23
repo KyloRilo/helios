@@ -85,6 +85,55 @@ func TestRollbackRecoveryMarkerDrivesSafeRetry(t *testing.T) {
 	}
 }
 
+func TestRollbackRecoveryRequiredRestoresOriginalWithoutValidBackup(t *testing.T) {
+	kv := newFakeKV()
+	seedCurrentCluster(t, kv, "prod")
+	m := newMigrationTestMigrator(kv)
+	backup, err := m.Backup("prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := kvSnapshot(kv, kvPrefix+"/prod/")
+
+	stagingPrefix := migrationStagingRoot + "prod/interrupted-recovery/"
+	currentPairs, _, _ := kv.List(kvPrefix+"/prod/", nil)
+	for _, pair := range currentPairs {
+		rel := strings.TrimPrefix(pair.Key, kvPrefix+"/prod/")
+		kv.setRaw(stagingPrefix+"before/"+rel, pair.Value)
+	}
+	backupPairs, _, _ := kv.List(backup, nil)
+	for _, pair := range backupPairs {
+		if pair.Key == backup+migrationManifestName {
+			continue
+		}
+		rel := strings.TrimPrefix(pair.Key, backup)
+		kv.setRaw(stagingPrefix+"data/"+rel, pair.Value)
+	}
+	recovery := migrationRecoveryRecord{
+		Cluster:       "prod",
+		BackupPrefix:  backup,
+		StagingPrefix: stagingPrefix,
+		Phase:         "recovery-required",
+	}
+	data, _ := json.Marshal(recovery)
+	kv.setRaw(migrationRecoveryKey("prod"), data)
+	if _, err := kv.DeleteTree(kvPrefix+"/prod/", nil); err != nil {
+		t.Fatal(err)
+	}
+	kv.setRaw(backup+migrationManifestName, []byte("{"))
+
+	if err := m.Rollback("prod", backup); err == nil {
+		t.Fatal("expected recovery-required rollback to report restoration")
+	}
+	assertSnapshotEqual(t, before, kv, kvPrefix+"/prod/")
+	if pair, _, _ := kv.Get(migrationRecoveryKey("prod"), nil); pair != nil {
+		t.Fatal("recovery marker remained after recovery")
+	}
+	if pairs, _, _ := kv.List(stagingPrefix, nil); len(pairs) != 0 {
+		t.Fatalf("staging keys remained after recovery: %d", len(pairs))
+	}
+}
+
 func TestMigrationDryRunDoesNotAdvanceGlobalVersion(t *testing.T) {
 	kv := newFakeKV()
 	seedLegacyCluster(t, kv, "prod", ClusterMeta{Cluster: "prod"}, NodeState{Name: "api", Status: "UP"})
