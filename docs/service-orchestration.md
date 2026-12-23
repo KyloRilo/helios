@@ -6,7 +6,7 @@ High-level orchestration services that compose controllers into cluster lifecycl
 
 ---
 
-**Current API transition:** `CoreService` now composes the `pkg/infra` registry, planner, executor, and reconciler. The removed legacy `CoreArgs.Stub`, `CoreArgs.ScalerArgs`, `SetGraph`, `GenGraph`, and `CompCtrl` APIs must not be used. Compatibility helpers `GetNodes()`, `SetResourceState()`, `StartCluster()`, `CreateNetwork()`, and `ConnectNetwork()` cover CLI/bootstrap call sites while the provider layer is migrated. `LeaderService.PlanUpdate` and `ApplyPlan` use `*infra.InfraPlan`; `InfraPlan.Levels()` provides dependency-grouped plan actions for CLI/proto output.
+**Current API transition:** `CoreService` now composes the `pkg/infra` registry, planner, executor, and reconciler. The removed legacy `CoreArgs.Stub`, `CoreArgs.ScalerArgs`, `SetGraph`, `GenGraph`, and `CompCtrl` APIs must not be used. Compatibility helpers `GetNodes()`, `SetResourceState()`, `StartCluster()`, `CreateNetwork()`, and `ConnectNetwork()` cover CLI/bootstrap call sites while the provider layer is migrated. `LeaderService.PlanUpdate` and `ApplyPlan` use `*infra.InfraPlan`; `handlePlanUpdate` maps `InfraPlan.Levels()` into `PlanUpdateResponse` actions for both `helios plan` and the planning phase of `helios apply`.
 
 ---
 
@@ -31,16 +31,22 @@ The main orchestrator. Holds the provider registry, planner, executor, observer,
 
 **Partial failure:** `CreateCluster` always sets the graph even when some nodes fail, so callers can inspect node statuses and persist state. All lifecycle methods collect failures rather than short-circuiting.
 
-**Plan/update:** `PlanUpdate` and `ApplyPlan` accept `*model.DesiredState` (not raw `HCluster`). The CLI evaluates the manifest (including variable overrides), serializes it once, and sends that snapshot to both `PlanUpdateRequest` and `ApplyPlanRequest`. Requests also carry the desired revision and a SHA-256 digest of the exact snapshot bytes. The leader treats a supplied snapshot as authoritative and never re-reads the manifest on that path, so plan and apply cannot silently diverge or lose CLI overrides. Snapshot shape, revision, digest, and cluster identity are validated before planning: the snapshot's `ClusterName` must equal the leader's configured cluster name and its `ClusterID` must equal the deterministic ID for that name. Cross-cluster snapshots are rejected before planning or persistence. `handleApplyPlan` plans before persisting the desired snapshot; Core persists the desired intent again before provider mutation and flushes resource state after execution. A no-change apply saves desired state and runs retention from the leader; a changed apply is saved and pruned exactly once through Core after provider execution. `ApplyPlan` applies the configured retention after the successful desired write; provider mutation is never rolled back because pruning fails. The CLI sends no `manifest_path` on this path, so a mixed-version leader cannot fall back to its local manifest. Legacy path-only callers remain supported, but are still subject to revision and cluster identity checks. `PlanUpdate` expands and validates provider resources before diffing, then uses `DesiredState.DiffTargets()` and `DesiredState.DependencyMap()` to feed `graph.Diff`. `ApplyPlan` uses `DesiredState.ToHServices()` to bridge back to `NodeFromService` for execution:
+**Plan/update:** `PlanUpdate` and `ApplyPlan` accept `*model.DesiredState` (not raw `HCluster`). Both the CLI `plan` preview and the planning phase of `apply` send the same snapshot-bound `PlanUpdateRequest`; the leader treats a supplied snapshot as authoritative and never re-reads the manifest on that path. Snapshot shape, revision, SHA-256 digest, and cluster identity are validated before planning: `ClusterName` must equal the leader's configured cluster name and `ClusterID` must equal the deterministic ID for that name. Cross-cluster snapshots are rejected before planning or persistence. The CLI/request binding semantics are canonical in [CLI & TUI](cli-tui.md#protoactor-client-commands).
+
+`LeaderService.PlanUpdate` delegates to `CoreService.PlanUpdate`, which expands service-level desired state, provider-validates resources, and calls `infra.InfraPlanner.Plan` against the current `ClusterResourceState`. This is the production plan path; it does **not** use `DesiredState.DiffTargets()` or `graph.Diff`, which remain legacy model/graph compatibility APIs. `handlePlanUpdate` is read-only: it maps `InfraPlan.Levels()` into leader actions and does not persist desired/resource state or perform provider mutations. `handleApplyPlan` uses the same planning computation before persisting the desired snapshot; Core persists desired intent again before provider mutation and flushes resource state after execution. A no-change apply saves desired state and runs retention from the leader; a changed apply is saved and pruned exactly once through Core after provider execution. `ApplyPlan` applies configured retention after the successful desired write; provider mutation is never rolled back because pruning fails. The CLI sends no `manifest_path` on snapshot-bound requests, so a mixed-version leader cannot fall back to its local manifest. Legacy path-only callers remain supported, but are still subject to revision and cluster identity checks.
+
+Leader plan actions use the `pkg/infra` vocabulary (`create`, `update`, `replace`, `delete`, `noop`, `unknown`); `ApplyPlan` executes the mutating actions through `infra.OperationExecutor`/`PlanExecutor`:
 
 | Op | What ApplyPlan does |
 |---|---|
-| `OpCreate` | Builds a new node from the desired HService (via `ToHServices()`), creates and starts it |
-| `OpUpdate` | Stops and removes the old node, then creates and starts a replacement (recreate strategy) |
-| `OpDestroy` | Stops and removes the node |
-| `OpNoop` | Skipped |
+| `create` | Creates the provider resource and starts it when the resource type requires a start |
+| `update` | Removes the old provider resource, then creates and starts a replacement (recreate strategy) |
+| `replace` | Removes any provider resource left by a failed attempt, then creates and starts a replacement |
+| `delete` | Removes the provider resource and marks resource state destroyed |
+| `noop` | Skipped |
+| `unknown` | Not executed; surfaced in the plan because provider observation was inconclusive |
 
-After applying, `ApplyPlan` rebuilds the cluster graph from the desired state's services and carries over container IDs and statuses from both the old graph and newly created nodes. The cluster config (`HCluster`) is derived from the desired state for backward compatibility with `findService` and service registration.
+After applying, Core persists resource state, prunes old desired revisions after the successful desired write, and re-registers active nodes. The service-level `HCluster` view is derived from `DesiredState.ToHServices()` for `findService` and service registration, while runtime planning/execution uses the expanded desired state.
 
 **CLI integration:** `helios apply <manifest>` loads the desired manifest, sends the evaluated snapshot for plan, prints the plan, then sends the same snapshot to apply. Planning errors (`PlanUpdateResponse.error`), revision mismatches, and snapshot digest mismatches return non-zero before any apply request; “No changes” is printed only for a successful plan with no mutating actions. The leader persists the desired snapshot after plan validation and before provider mutation, and Core flushes resource state after execution. Desired-state writes automatically apply the configured retention policy, including create (before provider mutation), changed apply (after provider execution), no-change apply, and bootstrap. Pruning failures are surfaced after the desired write and do not trigger provider rollback. State-store failures are returned to the caller instead of being logged and ignored. Partial-teardown saves in `down` also return errors so operators know when retry state could not be updated.
 
@@ -50,9 +56,7 @@ After applying, `ApplyPlan` rebuilds the cluster graph from the desired state's 
 |---|---|
 | `StartCluster` (after start) | Register each node |
 | `TeardownCluster` (before remove) | Deregister each node |
-| `ApplyPlan` — `OpCreate` | Register after start |
-| `ApplyPlan` — `OpUpdate` | Deregister old, register replacement |
-| `ApplyPlan` — `OpDestroy` | Deregister before stop |
+| `ApplyPlan` (after execution) | Re-register all active nodes; provider action execution itself does not call the registrar |
 
 `NodeFromService` preserves every HCL healthcheck on the node (not just the Docker `test` check), so provider translation, expansion, execution, revisioning, and runtime selection all see the same collection. The exported `RegistrationFromService(svc, node, clusterName)` function is the canonical way to build a `ServiceRegistration` from an `HService` and a `*compute.Node`. It populates: container ID from the node, service name and address (hostname) from the HService config, cluster name as metadata, and all healthchecks from the HCL config. `registerNode` uses it internally. For `test`-type checks (Docker CMD-SHELL), the registration includes the container ID so Consul executes the script inside the container. If no registrar is set or the service is not found in the cluster config, registration is silently skipped.
 

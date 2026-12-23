@@ -12,9 +12,10 @@ Helios is a Go-based container orchestrator built on Proto.Actor (clustering), H
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
 │  CLI (cmd/cli)                                                      │
-│    validate / plan / graph  → local HCL eval + graph operations     │
+│    validate / graph         → local HCL eval + graph operations     │
 │    up / down                → local CoreService + Docker directly    │
-│    apply / status           → Proto.Actor request → Leader grain    │
+│    plan / apply / status    → Proto.Actor request → Leader grain    │
+│    ops / convergence        → Proto.Actor request → Leader grain    │
 └────────────────────────────────┬────────────────────────────────────┘
                                  │ cluster.Request("Leader", msg)
                                  ▼
@@ -48,7 +49,7 @@ The CLI has two fundamentally different execution paths:
 
 **Local path (up/down):** The CLI instantiates CoreService directly in-process, talks to Docker without any cluster infrastructure. Used for development and standalone operation.
 
-**Remote path (apply/status):** The CLI creates a Proto.Actor cluster client, discovers the Leader grain through Consul, and sends protobuf messages. The leader processes the request, coordinating Docker operations and optionally delegating builds to workers.
+**Remote path (plan/apply/status/ops/convergence):** The CLI creates a Proto.Actor cluster client, discovers the Leader grain through Consul, and sends protobuf messages. The leader processes the request, coordinating Docker operations and optionally delegating builds to workers. `plan` uses the same snapshot-bound `PlanUpdateRequest` as the planning phase of `apply`; it renders leader actions and performs no mutation.
 
 ### 2.2 Bootstrap lifecycle
 
@@ -77,24 +78,34 @@ After bootstrap, permanent leaders execute `WaitAndOrganize()` (`leader.go:785`)
 3. Race via `CASKey("helios/bootstrap/<cluster>/raft-bootstrapped", nodeID)` with `ModifyIndex: 0` (create-if-not-exists). The winner calls `BootstrapRaft(servers)`. Losers join as Raft followers.
 4. After Raft election settles, call `SpinUp()` which starts the Proto.Actor cluster membership and the HealthMonitor.
 
-### 2.4 Apply/deploy flow
+### 2.4 Plan preview and apply/deploy flow
 
-When the CLI sends an `ApplyPlanRequest`:
+`helios plan` and `helios apply` share the leader's planning path. The CLI evaluates the desired manifest once (including `-var`, var-file, auto-var, and environment overrides), serializes the normalized `DesiredState`, and binds it to the desired revision plus SHA-256 snapshot digest. `PlanUpdateRequest` carries that binding; `ApplyPlanRequest` reuses the exact same snapshot bytes, revision, and digest. Snapshot-bound requests omit `manifest_path`. Legacy path-only callers remain supported and still undergo revision and cluster identity checks.
 
-1. **Leader receives** the message via `Receive()` → `handleApplyPlan()`.
-2. **requireLeader()** checks `raft.State() == raft.Leader`. Rejects if not leader.
-3. **Validate the caller's snapshot** — the CLI evaluates the manifest once and sends the serialized `DesiredState`, desired revision, and SHA-256 snapshot digest. The same values are sent to `PlanUpdateRequest`, so plan and apply share one immutable snapshot and CLI variable overrides are preserved. Legacy requests without a snapshot still read `manifest_path`. The snapshot's cluster name and deterministic cluster ID must match the receiving leader's configured cluster; a snapshot for another cluster is rejected before planning or persistence.
-4. **Plan before persisting** — validate snapshot structure/revision/digest/cluster identity, expand and provider-validate the desired resources, then compute the plan. Validation or planning failures return `OperationResponse.error` without writing desired state.
-5. **Acquire write lock** (`l.mtx.Lock()`) in `PlanUpdate`/`ApplyPlan`; persist the validated desired state.
-6. **Apply plan** via `CoreService.ApplyPlan()` — iterates plan levels in topological order:
-   - `OpCreate` → create container, start it, register with Consul.
-   - `OpUpdate` → deregister old, stop old, remove old, create new, start new, register new. (Destroy-and-recreate; no in-place update.)
-   - `OpDestroy` → deregister, stop, remove.
-   - `OpNoop` → skip.
-7. **Rebuild graph** from the desired config, merge node IDs and statuses from the applied nodes.
-8. **Release lock**, respond to CLI.
+**Preview path (`helios plan`):**
 
-Planning failures are returned in `PlanUpdateResponse.error` (not `summary`); the CLI exits non-zero and only prints “No changes” after a successful plan with no mutating actions. `PlanUpdateResponse.snapshot_sha256` is empty when no snapshot bytes were supplied (legacy manifest-only plan), and echoes the digest only for caller-supplied snapshots.
+1. **Validate local inputs** — `runPlan` loads both manifests, requires matching cluster names, and builds the desired snapshot binding. The current manifest is a local consistency check; only the desired snapshot is sent.
+2. **Leader receives** `PlanUpdateRequest` via `Receive()` → `handlePlanUpdate()`.
+3. **requireLeader()** checks `raft.State() == raft.Leader`; **requireReady()** rejects an unhydrated/unavailable leader.
+4. **Validate the snapshot** — decode, verify digest/revision, validate structure and provider support, and require the snapshot's cluster name and deterministic cluster ID to match the leader.
+5. **Read-only plan** — `LeaderService.PlanUpdate` takes `l.mtx.RLock()` and calls `CoreService.PlanUpdate`, which expands desired state, provider-validates it, and runs `infra.InfraPlanner.Plan` against current resource state. No desired/resource state is persisted and no provider mutation occurs.
+6. **Render leader actions** — `handlePlanUpdate` (`pkg/service/leader/leader.go`) maps `InfraPlan.Levels()` to `PlanUpdateResponse.actions`; `renderPlan` (`cmd/cli/main.go`) renders the leader's `create`/`update`/`replace`/`delete`/`noop`/`unknown` vocabulary in `LEVEL`, `SERVICE`, `OP`, and `REASON` rows. A non-clean plan prints `Plan: <summary>` first. Only a successful plan with no reported changes and an empty or all-`noop` action list prints `No changes detected. Cluster is up to date.`; an `unknown` action is rendered, not treated as clean.
+
+**Apply path (`helios apply`):**
+
+1. **Plan first** — repeat the preview request and render the same plan. Any `PlanUpdateResponse.error`, revision mismatch, or digest mismatch exits non-zero without sending `ApplyPlanRequest`; a clean plan stops before apply.
+2. **Leader receives** `ApplyPlanRequest` via `Receive()` → `handleApplyPlan()`. It validates the same snapshot binding and recomputes the plan against current resource state (there is no server-side plan cache).
+3. **Persist intent before mutation** — `ApplyPlan` takes `l.mtx.Lock()`; Core persists the desired state and leader config snapshot before provider mutation. A no-change apply saves desired state and runs retention without provider mutation.
+4. **Execute plan** via `CoreService.ApplyPlan()` / `infra.PlanExecutor` in dependency order:
+   - `create` → create provider resource, start when required, register.
+   - `update` → remove old resource, create/start replacement (recreate; no in-place update).
+   - `replace` → remove any remnant of a failed attempt, create/start replacement.
+   - `delete` → remove provider resource and mark state destroyed.
+   - `noop` / `unknown` → no provider mutation.
+5. **Persist outcome** — flush resource state, prune old desired revisions after the successful desired write, and re-register active nodes. Pruning failures do not roll back provider mutations.
+6. **Confirm binding** — successful `OperationResponse` echoes the applied `desired_revision` and `snapshot_sha256`; the CLI requires both to match the reviewed snapshot before reporting success. Responses missing those fields fail closed, so an older leader cannot apply its own manifest and report legacy success.
+
+Planning failures are returned in `PlanUpdateResponse.error` (not `summary`). `PlanUpdateResponse.snapshot_sha256` is empty for legacy manifest-only requests and echoes the digest only for caller-supplied snapshots.
 
 ### 2.5 Teardown flow
 
@@ -314,7 +325,7 @@ Workers respond to any request from any cluster member. They have no concept of 
 - Durable operation coordinator primitives: atomic submit/deduplicate, fencing-generation allocation, lease validation, fenced task/operation writes, and atomic terminal ownership release (HELIOS-210). `ExecuteDurable` is the available executor path; Core/reconciliation wiring is tracked by HELIOS-255/222.
 - CoreService: CreateCluster, StartCluster, StopCluster, TeardownCluster, PlanUpdate, ApplyPlan
 - Topological ordering for create (forward) and destroy (reverse)
-- Plan/diff engine (`graph.Diff`)
+- Leader-backed plan preview and apply planning through `infra.InfraPlanner`; legacy `graph.Diff` remains a compatibility API, not the CLI path
 - HealthMonitor with restart loop, exponential backoff, circuit breaker
 - Consul KV state store (cluster metadata + node state)
 - Consul service registration and health checking
