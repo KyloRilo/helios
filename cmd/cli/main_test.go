@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -627,5 +628,457 @@ func TestApplyCLIReturnsErrorWhenAppliedSnapshotDiffers(t *testing.T) {
 	}
 	if strings.Contains(output, "updated successfully") {
 		t.Fatalf("must not report success when applied snapshot differs:\n%s", output)
+	}
+}
+
+func writePlanTestManifest(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "cluster.hcl")
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func boundPlanResponse(req *pb.PlanUpdateRequest, hasChanges bool, summary string, actions ...*pb.PlanAction) *pb.PlanUpdateResponse {
+	return &pb.PlanUpdateResponse{
+		HasChanges:      hasChanges,
+		Summary:         summary,
+		DesiredRevision: req.DesiredRevision,
+		SnapshotSha256:  req.SnapshotSha256,
+		Actions:         actions,
+	}
+}
+
+func TestRunPlanUsesLeaderPlanForChangesLegacyDiffMisses(t *testing.T) {
+	current := writePlanTestManifest(t, `cluster "prod" {
+  service "api" {
+    image  = "nginx:1.27"
+    labels = { tier = "old" }
+  }
+}
+`)
+	desired := writePlanTestManifest(t, `cluster "prod" {
+  service "api" {
+    image  = "nginx:1.27"
+    labels = { tier = "new" }
+  }
+}
+`)
+
+	base := &fakeApplyClient{}
+	client := &recordingApplyClient{
+		fake: base,
+		onPlan: func(req *pb.PlanUpdateRequest) {
+			base.plan = boundPlanResponse(req, true,
+				"create 0, update 1, replace 0, delete 0, noop 0, unknown 0",
+				&pb.PlanAction{Name: "api", Op: "update", Reason: "labels changed", Level: 0})
+		},
+	}
+	withFakeApply(t, client)
+
+	output, err := captureStdout(t, func() error {
+		return runPlan([]string{current, desired}, nil, nil)
+	})
+	if err != nil {
+		t.Fatalf("runPlan: %v", err)
+	}
+	if strings.Contains(output, "No changes detected") || !strings.Contains(output, "update") {
+		t.Fatalf("expected leader update plan, got:\n%s", output)
+	}
+	if len(base.calls) != 1 {
+		t.Fatalf("plan must send exactly one request, got %d", len(base.calls))
+	}
+	req, ok := base.calls[0].(*pb.PlanUpdateRequest)
+	if !ok {
+		t.Fatalf("request = %T, want PlanUpdateRequest", base.calls[0])
+	}
+	sent, err := model.UnmarshalDesiredState(req.DesiredState)
+	if err != nil {
+		t.Fatalf("invalid desired snapshot: %v", err)
+	}
+	if len(sent.Resources) != 1 || sent.Resources[0].Service.Labels["tier"] != "new" {
+		t.Fatalf("preview did not send only the desired snapshot: %#v", sent.Resources)
+	}
+}
+
+func TestRunPlanSendsSnapshotBoundPlanRequest(t *testing.T) {
+	manifest := writePlanTestManifest(t, `variable "tag" {
+  default = "default"
+}
+
+cluster "prod" {
+  service "api" {
+    image = "nginx:${var.tag}"
+  }
+}
+`)
+
+	base := &fakeApplyClient{}
+	client := &recordingApplyClient{
+		fake: base,
+		onPlan: func(req *pb.PlanUpdateRequest) {
+			base.plan = boundPlanResponse(req, false,
+				"create 0, update 0, replace 0, delete 0, noop 1, unknown 0",
+				&pb.PlanAction{Name: "api", Op: "noop", Level: 0})
+		},
+	}
+	withFakeApply(t, client)
+
+	_, err := captureStdout(t, func() error {
+		return runPlan([]string{manifest, manifest}, []string{"tag=override"}, nil)
+	})
+	if err != nil {
+		t.Fatalf("runPlan: %v", err)
+	}
+	if len(base.calls) != 1 {
+		t.Fatalf("expected one plan request, got %d", len(base.calls))
+	}
+	req, ok := base.calls[0].(*pb.PlanUpdateRequest)
+	if !ok {
+		t.Fatalf("request = %T, want PlanUpdateRequest", base.calls[0])
+	}
+	if req.ManifestPath != "" {
+		t.Fatalf("plan request must not carry a manifest fallback: %q", req.ManifestPath)
+	}
+	if len(req.DesiredState) == 0 || req.DesiredRevision == "" || req.SnapshotSha256 == "" {
+		t.Fatalf("plan request missing snapshot binding: %#v", req)
+	}
+	if req.SnapshotSha256 != snapshotDigest(req.DesiredState) {
+		t.Fatalf("snapshot digest = %q, want %q", req.SnapshotSha256, snapshotDigest(req.DesiredState))
+	}
+	desired, err := model.UnmarshalDesiredState(req.DesiredState)
+	if err != nil {
+		t.Fatalf("invalid snapshot: %v", err)
+	}
+	if desired.Revision != req.DesiredRevision {
+		t.Fatalf("snapshot revision = %q, request = %q", desired.Revision, req.DesiredRevision)
+	}
+	if desired.ClusterID != model.ClusterID("prod") {
+		t.Fatalf("snapshot cluster ID = %q, want prod", desired.ClusterID)
+	}
+	if len(desired.Resources) != 1 || desired.Resources[0].Service.Image != "nginx:override" {
+		t.Fatalf("CLI variable override was lost: %#v", desired.Resources)
+	}
+	if !base.shutdown {
+		t.Fatal("plan client should be shut down")
+	}
+}
+
+func TestRunPlanRendersLeaderActions(t *testing.T) {
+	manifest := writePlanTestManifest(t, `cluster "prod" {
+  service "api" {
+    image = "nginx:1.27"
+  }
+}
+`)
+	actions := []*pb.PlanAction{
+		{Name: "api", Op: "create", Reason: "new resource", Level: 0},
+		{Name: "web", Op: "update", Reason: "revision changed", Level: 1},
+		{Name: "worker", Op: "replace", Reason: "previous operation failed", Level: 2},
+		{Name: "old", Op: "delete", Reason: "resource removed from desired state", Level: 3},
+		{Name: "db", Op: "noop", Reason: "", Level: 4},
+	}
+	const summary = "create 1, update 1, replace 1, delete 1, noop 1, unknown 0"
+
+	base := &fakeApplyClient{}
+	client := &recordingApplyClient{
+		fake: base,
+		onPlan: func(req *pb.PlanUpdateRequest) {
+			base.plan = boundPlanResponse(req, true, summary, actions...)
+		},
+	}
+	withFakeApply(t, client)
+
+	output, err := captureStdout(t, func() error {
+		return runPlan([]string{manifest, manifest}, nil, nil)
+	})
+	if err != nil {
+		t.Fatalf("runPlan: %v", err)
+	}
+	if !strings.Contains(output, "Plan: "+summary) {
+		t.Fatalf("leader summary missing:\n%s", output)
+	}
+	if strings.Contains(output, "destroy") {
+		t.Fatalf("leader delete vocabulary must not be remapped to destroy:\n%s", output)
+	}
+	for _, action := range actions {
+		line := ""
+		for _, candidate := range strings.Split(output, "\n") {
+			fields := strings.Fields(candidate)
+			if len(fields) >= 3 && fields[1] == action.Name {
+				line = candidate
+				break
+			}
+		}
+		if line == "" {
+			t.Fatalf("action %s missing from output:\n%s", action.Name, output)
+		}
+		fields := strings.Fields(line)
+		wantReason := action.Reason
+		if wantReason == "" {
+			wantReason = "-"
+		}
+		if fields[0] != fmt.Sprint(action.Level) || fields[2] != action.Op || strings.Join(fields[3:], " ") != wantReason {
+			t.Fatalf("action row = %q, want level=%d op=%s reason=%s", line, action.Level, action.Op, wantReason)
+		}
+	}
+}
+
+func TestRunPlanNoChangesOnlyOnSuccessfulNonMutatingPlan(t *testing.T) {
+	manifest := writePlanTestManifest(t, `cluster "prod" {
+  service "api" {
+    image = "nginx:1.27"
+  }
+}
+`)
+
+	tests := []struct {
+		name        string
+		plan        *pb.PlanUpdateResponse
+		wantErr     string
+		wantNoop    bool
+		wantUnknown bool
+	}{
+		{
+			name: "only noop actions",
+			plan: &pb.PlanUpdateResponse{
+				Summary: "create 0, update 0, replace 0, delete 0, noop 1, unknown 0",
+				Actions: []*pb.PlanAction{{Name: "api", Op: "noop", Level: 0}},
+			},
+			wantNoop: true,
+		},
+		{
+			name: "empty action list",
+			plan: &pb.PlanUpdateResponse{
+				Summary: "create 0, update 0, replace 0, delete 0, noop 0, unknown 0",
+			},
+			wantNoop: true,
+		},
+		{
+			name: "unknown is not a successful clean no-op",
+			plan: &pb.PlanUpdateResponse{
+				Summary: "create 0, update 0, replace 0, delete 0, noop 0, unknown 1",
+				Actions: []*pb.PlanAction{{Name: "api", Op: "unknown", Reason: "observation inconclusive", Level: 0}},
+			},
+			wantUnknown: true,
+		},
+		{
+			name:    "leader error",
+			plan:    &pb.PlanUpdateResponse{Error: "leader not ready"},
+			wantErr: "leader not ready",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &fakeApplyClient{}
+			client := &recordingApplyClient{
+				fake: base,
+				onPlan: func(req *pb.PlanUpdateRequest) {
+					plan := &pb.PlanUpdateResponse{
+						Error:           tc.plan.Error,
+						Summary:         tc.plan.Summary,
+						DesiredRevision: req.DesiredRevision,
+						SnapshotSha256:  req.SnapshotSha256,
+						Actions:         tc.plan.Actions,
+					}
+					base.plan = plan
+				},
+			}
+			withFakeApply(t, client)
+
+			output, err := captureStdout(t, func() error {
+				return runPlan([]string{manifest, manifest}, nil, nil)
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected %q error, got %v", tc.wantErr, err)
+				}
+				if strings.Contains(output, "No changes detected") {
+					t.Fatalf("failed plan must not print no-op output:\n%s", output)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("runPlan: %v", err)
+			}
+			if tc.wantNoop && !strings.Contains(output, "No changes detected") {
+				t.Fatalf("expected no-op output:\n%s", output)
+			}
+			if !tc.wantNoop && strings.Contains(output, "No changes detected") {
+				t.Fatalf("must not print clean no-op output:\n%s", output)
+			}
+			if tc.wantUnknown && !strings.Contains(output, "unknown") {
+				t.Fatalf("unknown action must still be rendered:\n%s", output)
+			}
+		})
+	}
+}
+
+func TestRunPlanFailsOnRevisionOrDigestMismatch(t *testing.T) {
+	manifest := writePlanTestManifest(t, `cluster "prod" {
+  service "api" {
+    image = "nginx:1.27"
+  }
+}
+`)
+
+	tests := []struct {
+		name    string
+		mutate  func(*pb.PlanUpdateResponse)
+		wantErr string
+	}{
+		{
+			name:    "missing revision",
+			mutate:  func(plan *pb.PlanUpdateResponse) { plan.DesiredRevision = "" },
+			wantErr: "did not return a desired revision",
+		},
+		{
+			name:    "mismatched revision",
+			mutate:  func(plan *pb.PlanUpdateResponse) { plan.DesiredRevision = "sha256:stale" },
+			wantErr: "planning revision mismatch",
+		},
+		{
+			name:    "missing digest",
+			mutate:  func(plan *pb.PlanUpdateResponse) { plan.SnapshotSha256 = "" },
+			wantErr: "did not return a snapshot digest",
+		},
+		{
+			name:    "mismatched digest",
+			mutate:  func(plan *pb.PlanUpdateResponse) { plan.SnapshotSha256 = strings.Repeat("0", 64) },
+			wantErr: "planning snapshot mismatch",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &fakeApplyClient{}
+			client := &recordingApplyClient{
+				fake: base,
+				onPlan: func(req *pb.PlanUpdateRequest) {
+					plan := boundPlanResponse(req, true,
+						"create 1, update 0, replace 0, delete 0, noop 0, unknown 0",
+						&pb.PlanAction{Name: "api", Op: "create", Reason: "new resource", Level: 0})
+					tc.mutate(plan)
+					base.plan = plan
+				},
+			}
+			withFakeApply(t, client)
+
+			output, err := captureStdout(t, func() error {
+				return runPlan([]string{manifest, manifest}, nil, nil)
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected %q error, got %v", tc.wantErr, err)
+			}
+			if strings.Contains(output, "No changes detected") || strings.Contains(output, "Plan:") {
+				t.Fatalf("failed plan must not render success output:\n%s", output)
+			}
+			if len(base.calls) != 1 {
+				t.Fatalf("failed plan must not send apply, got %d calls", len(base.calls))
+			}
+		})
+	}
+}
+
+func TestRunPlanRejectsDifferentCurrentCluster(t *testing.T) {
+	current := writePlanTestManifest(t, `cluster "other" {
+  service "api" {
+    image = "nginx:1.27"
+  }
+}
+`)
+	desired := writePlanTestManifest(t, `cluster "prod" {
+  service "api" {
+    image = "nginx:1.27"
+  }
+}
+`)
+	client := &fakeApplyClient{}
+	withFakeApply(t, client)
+
+	_, err := captureStdout(t, func() error {
+		return runPlan([]string{current, desired}, nil, nil)
+	})
+	if err == nil || !strings.Contains(err.Error(), "cluster") {
+		t.Fatalf("expected current/desired cluster mismatch error, got %v", err)
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("mismatched current cluster must not reach leader, got %d calls", len(client.calls))
+	}
+}
+
+func TestPlanAndApplyShareSnapshotAndPlanRendering(t *testing.T) {
+	manifest := writePlanTestManifest(t, `variable "tag" {
+  default = "default"
+}
+
+cluster "prod" {
+  service "api" {
+    image = "nginx:${var.tag}"
+  }
+}
+`)
+
+	base := &fakeApplyClient{apply: &pb.OperationResponse{Success: true}}
+	client := &recordingApplyClient{
+		fake: base,
+		onPlan: func(req *pb.PlanUpdateRequest) {
+			base.plan = boundPlanResponse(req, true,
+				"create 1, update 0, replace 0, delete 0, noop 0, unknown 0",
+				&pb.PlanAction{Name: "api", Op: "create", Reason: "new resource", Level: 0})
+		},
+		onApply: func(req *pb.ApplyPlanRequest) {
+			base.apply.DesiredRevision = req.DesiredRevision
+			base.apply.SnapshotSha256 = req.SnapshotSha256
+		},
+	}
+	withFakeApply(t, client)
+
+	planOutput, err := captureStdout(t, func() error {
+		return runPlan([]string{manifest, manifest}, []string{"tag=override"}, nil)
+	})
+	if err != nil {
+		t.Fatalf("runPlan: %v", err)
+	}
+	if len(base.calls) != 1 {
+		t.Fatalf("plan calls = %d, want 1", len(base.calls))
+	}
+	planReq, ok := base.calls[0].(*pb.PlanUpdateRequest)
+	if !ok {
+		t.Fatalf("plan request = %T", base.calls[0])
+	}
+
+	base.calls = nil
+	applyOutput, err := captureStdout(t, func() error {
+		return runApply([]string{manifest}, []string{"tag=override"}, nil)
+	})
+	if err != nil {
+		t.Fatalf("runApply: %v", err)
+	}
+	if len(base.calls) != 2 {
+		t.Fatalf("apply calls = %d, want plan and apply", len(base.calls))
+	}
+	applyPlanReq, ok := base.calls[0].(*pb.PlanUpdateRequest)
+	if !ok {
+		t.Fatalf("apply plan request = %T", base.calls[0])
+	}
+	applyReq, ok := base.calls[1].(*pb.ApplyPlanRequest)
+	if !ok {
+		t.Fatalf("apply request = %T", base.calls[1])
+	}
+	if string(planReq.DesiredState) != string(applyPlanReq.DesiredState) ||
+		planReq.DesiredRevision != applyPlanReq.DesiredRevision ||
+		planReq.SnapshotSha256 != applyPlanReq.SnapshotSha256 {
+		t.Fatalf("plan and apply planning bindings differ:\nplan: %#v\napply: %#v", planReq, applyPlanReq)
+	}
+	if string(planReq.DesiredState) != string(applyReq.DesiredState) ||
+		planReq.DesiredRevision != applyReq.DesiredRevision ||
+		planReq.SnapshotSha256 != applyReq.SnapshotSha256 {
+		t.Fatalf("plan preview and apply requests differ:\npreview: %#v\napply: %#v", planReq, applyReq)
+	}
+	if !strings.HasPrefix(applyOutput, planOutput) {
+		t.Fatalf("apply did not render the same plan as preview:\npreview:\n%s\napply:\n%s", planOutput, applyOutput)
 	}
 }
