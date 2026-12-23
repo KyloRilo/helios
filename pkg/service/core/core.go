@@ -10,6 +10,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/asynkron/protoactor-go/actor"
 )
 
@@ -222,6 +223,26 @@ func (cs *CoreService) SetRetentionMetrics(metrics *infra.RetentionMetrics) {
 // session fencing remains a follow-up.
 func (cs *CoreService) SetRetentionGuard(guard func() error) {
 	cs.retentionGuard = guard
+}
+
+// SetSecretResolver installs the execution-boundary resolver used for
+// vault: references in env and build-arg maps.
+func (cs *CoreService) SetSecretResolver(resolver secret.Resolver) {
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
+	if cs.executor != nil {
+		cs.executor.SetSecretResolver(resolver)
+	}
+}
+
+// SecretResolver returns the currently configured execution-boundary resolver.
+func (cs *CoreService) SecretResolver() secret.Resolver {
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
+	if cs.executor == nil {
+		return nil
+	}
+	return cs.executor.SecretResolver()
 }
 
 // SetStateStore wires the production stores used for desired-state snapshots
@@ -1202,6 +1223,7 @@ type CoreArgs struct {
 	Registry           *infra.Registry
 	Registrar          ServiceRegistrar
 	Expanders          *infra.ExpanderRegistry
+	SecretResolver     secret.Resolver
 	DesiredStateStore  model.DesiredStateStore
 	ResourceStateStore model.ResourceStateStore
 	LeaderConfigStore  model.LeaderConfigStore
@@ -1223,7 +1245,7 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 	controller := infra.NewResourceController(reg)
 	observer := infra.NewClusterObserver(controller)
 	planner := infra.NewInfraPlanner(infra.WithTranslator(controller))
-	executor := infra.NewPlanExecutor(controller)
+	executor := infra.NewPlanExecutor(controller, infra.WithSecretResolver(args.SecretResolver))
 	opExecutor := infra.NewOperationExecutor(executor)
 
 	expanders := args.Expanders

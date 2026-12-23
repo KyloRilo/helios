@@ -23,10 +23,24 @@ import (
 	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/KyloRilo/helios/pkg/provider"
 	awsprov "github.com/KyloRilo/helios/pkg/provider/aws"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	"github.com/asynkron/protoactor-go/cluster"
 	"github.com/zclconf/go-cty/cty"
 )
+
+var cliSecretRedactor = secret.NewRedactor()
+
+func sanitizeCLIError(err error) error {
+	return secret.NewSafeError(err, cliSecretRedactor)
+}
+
+func cliRedact(text string) string {
+	if cliSecretRedactor == nil {
+		return text
+	}
+	return cliSecretRedactor.Redact(text)
+}
 
 const usage = `helios - AI-first Docker/compute orchestrator
 
@@ -96,7 +110,7 @@ func main() {
 	}
 
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", err)
+		fmt.Fprintf(os.Stderr, "error: %s\n", cliRedact(err.Error()))
 		os.Exit(1)
 	}
 }
@@ -180,6 +194,9 @@ func clusterFromManifest(manifest *model.HManifest) (*model.HCluster, error) {
 	}
 	if len(manifest.Clusters) == 0 {
 		return nil, fmt.Errorf("manifest contains no clusters")
+	}
+	if _, err := manifest.Clusters[0].IsValid(); err != nil {
+		return nil, err
 	}
 	return &manifest.Clusters[0], nil
 }
@@ -746,27 +763,30 @@ func runOps(args []string, varFlags []string, varFileFlags []string) error {
 func runOpsList(client *actorCtrl.ActorSysController, clusterName string) error {
 	resp, err := leaderRequest(client, clusterName, &pb.ListOperationsRequest{ClusterName: clusterName})
 	if err != nil {
-		return fmt.Errorf("listing operations: %w", err)
+		return sanitizeCLIError(fmt.Errorf("listing operations: %w", err))
 	}
 
 	list, ok := resp.(*pb.ListOperationsResponse)
 	if !ok {
 		return fmt.Errorf("unexpected response type: %T", resp)
 	}
+	return renderOpsList(os.Stdout, list)
+}
 
-	if len(list.Operations) == 0 {
-		fmt.Println("No operations found.")
+func renderOpsList(w io.Writer, list *pb.ListOperationsResponse) error {
+	if list == nil || len(list.Operations) == 0 {
+		fmt.Fprintln(w, "No operations found.")
 		return nil
 	}
 
-	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "ID\tTYPE\tSTATUS\tREVISION\tTASKS\tCREATED")
+	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tTYPE\tSTATUS\tREVISION\tTASKS\tCREATED")
 	for _, op := range list.Operations {
-		id := op.Id
+		id := cliRedact(op.Id)
 		if len(id) > 8 {
 			id = id[:8]
 		}
-		rev := op.Revision
+		rev := cliRedact(op.Revision)
 		if len(rev) > 8 {
 			rev = rev[:8]
 		}
@@ -774,9 +794,9 @@ func runOpsList(client *actorCtrl.ActorSysController, clusterName string) error 
 		if op.FailedTasks > 0 {
 			tasks += fmt.Sprintf(" (%d failed)", op.FailedTasks)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", id, op.Type, op.Status, rev, tasks, op.CreatedAt)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", id, cliRedact(op.Type), cliRedact(op.Status), rev, tasks, cliRedact(op.CreatedAt))
 	}
-	w.Flush()
+	tw.Flush()
 
 	return nil
 }
@@ -784,52 +804,61 @@ func runOpsList(client *actorCtrl.ActorSysController, clusterName string) error 
 func runOpsDetail(client *actorCtrl.ActorSysController, clusterName string, opID string) error {
 	resp, err := leaderRequest(client, clusterName, &pb.GetOperationRequest{OperationId: opID})
 	if err != nil {
-		return fmt.Errorf("getting operation: %w", err)
+		return sanitizeCLIError(fmt.Errorf("getting operation: %w", err))
 	}
 
 	detail, ok := resp.(*pb.GetOperationResponse)
 	if !ok {
 		return fmt.Errorf("unexpected response type: %T", resp)
 	}
+	return renderOpsDetail(os.Stdout, detail)
+}
 
+func renderOpsDetail(w io.Writer, detail *pb.GetOperationResponse) error {
+	if detail == nil {
+		return fmt.Errorf("empty operation response")
+	}
 	if detail.Error != "" {
-		return fmt.Errorf("%s", detail.Error)
+		return fmt.Errorf("%s", cliRedact(detail.Error))
 	}
 
 	op := detail.Operation
-	fmt.Printf("Operation: %s\n", op.Id)
-	fmt.Printf("Cluster:   %s\n", op.ClusterName)
-	fmt.Printf("Type:      %s\n", op.Type)
-	fmt.Printf("Status:    %s\n", op.Status)
-	fmt.Printf("Revision:  %s\n", op.Revision)
-	fmt.Printf("Created:   %s\n", op.CreatedAt)
+	if op == nil {
+		return fmt.Errorf("operation detail missing")
+	}
+	fmt.Fprintf(w, "Operation: %s\n", cliRedact(op.Id))
+	fmt.Fprintf(w, "Cluster:   %s\n", cliRedact(op.ClusterName))
+	fmt.Fprintf(w, "Type:      %s\n", cliRedact(op.Type))
+	fmt.Fprintf(w, "Status:    %s\n", cliRedact(op.Status))
+	fmt.Fprintf(w, "Revision:  %s\n", cliRedact(op.Revision))
+	fmt.Fprintf(w, "Created:   %s\n", cliRedact(op.CreatedAt))
 	if op.StartedAt != "" {
-		fmt.Printf("Started:   %s\n", op.StartedAt)
+		fmt.Fprintf(w, "Started:   %s\n", cliRedact(op.StartedAt))
 	}
 	if op.CompletedAt != "" {
-		fmt.Printf("Completed: %s\n", op.CompletedAt)
+		fmt.Fprintf(w, "Completed: %s\n", cliRedact(op.CompletedAt))
 	}
 	if op.FencingToken != "" && op.FencingToken != "0" {
-		fmt.Printf("Fencing:   %s\n", op.FencingToken)
+		fmt.Fprintf(w, "Fencing:   %s\n", cliRedact(op.FencingToken))
 	}
 
 	if len(op.Tasks) > 0 {
-		fmt.Printf("\nTasks (%d):\n", len(op.Tasks))
-		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "  RESOURCE\tACTION\tSTATUS\tATTEMPTS\tPROVIDER ID\tERROR")
+		fmt.Fprintf(w, "\nTasks (%d):\n", len(op.Tasks))
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "  RESOURCE\tACTION\tSTATUS\tATTEMPTS\tPROVIDER ID\tERROR")
 		for _, t := range op.Tasks {
-			provID := t.ProviderId
+			provID := cliRedact(t.ProviderId)
 			if len(provID) > 12 {
 				provID = provID[:12]
 			}
-			errMsg := t.Error
+			errMsg := cliRedact(t.Error)
 			if len(errMsg) > 40 {
 				errMsg = errMsg[:40] + "..."
 			}
-			fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\t%s\n",
-				t.ResourceName, t.Action, t.Status, t.Attempts, provID, errMsg)
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%d\t%s\t%s\n",
+				cliRedact(t.ResourceName), cliRedact(t.Action), cliRedact(t.Status), t.Attempts, provID, errMsg)
 		}
-		w.Flush()
+		tw.Flush()
 	}
 
 	return nil
@@ -1045,6 +1074,7 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 	if err != nil {
 		return err
 	}
+	configureCLIRedactorFromCluster(desired)
 
 	cc, err := requireConsulForApply()
 	if err != nil {
@@ -1090,7 +1120,7 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		return nil
 	}
 
-	fmt.Printf("Plan: %s\n\n", plan.Summary)
+	fmt.Printf("Plan: %s\n\n", cliRedact(plan.Summary))
 
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "LEVEL\tSERVICE\tOP\tREASON")
@@ -1099,7 +1129,7 @@ func runApply(args []string, varFlags []string, varFileFlags []string) error {
 		if reason == "" {
 			reason = "-"
 		}
-		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", action.Level, action.Name, action.Op, reason)
+		fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", action.Level, cliRedact(action.Name), cliRedact(action.Op), cliRedact(reason))
 	}
 	w.Flush()
 
@@ -1143,6 +1173,29 @@ func decodeApplyResponse(resp interface{}) (*pb.OperationResponse, error) {
 		return nil, fmt.Errorf("unexpected response type: %T", resp)
 	}
 	return result, nil
+}
+
+func configureCLIRedactorFromCluster(cluster *model.HCluster) {
+	if cluster == nil {
+		return
+	}
+	if cliSecretRedactor == nil {
+		cliSecretRedactor = secret.NewRedactor()
+	}
+	for _, svc := range cluster.Services {
+		for key, value := range svc.Environment {
+			if value != "" && secret.IsSensitiveKey(key) && !secret.IsVaultReference(value) {
+				cliSecretRedactor.Add(value)
+			}
+		}
+		if svc.Build != nil {
+			for key, value := range svc.Build.Args {
+				if value != "" && secret.IsSensitiveKey(key) && !secret.IsVaultReference(value) {
+					cliSecretRedactor.Add(value)
+				}
+			}
+		}
+	}
 }
 
 func desiredSnapshot(desired *model.DesiredState) ([]byte, error) {
