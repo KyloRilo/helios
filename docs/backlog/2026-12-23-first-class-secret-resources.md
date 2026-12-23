@@ -23,11 +23,11 @@ Checked against `origin/master` at `99bba71`, the canonical backlog, all open an
 
 The first story must produce a reviewed design decision before implementation begins. The design must compare at least:
 
-1. **Cluster-level HCL declaration, reference in service config.** A `secret` block with a name and source/path/field, referenced through a new namespace such as `secret.<name>`; this is closest to the existing `object` resource convention.
+1. **Cluster-level HCL declaration, reference in service config.** A `secret` block with a name, namespace/path metadata, and optional field mapping, referenced through a new namespace such as `secret.<name>`; this is closest to the existing `object` resource convention.
 2. **Secret as a provider-managed resource.** A secret resource has lifecycle/ownership analogous to other resources, with explicit decisions about create/read/rotate/delete, import/adopt, and whether Helios writes to a backend.
 3. **Config-only secret reference.** The block records only a reference to an externally managed secret store and has no provider lifecycle.
 
-Preserve the owner-requested shape while specifying exact labels/attributes, `for_each`, field selection, dependency inference, validation errors, and where references are allowed (env, build args, provider properties, leader/worker config). Secret values must not be inline literals; a value may enter only through an explicitly sensitive variable/value input.
+Preserve the owner-requested shape while specifying exact labels/attributes, `for_each`, field selection, dependency inference, validation errors, and where references are allowed (env, build args, provider properties, leader/worker config). The canonical Vault backend path must be derived by Helios from authorized tenant/cluster/namespace/secret identity, not accepted as an arbitrary caller-supplied path. The HCL block may carry logical path metadata but must map to that canonical identity and reject traversal, absolute paths, and cross-namespace/cluster targets before any Vault call. Secret values must not be inline literals; a value may enter only through an explicitly sensitive variable/value input.
 
 The design must also define:
 
