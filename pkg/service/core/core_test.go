@@ -28,6 +28,7 @@ type testProvider struct {
 	createErr      error
 	removeErr      error
 	removeNetErr   error
+	removeCalls    int
 }
 
 func newTestProvider() *testProvider {
@@ -45,6 +46,7 @@ func (tp *testProvider) Create(ctx context.Context, node *compute.Node) (string,
 }
 
 func (tp *testProvider) Remove(ctx context.Context, node *compute.Node) error {
+	tp.removeCalls++
 	if tp.removeErr != nil {
 		return tp.removeErr
 	}

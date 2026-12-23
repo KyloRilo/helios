@@ -80,6 +80,51 @@ func (oe *OperationExecutor) completeOperation(op *model.Operation, result *Exec
 	return op.Transition(status)
 }
 
+// persistTaskProgress applies a task result to the in-memory operation and
+// writes the full dispatched/running/terminal transition sequence through the
+// coordinator. It is called while execution is still in progress so a
+// persistence failure can prevent later levels from mutating providers.
+func (oe *OperationExecutor) persistTaskProgress(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	lease OperationLease,
+	op *model.Operation,
+	ar ActionResult,
+) error {
+	task := op.TaskByResource(ar.ResourceName)
+	if task == nil {
+		return nil
+	}
+	if task.Status.IsTerminal() {
+		return nil
+	}
+	if err := oe.recordTaskResult(op, ar); err != nil {
+		return coordinatorError("record task", err)
+	}
+	var err error
+	if ar.Success {
+		err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskDispatched, "", "")
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskRunning, "", "")
+		}
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
+		}
+	} else {
+		err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskDispatched, "", "")
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskRunning, "", "")
+		}
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskFailed, "", ar.Error)
+		}
+	}
+	if err != nil {
+		return coordinatorError("persist task progress", err)
+	}
+	return nil
+}
+
 func (oe *OperationExecutor) abortBeforeExecution(
 	ctx context.Context,
 	coordinator OperationCoordinator,
@@ -153,7 +198,20 @@ func (oe *OperationExecutor) ExecuteDurable(
 		lease:       &submitted.Lease,
 		coordinator: coordinator,
 	}
+	// Each task progress write gets a bounded detached context. Provider work
+	// observes caller cancellation, but a cancellation that races a completed
+	// provider action must still commit that action's terminal task state. The
+	// interrupted operation outcome is committed below with the same bound.
+	persistTask := func(ar ActionResult) error {
+		progressCtx, cancelProgress := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+		defer cancelProgress()
+		return oe.persistTaskProgress(progressCtx, coordinator, submitted.Lease, op, ar)
+	}
+	opCtx.persistResult = persistTask
 	result = oe.executor.execute(ctx, plan, clusterState, opCtx)
+	if err := opCtx.persistenceFailed(); err != nil {
+		return result, op, err
+	}
 
 	// Provider execution observes the caller's cancellation, but terminal
 	// bookkeeping must still be committed when that cancellation interrupts the
@@ -162,39 +220,39 @@ func (oe *OperationExecutor) ExecuteDurable(
 	completionCtx, cancelCompletion := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
 	defer cancelCompletion()
 
+	persistedTerminal := make(map[string]bool)
 	for _, ar := range result.Results {
 		if ar.FencingError {
 			continue
 		}
-		task := op.TaskByResource(ar.ResourceName)
-		if task == nil {
+		if ar.Success && ar.Error != "" {
 			continue
 		}
-		if err := oe.recordTaskResult(op, ar); err != nil {
-			return result, op, coordinatorError("record task", err)
+		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
+			return result, op, err
 		}
-		if ar.Success {
-			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
-			}
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
-			}
-		} else {
-			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
-			}
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskFailed, "", ar.Error)
-			}
+		if task := op.TaskByResource(ar.ResourceName); task != nil && task.Status == model.TaskSucceeded {
+			persistedTerminal[ar.ResourceName] = true
 		}
-		if err != nil {
-			return result, op, coordinatorError("persist task progress", err)
+	}
+	if opCtx.persistenceFailed() != nil {
+		return result, op, opCtx.persistenceFailed()
+	}
+	for _, ar := range result.Results {
+		if ar.FencingError || !ar.Success || ar.Error != "" {
+			continue
+		}
+		if persistedTerminal[ar.ResourceName] {
+			continue
+		}
+		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
+			return result, op, err
 		}
 	}
 
+	if opCtx.persistenceFailed() != nil {
+		return result, op, opCtx.persistenceFailed()
+	}
 	if opCtx.fencingRejected.Load() {
 		return result, op, nil
 	}
