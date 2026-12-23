@@ -93,13 +93,15 @@ func TestKeyNotFoundError(t *testing.T) {
 }
 
 type fakeKV struct {
-	mu        sync.Mutex
-	data      map[string]*api.KVPair
-	index     uint64
-	beforeCAS func(string)
-	beforeTxn func(api.KVTxnOps)
-	failGet   bool
-	failList  bool
+	mu         sync.Mutex
+	data       map[string]*api.KVPair
+	index      uint64
+	beforeCAS  func(string)
+	beforeTxn  func(api.KVTxnOps)
+	failCAS    func(string) bool
+	failCASErr func(string) error
+	failGet    bool
+	failList   bool
 }
 
 func newFakeKV() *fakeKV {
@@ -153,6 +155,14 @@ func (f *fakeKV) putLocked(pair *api.KVPair) {
 func (f *fakeKV) CAS(pair *api.KVPair, _ *api.WriteOptions) (bool, *api.WriteMeta, error) {
 	if f.beforeCAS != nil {
 		f.beforeCAS(pair.Key)
+	}
+	if f.failCAS != nil && f.failCAS(pair.Key) {
+		return false, &api.WriteMeta{}, nil
+	}
+	if f.failCASErr != nil {
+		if err := f.failCASErr(pair.Key); err != nil {
+			return false, nil, err
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
