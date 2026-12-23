@@ -3,13 +3,14 @@ package model
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
+
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 const leaderConfigSnapshotSchemaVersion = 1
 
-const redactedEnvValue = "[REDACTED]"
+const redactedEnvValue = secret.Marker
 
 // RedactedEnvValue is the marker persisted in place of literal env/build-arg
 // values in leader config snapshots.
@@ -18,7 +19,7 @@ func RedactedEnvValue() string {
 }
 
 func isSecretReference(value string) bool {
-	return strings.HasPrefix(value, "vault:")
+	return secret.IsVaultReference(value)
 }
 
 // redactSensitiveEnvironment keeps references usable but never persists a

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 func TestNewOperation(t *testing.T) {
@@ -450,19 +452,48 @@ func TestOperation_JSONRoundTrip(t *testing.T) {
 	}
 }
 
-func TestOperation_NoSensitiveValues(t *testing.T) {
-	op := NewOperation("prod", OpTypeApply, "sha256:abc")
-	op.SetError("failed to connect to db at db.internal:5432")
-	data, _ := json.Marshal(op)
-	s := string(data)
+func TestSecretRedaction_OperationSerialization(t *testing.T) {
+	const sentinel = "helios-test-secret-7f3a91"
+	r := secret.NewRedactor(sentinel)
 
-	// Verify the structure doesn't have fields for secrets.
-	// The Operation type intentionally has no fields for secret values,
-	// vault tokens, passwords, or provider credentials.
-	if op.Revision == "" {
-		// Revision is a content hash, not a secret
+	op := NewOperation("prod", OpTypeApply, "sha256:abc")
+	op.SetErrorWithRedactor("failed password="+sentinel, r)
+	task := NewTask(op.ID, "web", "create")
+	task.SetErrorWithRedactor("auth failed for "+sentinel, r)
+	op.AddTasks(task)
+
+	data, err := json.Marshal(op)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
 	}
-	_ = s
+	assertModelNoSecret(t, string(data), sentinel)
+	if op.Status != OpPending {
+		t.Fatalf("status changed: %s", op.Status)
+	}
+	if op.Revision != "sha256:abc" || op.IdempotencyKey == "" {
+		t.Fatal("operation identity/idempotency metadata changed")
+	}
+
+	clone := op.Clone()
+	cloneData, err := json.Marshal(clone)
+	if err != nil {
+		t.Fatalf("marshal clone: %v", err)
+	}
+	assertModelNoSecret(t, string(cloneData), sentinel)
+	if clone.Error != op.Error || clone.Tasks[0].Error != op.Tasks[0].Error {
+		t.Fatal("clone did not preserve redacted errors")
+	}
+
+	direct := NewOperation("prod", OpTypeApply, "sha256:def")
+	direct.SetError("password=" + sentinel)
+	directTask := NewTask(direct.ID, "db", "create")
+	directTask.SetError("token=" + sentinel)
+	direct.AddTasks(directTask)
+	directData, err := json.Marshal(direct)
+	if err != nil {
+		t.Fatalf("marshal direct: %v", err)
+	}
+	assertModelNoSecret(t, string(directData), sentinel)
 }
 
 func TestOperation_EmptyTasks(t *testing.T) {

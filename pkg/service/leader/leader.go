@@ -26,6 +26,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/KyloRilo/helios/pkg/service/core"
 	protoActor "github.com/asynkron/protoactor-go/actor"
 	"github.com/asynkron/protoactor-go/cluster"
@@ -274,6 +275,31 @@ func (l *LeaderService) SpinDown() {
 	if l.clusterCtrl != nil {
 		l.clusterCtrl.Shutdown()
 	}
+}
+
+// installVaultController wires a Vault controller into both the leader and the
+// Core execution path. The same controller continues to serve the Consul
+// management token, while env/build-arg references resolve only at execution.
+func (l *LeaderService) installVaultController(vc *vaultCtrl.VaultController) {
+	l.vault = vc
+	if vc == nil {
+		l.core.SetSecretResolver(nil)
+		return
+	}
+	l.core.SetSecretResolver(vaultCtrl.NewResolver(vc))
+}
+
+func (l *LeaderService) vaultError(action string, err error) error {
+	redactor := secret.NewRedactor()
+	if l.conf != nil {
+		redactor.Add(l.conf.VaultToken)
+	}
+	if l.vault != nil {
+		for _, value := range l.vault.Redactor().Values() {
+			redactor.Add(value)
+		}
+	}
+	return secret.NewSafeError(fmt.Errorf("%s: %w", action, err), redactor)
 }
 
 func (l *LeaderService) GetCore() *core.CoreService {
@@ -1046,12 +1072,12 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 	if args.Conf.VaultAddr != "" {
 		vc, err := vaultCtrl.NewVaultController(args.Conf.VaultAddr, args.Conf.VaultToken)
 		if err != nil {
-			log.Printf("leader: vault init failed (non-fatal): %v", err)
+			log.Printf("leader: vault init failed (non-fatal): %v", l.vaultError("vault init", err))
 		} else if vc.IsAvailable() {
-			l.vault = vc
+			l.installVaultController(vc)
 			data, err := vc.ReadSecret("secret/data/helios/consul")
 			if err != nil {
-				log.Printf("leader: reading consul token from vault: %v", err)
+				log.Printf("leader: reading consul token from vault: %v", l.vaultError("reading consul token", err))
 			} else if data != nil {
 				if token, ok := data["management_token"].(string); ok && token != "" {
 					consulCtrl.SetToken(token)
@@ -1221,19 +1247,26 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 	if l.conf.VaultAddr != "" {
 		vc, err := vaultCtrl.NewVaultController(l.conf.VaultAddr, l.conf.VaultToken)
 		if err == nil && vc.IsAvailable() {
-			l.vault = vc
+			l.installVaultController(vc)
 			if consulToken != "" {
-				_ = vc.WriteSecret("secret/data/helios/consul", map[string]interface{}{
+				if err := vc.WriteSecret("secret/data/helios/consul", map[string]interface{}{
 					"management_token": consulToken,
-				})
+				}); err != nil {
+					log.Printf("bootstrap: writing consul token to vault: %v", l.vaultError("writing consul token", err))
+				}
 			}
 			data, err := vc.ReadSecret("secret/data/helios/consul")
-			if err == nil && data != nil {
+			if err != nil {
+				log.Printf("bootstrap: reading consul token from vault: %v", l.vaultError("reading consul token", err))
+			} else if data != nil {
 				if token, ok := data["management_token"].(string); ok && token != "" {
 					consulCtrl.SetToken(token)
 				}
 			}
 		} else {
+			if err != nil {
+				log.Printf("bootstrap: vault init failed: %v", l.vaultError("vault init", err))
+			}
 			log.Printf("bootstrap: vault not available, continuing without it")
 		}
 	}

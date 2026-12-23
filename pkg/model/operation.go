@@ -2,10 +2,12 @@ package model
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/google/uuid"
 )
 
@@ -87,6 +89,8 @@ type Operation struct {
 	UpdatedAt  time.Time  `json:"updated_at"`
 
 	SchemaVersion int `json:"schema_version"`
+
+	redactor *secret.Redactor
 }
 
 const operationSchemaVersion = 1
@@ -179,10 +183,47 @@ func (op *Operation) Transition(to OpStatus) error {
 	return nil
 }
 
-// SetError records a diagnostic error message on the operation.
+// SetRedactor installs the execution-scoped redactor used by defensive
+// serialization and error setters.
+func (op *Operation) SetRedactor(redactor *secret.Redactor) {
+	op.redactor = redactor
+}
+
+// Redactor returns the operation's configured redactor, if any.
+func (op *Operation) Redactor() *secret.Redactor {
+	if op == nil {
+		return nil
+	}
+	return op.redactor
+}
+
+// SetError records a diagnostic error message on the operation, applying
+// common assignment redaction before persistence.
 func (op *Operation) SetError(msg string) {
-	op.Error = msg
+	op.SetErrorWithRedactor(msg, op.redactor)
+}
+
+// SetErrorWithRedactor records an error with configured exact values removed.
+func (op *Operation) SetErrorWithRedactor(msg string, redactor *secret.Redactor) {
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	op.redactor = redactor
+	op.Error = redactor.Redact(msg)
 	op.UpdatedAt = time.Now().UTC()
+}
+
+// MarshalJSON defends persistence and diagnostics against callers that write
+// Error directly instead of using SetError.
+func (op Operation) MarshalJSON() ([]byte, error) {
+	type alias Operation
+	out := alias(op)
+	redactor := op.redactor
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	out.Error = redactor.Redact(op.Error)
+	return json.Marshal(out)
 }
 
 // TaskStatus represents the lifecycle state of an individual task within an operation.
@@ -245,6 +286,8 @@ type Task struct {
 	StartedAt    *time.Time `json:"started_at,omitempty"`
 	EndedAt      *time.Time `json:"ended_at,omitempty"`
 	UpdatedAt    time.Time  `json:"updated_at"`
+
+	redactor *secret.Redactor
 }
 
 // NewTask creates a pending task within an operation.
@@ -284,10 +327,38 @@ func (t *Task) Transition(to TaskStatus) error {
 	return nil
 }
 
-// SetError records a diagnostic error message on the task.
+// SetRedactor installs the execution-scoped redactor used by defensive task
+// serialization and error setters.
+func (t *Task) SetRedactor(redactor *secret.Redactor) {
+	t.redactor = redactor
+}
+
+// SetError records a diagnostic error message on the task, applying common
+// assignment redaction before persistence.
 func (t *Task) SetError(msg string) {
-	t.Error = msg
+	t.SetErrorWithRedactor(msg, t.redactor)
+}
+
+// SetErrorWithRedactor records an error with configured exact values removed.
+func (t *Task) SetErrorWithRedactor(msg string, redactor *secret.Redactor) {
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	t.redactor = redactor
+	t.Error = redactor.Redact(msg)
 	t.UpdatedAt = time.Now().UTC()
+}
+
+// MarshalJSON defends task errors even when callers set Error directly.
+func (t Task) MarshalJSON() ([]byte, error) {
+	type alias Task
+	out := alias(t)
+	redactor := t.redactor
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	out.Error = redactor.Redact(t.Error)
+	return json.Marshal(out)
 }
 
 // AddTasks appends tasks to the operation and returns the operation for chaining.

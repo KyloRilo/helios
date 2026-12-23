@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 // ResourceStatus tracks where a resource is in its lifecycle.
@@ -113,6 +114,8 @@ type ResourceState struct {
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+
+	redactor *secret.Redactor
 }
 
 // ObservationSnapshot captures the essential fields from an ObservedResource
@@ -123,6 +126,8 @@ type ObservationSnapshot struct {
 	Attrs      map[string]string `json:"attrs,omitempty"`
 	ObservedAt time.Time         `json:"observed_at"`
 	Error      string            `json:"error,omitempty"`
+
+	redactor *secret.Redactor
 }
 
 // NewResourceState creates a pending resource state from a desired resource definition.
@@ -151,6 +156,12 @@ func (rs *ResourceState) Transition(to ResourceStatus) error {
 	return nil
 }
 
+// SetSecretRedactor installs execution-scoped exact values for defensive
+// resource serialization. It does not alter persisted reference strings.
+func (rs *ResourceState) SetSecretRedactor(redactor *secret.Redactor) {
+	rs.redactor = redactor
+}
+
 // SetProviderID records the provider-assigned identifier after creation.
 func (rs *ResourceState) SetProviderID(id string) {
 	rs.ProviderID = id
@@ -160,17 +171,62 @@ func (rs *ResourceState) SetProviderID(id string) {
 // RecordObservation updates the resource state with a provider observation.
 // It updates the observation snapshot and may adjust lifecycle status.
 func (rs *ResourceState) RecordObservation(obs *ObservedResource) {
+	redactor := rs.redactor
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
 	rs.LastObservation = &ObservationSnapshot{
 		Status:     obs.Status,
 		Health:     obs.Health,
-		Attrs:      obs.Attrs,
+		Attrs:      redactStringMap(redactor, obs.Attrs),
 		ObservedAt: obs.ObservedAt,
-		Error:      obs.Error,
+		Error:      redactor.Redact(obs.Error),
+		redactor:   redactor,
 	}
 	if obs.ProviderID != "" {
 		rs.ProviderID = obs.ProviderID
 	}
 	rs.UpdatedAt = time.Now().UTC()
+}
+
+func redactStringMap(redactor *secret.Redactor, values map[string]string) map[string]string {
+	out := secret.RedactMap(values)
+	for key, value := range out {
+		out[key] = redactor.Redact(value)
+	}
+	return out
+}
+
+// MarshalJSON defends provider-observed data persisted in resource state.
+func (o ObservationSnapshot) MarshalJSON() ([]byte, error) {
+	type alias ObservationSnapshot
+	out := alias(o)
+	redactor := o.redactor
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	out.Attrs = redactStringMap(redactor, o.Attrs)
+	out.Error = redactor.Redact(o.Error)
+	return json.Marshal(out)
+}
+
+// MarshalJSON redacts provider-visible output and observation fields without
+// mutating the in-memory resource state.
+func (rs ResourceState) MarshalJSON() ([]byte, error) {
+	type alias ResourceState
+	out := alias(rs)
+	redactor := rs.redactor
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	out.ProviderID = redactor.Redact(rs.ProviderID)
+	out.Outputs = redactStringMap(redactor, rs.Outputs)
+	if rs.LastObservation != nil {
+		observation := *rs.LastObservation
+		observation.redactor = redactor
+		out.LastObservation = &observation
+	}
+	return json.Marshal(out)
 }
 
 // RecordOperation records a reference to the last operation that touched this resource.
@@ -258,6 +314,15 @@ func (crs *ClusterResourceState) UpsertResource(rs ResourceState) {
 	}
 	crs.Resources = append(crs.Resources, rs)
 	crs.UpdatedAt = time.Now().UTC()
+}
+
+// MarshalJSON ensures direct JSON encoding receives the same defensive
+// redaction as ClusterResourceState.Marshal.
+func (crs ClusterResourceState) MarshalJSON() ([]byte, error) {
+	type alias ClusterResourceState
+	out := alias(crs)
+	out.Resources = append([]ResourceState(nil), crs.Resources...)
+	return json.Marshal(out)
 }
 
 func (crs *ClusterResourceState) Marshal() ([]byte, error) {

@@ -304,7 +304,7 @@ func (ip *InfraPlanner) planResource(
 	obs *model.ObservedResource,
 	desiredRev string,
 ) InfraAction {
-	desiredCopy := dr.Clone()
+	desiredCopy := dr.RedactedCopy()
 	action := InfraAction{
 		ResourceName: dr.ID.Key(),
 		ResourceID:   dr.ID,

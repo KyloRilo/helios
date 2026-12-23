@@ -49,4 +49,8 @@ func TestLeaderConfigSnapshotRedactsSensitiveEnvironmentValues(t *testing.T) {
 	if cluster.Services[0].Environment["API_TOKEN"] != "literal-token-value" {
 		t.Fatal("snapshot construction must not mutate the source cluster")
 	}
+
+	if err := snapshot.Validate("prod"); err != nil {
+		t.Fatalf("redacted snapshot must remain valid: %v", err)
+	}
 }

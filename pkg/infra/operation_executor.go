@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 // durableCompletionTimeout bounds post-execution coordinator writes and Start
@@ -63,10 +64,25 @@ func ensurePlanResources(plan *InfraPlan, clusterState *model.ClusterResourceSta
 	}
 }
 
+func (oe *OperationExecutor) redactorForPlan(plan *InfraPlan) *secret.Redactor {
+	if oe == nil || oe.executor == nil {
+		return secret.NewRedactor()
+	}
+	return oe.executor.redactorForPlan(plan)
+}
+
+func (oe *OperationExecutor) redactor() *secret.Redactor {
+	return oe.redactorForPlan(nil)
+}
+
 func (oe *OperationExecutor) recordTaskResult(op *model.Operation, ar ActionResult) error {
 	task := op.TaskByResource(ar.ResourceName)
 	if task == nil {
 		return nil
+	}
+	redactor := op.Redactor()
+	if redactor == nil {
+		redactor = secret.NewRedactor()
 	}
 	if err := task.Transition(model.TaskDispatched); err != nil {
 		return err
@@ -75,10 +91,10 @@ func (oe *OperationExecutor) recordTaskResult(op *model.Operation, ar ActionResu
 		return err
 	}
 	if ar.Success {
-		task.ProviderID = ar.ProviderID
+		task.ProviderID = redactor.Redact(ar.ProviderID)
 		return task.Transition(model.TaskSucceeded)
 	}
-	task.SetError(ar.Error)
+	task.SetErrorWithRedactor(ar.Error, redactor)
 	return task.Transition(model.TaskFailed)
 }
 
@@ -111,8 +127,9 @@ func (oe *OperationExecutor) persistTaskProgress(
 	if task.Status.IsTerminal() {
 		return nil
 	}
+	redactor := op.Redactor()
 	if err := oe.recordTaskResult(op, ar); err != nil {
-		return coordinatorError("record task", err)
+		return coordinatorErrorWithRedactor("record task", err, redactor)
 	}
 	var err error
 	if ar.Success {
@@ -121,7 +138,7 @@ func (oe *OperationExecutor) persistTaskProgress(
 			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskRunning, "", "")
 		}
 		if err == nil {
-			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskSucceeded, task.ProviderID, "")
 		}
 	} else {
 		err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskDispatched, "", "")
@@ -129,11 +146,11 @@ func (oe *OperationExecutor) persistTaskProgress(
 			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskRunning, "", "")
 		}
 		if err == nil {
-			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskFailed, "", ar.Error)
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskFailed, "", task.Error)
 		}
 	}
 	if err != nil {
-		return coordinatorError("persist task progress", err)
+		return coordinatorErrorWithRedactor("persist task progress", err, redactor)
 	}
 	return nil
 }
@@ -146,6 +163,10 @@ func (oe *OperationExecutor) abortBeforeExecution(
 	cause error,
 ) (*ExecutionResult, *model.Operation, error) {
 	result := &ExecutionResult{ClusterName: op.ClusterName, Interrupted: true}
+	redactor := op.Redactor()
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
 	defer cancel()
 
@@ -154,17 +175,17 @@ func (oe *OperationExecutor) abortBeforeExecution(
 		op.SetError("execution canceled before start completed")
 		_ = op.Transition(model.OpInterrupted)
 		if err := coordinator.Complete(cleanupCtx, lease, model.OpInterrupted, op.Error); err == nil {
-			return result, op, coordinatorError("start operation", ErrOperationInterrupted)
+			return result, op, coordinatorErrorWithRedactor("start operation", ErrOperationInterrupted, redactor)
 		}
 	}
 
 	if err := coordinator.Clear(cleanupCtx, lease); err != nil {
 		return result, op, errors.Join(
-			coordinatorError("start operation", cause),
-			coordinatorError("clear operation ownership", err),
+			coordinatorErrorWithRedactor("start operation", cause, redactor),
+			coordinatorErrorWithRedactor("clear operation ownership", err, redactor),
 		)
 	}
-	return result, op, coordinatorError("start operation", cause)
+	return result, op, coordinatorErrorWithRedactor("start operation", cause, redactor)
 }
 
 // releaseAfterPersistenceFailure makes a bounded best-effort attempt to drop
@@ -176,12 +197,13 @@ func (oe *OperationExecutor) releaseAfterPersistenceFailure(
 	coordinator OperationCoordinator,
 	lease OperationLease,
 	cause error,
+	redactor *secret.Redactor,
 ) error {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
 	defer cancel()
 
 	if err := coordinator.Clear(cleanupCtx, lease); err != nil {
-		return errors.Join(cause, coordinatorError("clear operation ownership", err))
+		return errors.Join(cause, coordinatorErrorWithRedactor("clear operation ownership", err, redactor))
 	}
 	return cause
 }
@@ -203,23 +225,26 @@ func (oe *OperationExecutor) ExecuteDurable(
 	}
 
 	op := operationForPlan(plan, clusterState, opType)
+	redactor := oe.redactorForPlan(plan)
+	op.SetRedactor(redactor)
 	submitted, err := coordinator.Submit(ctx, op)
 	if err != nil {
-		return result, nil, coordinatorError("submit operation", err)
+		return result, nil, coordinatorErrorWithRedactor("submit operation", err, redactor)
 	}
 	if submitted == nil {
-		return result, nil, coordinatorError("submit operation", ErrInvalidOperationLease)
+		return result, nil, coordinatorErrorWithRedactor("submit operation", ErrInvalidOperationLease, redactor)
 	}
 	if submitted.Existing {
 		return result, submitted.Operation.Clone(), nil
 	}
 
 	op = submitted.Operation.Clone()
+	op.SetRedactor(redactor)
 	if err := coordinator.Start(ctx, submitted.Lease); err != nil {
 		return oe.abortBeforeExecution(ctx, coordinator, submitted.Lease, op, err)
 	}
 	if err := op.Transition(model.OpRunning); err != nil {
-		return result, op, coordinatorError("start operation", err)
+		return result, op, coordinatorErrorWithRedactor("start operation", err, redactor)
 	}
 	ensurePlanResources(plan, clusterState)
 
@@ -229,6 +254,7 @@ func (oe *OperationExecutor) ExecuteDurable(
 		revision:    op.Revision,
 		lease:       &submitted.Lease,
 		coordinator: coordinator,
+		redactor:    redactor,
 	}
 	// Each task progress write gets a bounded detached context. Provider work
 	// observes caller cancellation, but a cancellation that races a completed
@@ -242,7 +268,7 @@ func (oe *OperationExecutor) ExecuteDurable(
 	opCtx.persistResult = persistTask
 	result = oe.executor.execute(ctx, plan, clusterState, opCtx)
 	if err := opCtx.persistenceFailed(); err != nil {
-		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err, redactor)
 	}
 
 	// Provider execution observes the caller's cancellation, but terminal
@@ -261,14 +287,14 @@ func (oe *OperationExecutor) ExecuteDurable(
 			continue
 		}
 		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
-			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err, redactor)
 		}
 		if task := op.TaskByResource(ar.ResourceName); task != nil && task.Status == model.TaskSucceeded {
 			persistedTerminal[ar.ResourceName] = true
 		}
 	}
 	if err := opCtx.persistenceFailed(); err != nil {
-		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err, redactor)
 	}
 	for _, ar := range result.Results {
 		if ar.FencingError || !ar.Success || ar.Error != "" {
@@ -278,30 +304,30 @@ func (oe *OperationExecutor) ExecuteDurable(
 			continue
 		}
 		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
-			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err, redactor)
 		}
 	}
 
 	if err := opCtx.persistenceFailed(); err != nil {
-		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err, redactor)
 	}
 	if opCtx.fencingRejected.Load() {
 		return result, op, nil
 	}
 
 	if err := oe.completeOperation(op, result); err != nil {
-		completeErr := coordinatorError("complete operation", err)
-		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr)
+		completeErr := coordinatorErrorWithRedactor("complete operation", err, redactor)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr, redactor)
 	}
-	if err := coordinator.Complete(completionCtx, submitted.Lease, op.Status, op.Error); err != nil {
-		completeErr := coordinatorError("complete operation", err)
-		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr)
+	if err := coordinator.Complete(completionCtx, submitted.Lease, op.Status, redactor.Redact(op.Error)); err != nil {
+		completeErr := coordinatorErrorWithRedactor("complete operation", err, redactor)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr, redactor)
 	}
 	switch op.Status {
 	case model.OpFailed:
-		return result, op, coordinatorError("execute operation", fmt.Errorf("%w: %s", ErrOperationFailed, op.Error))
+		return result, op, coordinatorErrorWithRedactor("execute operation", fmt.Errorf("%w: %s", ErrOperationFailed, redactor.Redact(op.Error)), redactor)
 	case model.OpInterrupted:
-		return result, op, coordinatorError("execute operation", ErrOperationInterrupted)
+		return result, op, coordinatorErrorWithRedactor("execute operation", ErrOperationInterrupted, redactor)
 	}
 	return result, op, nil
 }
@@ -316,6 +342,8 @@ func (oe *OperationExecutor) ExecuteWithOperation(
 ) (*ExecutionResult, *model.Operation) {
 	start := time.Now()
 	op := model.NewOperation(plan.ClusterName, opType, plan.DesiredRev)
+	redactor := oe.redactorForPlan(plan)
+	op.SetRedactor(redactor)
 	ctx, span := oe.metrics.RecordOperationStart(ctx, plan.ClusterName, string(opType), op.ID, plan.DesiredRev)
 	defer func() {
 		span.End()
@@ -334,7 +362,7 @@ func (oe *OperationExecutor) ExecuteWithOperation(
 	op.Transition(model.OpAccepted)
 	op.Transition(model.OpRunning)
 
-	opCtx := &operationContext{id: op.ID, opType: op.Type, revision: op.Revision}
+	opCtx := &operationContext{id: op.ID, opType: op.Type, revision: op.Revision, redactor: redactor}
 	result := oe.executor.execute(ctx, plan, clusterState, opCtx)
 
 	for _, ar := range result.Results {
@@ -346,10 +374,10 @@ func (oe *OperationExecutor) ExecuteWithOperation(
 		task.Transition(model.TaskRunning)
 
 		if ar.Success {
-			task.ProviderID = ar.ProviderID
+			task.ProviderID = redactor.Redact(ar.ProviderID)
 			task.Transition(model.TaskSucceeded)
 		} else {
-			task.SetError(ar.Error)
+			task.SetErrorWithRedactor(ar.Error, redactor)
 			task.Transition(model.TaskFailed)
 		}
 	}
@@ -417,7 +445,8 @@ func (oe *OperationExecutor) ResumeOperation(
 		op.Transition(model.OpRunning)
 	}
 
-	opCtx := &operationContext{id: op.ID, opType: op.Type, revision: op.Revision}
+	redactor := oe.redactorForPlan(resumePlan)
+	opCtx := &operationContext{id: op.ID, opType: op.Type, revision: op.Revision, redactor: redactor}
 	result := oe.executor.execute(ctx, resumePlan, clusterState, opCtx)
 
 	for _, ar := range result.Results {
@@ -431,10 +460,10 @@ func (oe *OperationExecutor) ResumeOperation(
 		}
 
 		if ar.Success {
-			task.ProviderID = ar.ProviderID
+			task.ProviderID = redactor.Redact(ar.ProviderID)
 			task.Transition(model.TaskSucceeded)
 		} else {
-			task.SetError(ar.Error)
+			task.SetErrorWithRedactor(ar.Error, redactor)
 			task.Transition(model.TaskFailed)
 		}
 	}

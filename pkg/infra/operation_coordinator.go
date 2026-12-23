@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 var (
@@ -52,8 +53,13 @@ type OperationCoordinator interface {
 type OperationCoordinatorFunc func(context.Context, OperationLease) error
 
 func coordinatorError(op string, err error) error {
+	return coordinatorErrorWithRedactor(op, err, nil)
+}
+
+func coordinatorErrorWithRedactor(op string, err error, redactor *secret.Redactor) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%s: %w", op, err)
+	wrapped := fmt.Errorf("%s: %w", op, err)
+	return secret.NewSafeError(wrapped, redactor)
 }

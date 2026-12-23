@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/google/uuid"
 )
 
@@ -113,7 +114,7 @@ func normalizeService(s HService) normalizedService {
 		EnvFile:     s.EnvFile,
 		Ports:       sortedMap(s.Ports),
 		Volumes:     sortedMap(s.Volumes),
-		Environment: sortedMap(s.Environment),
+		Environment: sortedMap(secret.RedactMap(s.Environment)),
 		Labels:      sortedMap(s.Labels),
 		Expose:      sortedStrings(s.Expose),
 		Networks:    sortedStrings(s.Networks),
@@ -124,7 +125,7 @@ func normalizeService(s HService) normalizedService {
 		ns.Build = &normalizedBuild{
 			Context:    s.Build.Context,
 			Dockerfile: s.Build.Dockerfile,
-			Args:       sortedMap(s.Build.Args),
+			Args:       sortedMap(secret.RedactMap(s.Build.Args)),
 			Target:     s.Build.Target,
 		}
 	}
@@ -229,16 +230,16 @@ func normalizeNode(n *compute.Node) normalizedNode {
 		EnvFile:      n.EnvFile,
 		Ports:        sortedMap(portsToMap(n.Ports)),
 		Volumes:      sortedMap(n.Volumes),
-		Env:          sortedMap(n.Env),
+		Env:          sortedMap(secret.RedactMap(n.Env)),
 		Labels:       sortedMap(n.Labels),
 		Expose:       sortedStrings(n.Expose),
 		Networks:     sortedStrings(n.Networks),
 		DependsOn:    sortedStrings(n.DependsOn),
-		Context:      n.Context,
+		Context:      normalizedContext(n.Context),
 		Healthchecks: normalizedHealthchecks(n.AllHealthchecks()),
 		Resources:    n.Resources,
 		Tags:         sortedStrings(n.Tags),
-		Properties:   canonicalProperties(n.Properties),
+		Properties:   canonicalProperties(secret.RedactAnyMap(n.Properties)),
 	}
 }
 
@@ -251,6 +252,15 @@ func portsToMap(p compute.Ports) map[string]string {
 		m[k] = v
 	}
 	return m
+}
+
+func normalizedContext(ctx *compute.Context) *compute.Context {
+	if ctx == nil {
+		return nil
+	}
+	out := *ctx
+	out.Args = secret.RedactMap(ctx.Args)
+	return &out
 }
 
 func sortedMap(m map[string]string) [][2]string {

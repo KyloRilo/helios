@@ -10,6 +10,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/asynkron/protoactor-go/actor"
 	"github.com/google/uuid"
 )
@@ -226,6 +227,26 @@ func (cs *CoreService) SetRetentionMetrics(metrics *infra.RetentionMetrics) {
 // session fencing remains a follow-up.
 func (cs *CoreService) SetRetentionGuard(guard func() error) {
 	cs.retentionGuard = guard
+}
+
+// SetSecretResolver installs the execution-boundary resolver used for
+// vault: references in env and build-arg maps.
+func (cs *CoreService) SetSecretResolver(resolver secret.Resolver) {
+	cs.mutex().Lock()
+	defer cs.mutex().Unlock()
+	if cs.executor != nil {
+		cs.executor.SetSecretResolver(resolver)
+	}
+}
+
+// SecretResolver returns the currently configured execution-boundary resolver.
+func (cs *CoreService) SecretResolver() secret.Resolver {
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
+	if cs.executor == nil {
+		return nil
+	}
+	return cs.executor.SecretResolver()
 }
 
 // SetStateStore wires the production stores used for desired-state snapshots
@@ -641,18 +662,35 @@ func (cs *CoreService) WaitForNodeExit(ctx context.Context, name string) (int64,
 	return exitCode, cs.persistResourceState()
 }
 
+// resolveNodeSecrets is the single execution-boundary path for any
+// provider-bound node created outside PlanExecutor. The returned redactor holds
+// every value resolved onto the node so callers can protect later provider
+// errors from exposing them.
+func (cs *CoreService) resolveNodeSecrets(ctx context.Context, node *compute.Node) (*secret.Redactor, error) {
+	redactor := secret.NewRedactor()
+	if err := infra.ResolveNodeSecrets(ctx, cs.SecretResolver(), node, redactor); err != nil {
+		return redactor, secret.NewSafeError(err, redactor)
+	}
+	return redactor, nil
+}
+
 func (cs *CoreService) CreateAndStartNode(ctx context.Context, svc model.HService, networkName string) (*compute.Node, error) {
 	node := NodeFromService(svc)
 	node.Networks = append(node.Networks, networkName)
 
-	id, err := cs.controller.Create(ctx, node)
+	redactor, err := cs.resolveNodeSecrets(ctx, node)
 	if err != nil {
 		return nil, fmt.Errorf("create %s: %w", svc.Name, err)
+	}
+
+	id, err := cs.controller.Create(ctx, node)
+	if err != nil {
+		return nil, fmt.Errorf("create %s: %w", svc.Name, secret.NewSafeError(err, redactor))
 	}
 	node.Id = id
 
 	if err := cs.controller.Start(ctx, node); err != nil {
-		return node, fmt.Errorf("start %s: %w", svc.Name, err)
+		return node, fmt.Errorf("start %s: %w", svc.Name, secret.NewSafeError(err, redactor))
 	}
 
 	cs.registerNode(node)
@@ -1295,6 +1333,7 @@ type CoreArgs struct {
 	Registry           *infra.Registry
 	Registrar          ServiceRegistrar
 	Expanders          *infra.ExpanderRegistry
+	SecretResolver     secret.Resolver
 	DesiredStateStore  model.DesiredStateStore
 	ResourceStateStore model.ResourceStateStore
 	LeaderConfigStore  model.LeaderConfigStore
@@ -1318,7 +1357,7 @@ func NewCoreService(ctx context.Context, args CoreArgs) CoreService {
 	controller := infra.NewResourceController(reg)
 	observer := infra.NewClusterObserver(controller)
 	planner := infra.NewInfraPlanner(infra.WithTranslator(controller))
-	executor := infra.NewPlanExecutor(controller)
+	executor := infra.NewPlanExecutor(controller, infra.WithSecretResolver(args.SecretResolver))
 	opExecutor := infra.NewOperationExecutor(executor)
 
 	expanders := args.Expanders
