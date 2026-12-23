@@ -30,7 +30,20 @@ func NewOperationExecutorWithMetrics(executor *PlanExecutor, m *Metrics) *Operat
 }
 
 func operationForPlan(plan *InfraPlan, clusterState *model.ClusterResourceState, opType model.OpType) *model.Operation {
-	op := model.NewOperation(plan.ClusterName, opType, plan.DesiredRev)
+	key := plan.IdempotencyKey
+	if key == "" && clusterState != nil && clusterState.Incarnation != "" {
+		// An operation belongs to one create/teardown lifetime. Keep the
+		// revision-derived key for in-lifetime dedup, and append the cluster
+		// incarnation so a recreated cluster cannot replay a prior lifetime's
+		// operation when its config revision is unchanged.
+		key = model.IdempotencyKeyFor(plan.ClusterName, opType, plan.DesiredRev) + ":" + clusterState.Incarnation
+	}
+	var op *model.Operation
+	if key != "" {
+		op = model.NewOperationWithKey(plan.ClusterName, opType, plan.DesiredRev, key)
+	} else {
+		op = model.NewOperation(plan.ClusterName, opType, plan.DesiredRev)
+	}
 	for _, action := range plan.Actions {
 		if action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
 			continue
@@ -154,6 +167,25 @@ func (oe *OperationExecutor) abortBeforeExecution(
 	return result, op, coordinatorError("start operation", cause)
 }
 
+// releaseAfterPersistenceFailure makes a bounded best-effort attempt to drop
+// the active-op lock after a progress or completion write fails. Without this,
+// the coordinator keeps rejecting every future mutation for the cluster even
+// though the executing request has already returned.
+func (oe *OperationExecutor) releaseAfterPersistenceFailure(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	lease OperationLease,
+	cause error,
+) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+	defer cancel()
+
+	if err := coordinator.Clear(cleanupCtx, lease); err != nil {
+		return errors.Join(cause, coordinatorError("clear operation ownership", err))
+	}
+	return cause
+}
+
 // ExecuteDurable submits the operation to the coordinator before any provider
 // mutation, executes with the allocated fencing lease, and persists progress
 // and completion through the coordinator. Duplicate submissions return the
@@ -210,7 +242,7 @@ func (oe *OperationExecutor) ExecuteDurable(
 	opCtx.persistResult = persistTask
 	result = oe.executor.execute(ctx, plan, clusterState, opCtx)
 	if err := opCtx.persistenceFailed(); err != nil {
-		return result, op, err
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
 	}
 
 	// Provider execution observes the caller's cancellation, but terminal
@@ -229,14 +261,14 @@ func (oe *OperationExecutor) ExecuteDurable(
 			continue
 		}
 		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
-			return result, op, err
+			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
 		}
 		if task := op.TaskByResource(ar.ResourceName); task != nil && task.Status == model.TaskSucceeded {
 			persistedTerminal[ar.ResourceName] = true
 		}
 	}
-	if opCtx.persistenceFailed() != nil {
-		return result, op, opCtx.persistenceFailed()
+	if err := opCtx.persistenceFailed(); err != nil {
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
 	}
 	for _, ar := range result.Results {
 		if ar.FencingError || !ar.Success || ar.Error != "" {
@@ -246,23 +278,24 @@ func (oe *OperationExecutor) ExecuteDurable(
 			continue
 		}
 		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
-			return result, op, err
+			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
 		}
 	}
 
-	if opCtx.persistenceFailed() != nil {
-		return result, op, opCtx.persistenceFailed()
+	if err := opCtx.persistenceFailed(); err != nil {
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
 	}
 	if opCtx.fencingRejected.Load() {
 		return result, op, nil
 	}
 
 	if err := oe.completeOperation(op, result); err != nil {
-		return result, op, coordinatorError("complete operation", err)
+		completeErr := coordinatorError("complete operation", err)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr)
 	}
-	completeErr := coordinator.Complete(completionCtx, submitted.Lease, op.Status, op.Error)
-	if completeErr != nil {
-		return result, op, coordinatorError("complete operation", completeErr)
+	if err := coordinator.Complete(completionCtx, submitted.Lease, op.Status, op.Error); err != nil {
+		completeErr := coordinatorError("complete operation", err)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr)
 	}
 	switch op.Status {
 	case model.OpFailed:

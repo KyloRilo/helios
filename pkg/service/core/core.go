@@ -11,6 +11,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/asynkron/protoactor-go/actor"
+	"github.com/google/uuid"
 )
 
 type ServiceRegistrar interface {
@@ -729,6 +730,7 @@ func initResourceState(desired *model.DesiredState) *model.ClusterResourceState 
 	crs := &model.ClusterResourceState{
 		ClusterID:   desired.ClusterID,
 		ClusterName: desired.ClusterName,
+		Incarnation: uuid.New().String(),
 		UpdatedAt:   time.Now().UTC(),
 	}
 	for _, dr := range desired.Resources {
@@ -968,6 +970,9 @@ func (cs *CoreService) TeardownCluster(ctx context.Context) error {
 	}
 	if cs.state == nil {
 		return fmt.Errorf("no cluster state")
+	}
+	if cs.state.Incarnation == "" {
+		cs.state.Incarnation = uuid.New().String()
 	}
 
 	// Deregister all from service discovery first

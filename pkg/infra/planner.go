@@ -46,10 +46,11 @@ type InfraAction struct {
 // recorded infrastructure state. It is read-only — executing the plan is a
 // separate step.
 type InfraPlan struct {
-	ClusterName string                        `json:"cluster_name"`
-	DesiredRev  string                        `json:"desired_rev"`
-	Actions     []InfraAction                 `json:"actions"`
-	Outputs     map[string]model.PublicOutput `json:"outputs,omitempty"`
+	ClusterName    string                        `json:"cluster_name"`
+	DesiredRev     string                        `json:"desired_rev"`
+	IdempotencyKey string                        `json:"idempotency_key,omitempty"`
+	Actions        []InfraAction                 `json:"actions"`
+	Outputs        map[string]model.PublicOutput `json:"outputs,omitempty"`
 }
 
 func (p *InfraPlan) HasChanges() bool {
@@ -212,6 +213,9 @@ func (ip *InfraPlanner) Plan(
 func (ip *InfraPlanner) DestroyPlan(current *model.ClusterResourceState) *InfraPlan {
 	plan := &InfraPlan{
 		ClusterName: current.ClusterName,
+	}
+	if current.Incarnation != "" {
+		plan.IdempotencyKey = model.IdempotencyKeyFor(current.ClusterName, model.OpTypeDestroy, current.Incarnation)
 	}
 
 	for _, rs := range current.Resources {

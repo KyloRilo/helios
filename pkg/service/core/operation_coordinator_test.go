@@ -428,22 +428,30 @@ func TestTeardownRevisionAndIdempotencyStayCompatible(t *testing.T) {
 	if first.Revision != "" {
 		t.Fatalf("destroy revision = %q, want existing empty revision", first.Revision)
 	}
-	if first.IdempotencyKey != model.IdempotencyKeyFor("test-cluster", model.OpTypeDestroy, "") {
-		t.Fatalf("destroy idempotency key = %q", first.IdempotencyKey)
+	if first.IdempotencyKey == "" {
+		t.Fatal("destroy idempotency key is empty")
 	}
 
-	// A retry with the same logical destroy intent must reuse the original
-	// operation rather than inventing a new revision/key scheme.
+	// A retry with the same cluster incarnation reuses the original operation;
+	// a later create/teardown cycle gets a fresh incarnation and key.
 	retryPlan := svc.planner.DestroyPlan(&before)
 	if retryPlan.DesiredRev != "" {
 		t.Fatalf("retry DestroyPlan revision = %q, want empty", retryPlan.DesiredRev)
 	}
-	retryOp := model.NewOperation(retryPlan.ClusterName, model.OpTypeDestroy, retryPlan.DesiredRev)
+	retryOp := model.NewOperationWithKey(retryPlan.ClusterName, model.OpTypeDestroy, retryPlan.DesiredRev, retryPlan.IdempotencyKey)
 	for _, action := range retryPlan.Actions {
 		retryOp.AddTasks(model.NewTask(retryOp.ID, action.ResourceName, string(action.Op)))
 	}
 	if retryOp.IdempotencyKey != first.IdempotencyKey {
 		t.Fatalf("retry key = %q, first key = %q", retryOp.IdempotencyKey, first.IdempotencyKey)
+	}
+
+	next := before
+	next.Incarnation = "next-incarnation"
+	nextPlan := svc.planner.DestroyPlan(&next)
+	nextOp := model.NewOperationWithKey(nextPlan.ClusterName, model.OpTypeDestroy, nextPlan.DesiredRev, nextPlan.IdempotencyKey)
+	if nextOp.IdempotencyKey == first.IdempotencyKey {
+		t.Fatalf("new incarnation reused destroy key %q", first.IdempotencyKey)
 	}
 	retryOp.Tasks = append([]model.Task(nil), first.Tasks...)
 	if retryOp.PayloadFingerprint() != first.PayloadFingerprint() {
