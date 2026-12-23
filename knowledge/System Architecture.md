@@ -10,13 +10,15 @@ source_paths:
   - pkg/provider
   - pkg/service
   - pkg/controller
+  - pkg/secret
   - pkg/api/proto/helios.proto
   - bin/helios
   - docs/design.md
   - docs/architecture-baseline.md
   - docs/infra-design.md
   - docs/requirements.md
-verified: 2026-12-22
+verified: 2026-12-23
+verification: source-verified
 tags:
   - architecture
   - configuration
@@ -56,7 +58,7 @@ Current production composition roots are intentionally explicit:
 - `cmd/cli/main.go` builds a registry with `provider.NewRegistryFromFactory`, creates `core.CoreService`, and selects the local/direct path or the actor-client path.
 - `cmd/leader/leader.go` builds a registry and calls `leader.NewLeader`; the leader constructs its own Core service.
 - `pkg/provider.NewDefaultRegistry` registers Docker only. `NewDefaultExpanderRegistry` also enables only the Docker expander. The AWS provider and expander are available to callers that explicitly construct them.
-- `pkg/service/core.NewCoreService` wires `ResourceController`, `ClusterObserver`, `InfraPlanner`, `PlanExecutor`, `OperationExecutor`, and `Reconciler` from the supplied registry and expander registry.
+- `pkg/service/core.NewCoreService` wires `ResourceController`, `ClusterObserver`, `InfraPlanner`, `PlanExecutor`, `OperationExecutor`, and `Reconciler` from the supplied registry and expander registry. Optional operation-coordinator and secret-resolver arguments are connected to those executors; `SetOperationCoordinator` also propagates the coordinator to the reconciler.
 
 The remaining concrete controller/service coupling is a pragmatic WIP boundary, not proof that the old ideal layering is fully enforced. Consul and Raft are composed by `LeaderService`; provider implementations are selected by the composition roots.
 
@@ -90,7 +92,7 @@ The bootstrap manifest is consumed by the **CLI**. The internal cluster manifest
 
 ### Workload manifests
 
-Workload manifests use the same `HManifest → HCluster → HService` types. `bin/helios/integration.cluster.hcl`, for example, describes Redis, Consul, and an nginx service. A user-facing manifest is loaded by the CLI, then either used to build a direct Core operation or evaluated into a desired-state snapshot for the running leader. The legacy manifest-only request form can still pass a path for the leader to read.
+Workload manifests use the same `HManifest → HCluster → HService` types. `bin/helios/integration.cluster.hcl`, for example, describes Redis, Consul, and an nginx service. The CLI uses a local manifest directly only for local operations such as `helios up` bootstrap; `plan` and `apply` evaluate the workload into a desired-state snapshot for the running leader, while `down` reads the cluster identity and asks the leader to tear it down. The legacy manifest-only request form can still pass a path for the leader to read.
 
 The production `apply` path sends an immutable snapshot rather than asking the leader to re-read the CLI's file. The CLI evaluates the manifest with its variable overrides, builds `DesiredState`, and sends serialized snapshot bytes plus the desired revision and a SHA-256 snapshot digest in both `PlanUpdateRequest` and `ApplyPlanRequest`. The leader treats that snapshot as authoritative and validates its shape, revision, digest, and cluster identity. Plan and apply therefore use the same reviewed desired configuration, including CLI overrides; this is the HELIOS-207 behavior delivered in [PR #65](https://github.com/KyloRilo/helios/pull/65). A legacy manifest-only request path still exists for compatibility: there the leader reads `manifest_path`, so CLI overrides and file-relative evaluation context are not guaranteed to cross the boundary. The two request forms must not be documented as equivalent.
 
@@ -135,8 +137,8 @@ flowchart LR
     end
 
     CLI --> HCL
-    CLI -->|up/down direct path| Runtime
-    CLI -->|apply/status/ops/convergence| Actor
+    CLI -->|up direct path| Runtime
+    CLI -->|plan/apply/down/status/ops/convergence| Actor
     LeaderMain --> Actor
     LeaderMain --> Consul
     LeaderMain --> Raft
@@ -171,11 +173,11 @@ The arrows describe composition and data flow at a high level, not a claim that 
 3. `CoreService.CreateCluster` validates the cluster, builds and expands desired state, initializes resource state, creates the `helios-<cluster>` network through the provider's network capability, and runs one `Reconciler.Reconcile` pass. Core then starts resources through `StartCluster` and registers active nodes.
 4. The CLI waits for the first bootstrap service to exit and tears the ephemeral bootstrap resources down.
 5. Inside the ephemeral leader container, `cmd/leader` sees `ManifestPath`. `LeaderService.Bootstrap` reads the **internal cluster manifest**, classifies services into infrastructure, leaders, and workers, creates the network, starts infrastructure in graph order, waits for Consul, acquires the bootstrap lock, starts workers and leaders from the prebuilt `helios:local` image, persists state, migrates state to Consul, and releases the lock.
-6. Normal leader processes wait for that lock, form the Raft cluster through a Consul CAS race, start their actor cluster and health monitor, and serve grain requests.
+6. Normal leader processes wait for that lock, form the Raft cluster through a Consul CAS race, then hydrate Core from durable desired state, resource state, and leader-config snapshot **before** `SpinUp` starts the actor cluster and health monitor. `NewLeader` marks a normal leader (`Conf != nil`, no bootstrap `ManifestPath`) as `HydrationRequired` and `RequireOperationCoordinator`, installs the Raft operation coordinator, and configures the Consul state stores. A failed hydration leaves the process running degraded: status explains the failure, while planning and mutations remain gated by `requireReady`. Successful hydration validates cluster identity/revisions and registers active nodes; `SpinUp` then re-attaches the same Consul stores without replacing the hydrated state. HELIOS-221 ([issue #34](https://github.com/KyloRilo/helios/issues/34)) delivered this startup contract.
 
 There are thus **two distinct create/start mechanisms** in current code: Core's desired-state/reconciler path used by `helios up`, and the bootstrap-specific service classification/graph path in `LeaderService.Bootstrap`. They share `NodeFromService`, provider, graph, and state helpers, but they are not one interchangeable lifecycle.
 
-Worker and leader images are prebuilt on the current bootstrap path: `createBootstrapWorker` and the leader loop clear `Build`, set `Image` to `helios:local`, and call `Core.CreateAndStartNode`. A worker grain can handle `BuildImageRequest`, and `LeaderService` defines a `delegateBuild` helper, but that helper has no caller in the current bootstrap path. Build delegation therefore remains an unwired capability, not a bootstrap step; the source comment describing it as one overstates current wiring.
+Worker and leader images are prebuilt on the current bootstrap path: `createBootstrapWorker` and the leader loop clear `Build`, set `Image` to `helios:local`, and call `Core.CreateAndStartNode`. The bootstrap sequence starts the actor cluster *before* creating the worker "so we can delegate builds", and later waits for the worker to join, but no bootstrap caller invokes `LeaderService.delegateBuild`; a worker grain can handle `BuildImageRequest` if another caller sends one. Build delegation therefore remains an available but unwired capability, not a bootstrap step; the source comment describing it as one overstates current wiring.
 
 ## Workload validate, plan, apply, and teardown
 
@@ -185,28 +187,23 @@ Worker and leader images are prebuilt on the current bootstrap path: `createBoot
 
 ### Plan
 
-There are two plan implementations:
+Both `helios plan <current> <desired>` and the planning phase of `helios apply` send a snapshot-bound `PlanUpdateRequest` to the leader. `runPlan` evaluates both CLI inputs locally and requires matching cluster names; the `current` manifest is a local consistency check, while only the desired manifest is serialized into the snapshot. The leader's `handlePlanUpdate` validates the snapshot and calls `LeaderService.PlanUpdate` → `CoreService.PlanUpdate` → `InfraPlanner.Plan` against the leader's hydrated `ClusterResourceState`, then renders the same `InfraPlan` action/level vocabulary used by apply. It does not persist state or mutate providers.
 
-| Path | Implementation | State source |
-|---|---|---|
-| `helios plan <current> <desired>` | Legacy `graph.Diff` over a reduced `buildClusterGraph` node shape | Two manifests supplied on the command line; no live provider inspection |
-| Leader `PlanUpdateRequest` | `CoreService.PlanUpdate` → `InfraPlanner.Plan` | The CLI's desired-state snapshot plus the leader's current `ClusterResourceState`; legacy manifest-only callers are read by the leader |
-
-These paths are not currently guaranteed to produce identical actions. HELIOS-269 tracks aligning the standalone CLI preview with leader apply planning. Snapshot binding fixed a different part of the problem: plan and apply now share one desired configuration, but the separate `helios plan` command still uses the legacy diff.
+The older `graph.Diff` API over `DesiredState.DiffTargets()` remains in `pkg/model/graph` as a compatibility/library surface, but it is **not** the standalone CLI preview path and must not be used to describe current plan behavior. HELIOS-269 ([issue #82](https://github.com/KyloRilo/helios/issues/82)) is closed: [PR #134](https://github.com/KyloRilo/helios/pull/134) aligned the CLI preview with leader/apply planning, and [PR #135](https://github.com/KyloRilo/helios/pull/135) recorded the corresponding legacy documentation. Snapshot binding and plan/action parity are distinct guarantees: HELIOS-207 binds reviewed bytes, while HELIOS-269 made both plan entry points use the leader's `InfraPlanner`.
 
 ### Apply
 
 1. The CLI evaluates the workload manifest with its variable overrides, creates an immutable `DesiredState` snapshot, and sends `PlanUpdateRequest{DesiredState, DesiredRevision, SnapshotSha256}` to the `Leader` grain. The production request omits the manifest path.
 2. `LeaderService.handlePlanUpdate` validates the snapshot (including digest, revision, and cluster identity) and calls `PlanUpdate` on the leader. It is leader-gated by Raft. Planning failures populate `PlanUpdateResponse.error`; the CLI validates the error, revision, and digest before presenting a plan, and exits non-zero rather than printing "No changes" for a failed plan.
 3. After preview, the CLI sends `ApplyPlanRequest` with the same snapshot, revision, and digest. The leader validates it again, recomputes the plan, persists desired state to Consul when configured, and calls `CoreService.ApplyPlan`. Apply is therefore bound to the reviewed snapshot even though this is not a server-side plan cache.
-4. `ApplyPlan` expands desired state again, preserves service-level config, persists desired intent before provider mutation, and invokes `OperationExecutor.ExecuteWithOperation`. The executor runs dependency-ordered provider actions and updates resource state; Core persists resource state before returning.
-5. Core registers active nodes, and the leader prunes old desired-state revisions when a store is configured. `OperationResponse` echoes the applied revision and digest, and the CLI validates them before reporting success.
+4. `ApplyPlan` expands desired state again, preserves service-level config, and persists desired intent plus the effective leader-config snapshot before provider mutation. It executes through `CoreService.executeDurable`, which uses the configured Raft-backed `OperationCoordinator` on normal leaders (and fails closed when one is required but absent). The executor runs dependency-ordered provider actions, persists task progress/fencing through the coordinator, and updates resource state; Core persists resource state before returning.
+5. Core registers active nodes and prunes old desired-state revisions when a store is configured. `OperationResponse` echoes the applied revision and digest, and the CLI validates them before reporting success.
 
-The legacy manifest-only request form remains supported: without snapshot bytes, the leader reads `manifest_path` and does not require an echoed snapshot digest. That compatibility path does not preserve CLI variable overrides and must not be confused with the production snapshot-bound flow. Snapshot binding was introduced by HELIOS-207 ([issue #27](https://github.com/KyloRilo/helios/issues/27), [PR #65](https://github.com/KyloRilo/helios/pull/65)); the separate `helios plan` preview alignment remains open as HELIOS-269 ([issue #82](https://github.com/KyloRilo/helios/issues/82)).
+The legacy manifest-only request form remains supported: without snapshot bytes, the leader reads `manifest_path` and does not require an echoed snapshot digest. That compatibility path does not preserve CLI variable overrides and must not be confused with the production snapshot-bound flow. Snapshot binding was introduced by HELIOS-207 ([issue #27](https://github.com/KyloRilo/helios/issues/27), [PR #65](https://github.com/KyloRilo/helios/pull/65)); HELIOS-269 ([issue #82](https://github.com/KyloRilo/helios/issues/82), [PR #134](https://github.com/KyloRilo/helios/pull/134)) subsequently made the standalone `helios plan` preview use this same leader planning path.
 
-### Teardown and direct down
+### Teardown
 
-`helios down` is a direct CLI/Core workflow, not an actor apply. It loads state from Consul or the file fallback, reconstructs a resource graph, builds Core state, stops resources, saves state, runs `TeardownCluster`, and removes stored cluster state. `LeaderService.TeardownCluster` is a separate leader-gated operation path that uses Core's destroy plan and operation executor.
+`helios down` is a leader-backed actor operation, not a direct local Core teardown. The CLI evaluates the manifest only to obtain the cluster name, requires Consul, sends `TeardownClusterRequest` to the leader grain, and reports the leader's result. `LeaderService.handleTeardownCluster` is leader-gated and readiness-gated; on a normal leader it therefore requires successful hydration. Core builds a destroy plan and executes it through the same `executeDurable` path as apply, using the configured Raft operation coordinator and failing closed if a required coordinator is absent. It persists resource state, removes the network, and deletes durable desired/resource/leader-config state only after successful cleanup. Failed resource or network cleanup preserves durable state for a later retry. The separate direct Core `TeardownCluster` call made by the CLI's `helios up` finally tears down only the ephemeral bootstrap cluster.
 
 ## Observation and convergence
 
@@ -214,26 +211,26 @@ Observation and reconciliation are related but not identical:
 
 - `infra.ClusterObserver` inspects each non-terminal resource through `ResourceController`, creates provider observations, and can update `ResourceState.LastObservation`. Provider inspection errors become **unknown**, not proof of absence.
 - `infra.Reconciler` performs one observe → drift-detect → plan → optional execute pass. Unknown observations block auto-corrective execution. Core currently invokes it directly during `CreateCluster`; the reconciler is not started as a periodic leader-owned loop in `SpinUp`.
-- `helios convergence` does not run the observer. `LeaderService.handleConvergence` loads desired and resource state from Consul and calls `model.ComputeConvergence`, which compares desired resource state with stored resource state and marks stale observations. It can therefore report stored state without proving fresh provider contact.
+- `helios convergence` does not run the observer. After `requireReady` and a Consul-availability check, `LeaderService.handleConvergence` reads the hydrated `CoreService.DesiredState()` and `CoreService.ResourceState()` in leader memory and calls `model.ComputeConvergence`. It does not re-read both records from Consul on each request. The report therefore reflects hydration plus the last persisted/in-memory resource state and observation timestamps, not fresh provider contact; missing hydrated state returns `leader state is not hydrated`.
 
 ## State ownership, at the architecture level
 
 Detailed ownership and consistency semantics belong to **State Ownership and Consistency**. The architectural boundaries are:
 
-- **Desired/resource state:** `CoreService` owns the in-memory working copies. `DesiredState` can be saved and loaded through `model.DesiredStateStore`; Consul is the production implementation, with file state available in some CLI paths.
+- **Desired/resource state:** `CoreService` owns the in-memory working copies after hydration. `DesiredState`, `ClusterResourceState`, and `LeaderConfigSnapshot` are persisted through their model store interfaces; Consul is the normal leader's production implementation. The CLI's legacy cluster/node state uses `model.StateStore`, with file state as a local fallback. Hydration validates the durable records and atomically installs them in Core; it is read-only and does not repair missing/corrupt state.
 - **Provider actuals:** Docker/AWS own the real resources. Helios stores provider IDs and observation snapshots; a provider inspection is the authority for fresh observed state.
-- **Operation state:** `infra.OperationExecutor` creates in-memory operation/task records for execution. Core does not currently submit them to a Raft-backed coordinator; `ops` reads the leader's Raft FSM directly. Do not confuse execution's in-memory operation records with the replicated FSM history.
+- **Operation state:** `infra.OperationExecutor` builds operation/task records. With a coordinator configured, `ExecuteDurable` submits/starts/fences/completes them through the Raft FSM and records task progress; without one, legacy/unit-test constructions use `ExecuteWithOperation` in memory. `ops` reads the leader's Raft FSM history directly. Normal leaders require and install the Raft coordinator before they can mutate.
 - **Leader election and operation log:** Raft owns election and the replicated operation FSM/snapshots, not the HCL schema or the entire desired/resource database.
 - **Service discovery/health:** Consul owns registrations, catalog state, health queries, and its KV state store.
-- **Secret material:** Vault is an optional leader integration; its presence is not a reason to copy secret values into desired state or documentation.
+- **Secret material:** Vault is an optional leader integration. A normal leader installs a `secret.Resolver` into Core's execution boundary when Vault is available, so `vault:<path>#<field>` references resolve only while constructing provider-bound nodes. Desired-state JSON defensively redacts sensitive literals to `[REDACTED]` while preserving Vault references; leader-config snapshots redact all non-reference env/build-arg values; CLI/Core errors and operation output apply redaction. This is not yet the first-class secret-resource workflow tracked separately.
 
 ### Current wiring gaps to preserve in the model
 
 These are not architecture goals; they are current boundaries that the subject notes must not accidentally “complete” on paper:
 
-- A normal `cmd/leader` starts with `CoreArgs.Conf` set to `nil` and does not hydrate Core's desired/resource state before serving requests. `PlanUpdate` requires current resource state and returns an error when it is nil. This is the subject of HELIOS-221.
-- `LeaderService.SpinUp` starts the actor cluster and health monitor, but it does not start a periodic reconciler loop. Reconciliation runs in `CreateCluster`, and `ShouldReconcile` is available for callers to invoke explicitly.
-- Core's `OperationExecutor` is constructed without an explicit Raft-backed coordinator in `NewCoreService`; durable coordination, recovery, and history wiring are being addressed by the operation backlog stories. Do not equate the existence of Raft FSM methods with an end-to-end durable apply guarantee.
+- Normal-leader hydration is startup wiring, not an election/re-election loop. `cmd/leader` calls `Hydrate` once after `WaitAndOrganize` and before `SpinUp`; no leader-change callback re-runs it. A process whose durable state is missing or corrupt still reaches `SpinUp` in degraded mode, but `requireReady` blocks plan/apply/teardown/convergence and the health monitor skips mutation until hydration succeeds.
+- `LeaderService.SpinUp` starts the actor cluster and health monitor, but it does not start a periodic reconciler loop. Reconciliation runs in `CreateCluster`, and `ShouldReconcile` is available for callers to invoke explicitly. HELIOS-222 ([issue #35](https://github.com/KyloRilo/helios/issues/35)) remains the leader-owned reconciliation/recovery-barrier work.
+- Durable apply/teardown/reconciliation is wired when a coordinator is configured, and normal leaders require the Raft coordinator. Recovery is *not* fully wired: `infra.OperationRecovery`, `OperationExecutor.ResumeOperation`, and the coordinator's `Acquire` primitive have no non-test production caller, so a newly elected leader does not automatically invoke recovery decisions or execute a resume work set. HELIOS-212 ([issue #30](https://github.com/KyloRilo/helios/issues/30)) and HELIOS-256 ([issue #69](https://github.com/KyloRilo/helios/issues/69)) own those remaining invocation/resume paths. Do not equate durable submission with automatic crash recovery.
 - The health monitor persists node state through a leader adapter, but Consul query failures and freshness are distinct from a fresh provider observation. Health details belong to the health note.
 
 ## Design principles that still guide changes
@@ -257,7 +254,7 @@ Use those documents for motivation and traceability, not as evidence that a feat
 
 The current plan/apply contract is itself a migration. Before HELIOS-207, planning errors were returned only through `PlanUpdateResponse.summary` while `has_changes` remained false, and the CLI could interpret a failure as "No changes detected." The CLI also sent only a manifest path, so the leader could evaluate different content from the configuration the user had just reviewed. HELIOS-207 ([issue #27](https://github.com/KyloRilo/helios/issues/27), completed by [PR #65](https://github.com/KyloRilo/helios/pull/65)) introduced the explicit error field, desired-state snapshot, revision, and SHA-256 digest binding described in [Apply](#apply). That makes the reviewed plan and apply input the same bytes and preserves CLI variable overrides.
 
-HELIOS-269 ([issue #82](https://github.com/KyloRilo/helios/issues/82)) remains open because it addresses a different seam: the standalone `helios plan <current> <desired>` command still uses legacy `graph.Diff`, while leader apply uses `InfraPlanner`. Snapshot binding does not align those two diff implementations. Readers should therefore distinguish **snapshot-bound plan/apply correctness** (delivered) from **CLI preview versus apply-action parity** (still tracked by HELIOS-269).
+HELIOS-269 ([issue #82](https://github.com/KyloRilo/helios/issues/82), closed by [PR #134](https://github.com/KyloRilo/helios/pull/134)) then removed that earlier plan/apply seam: the standalone `helios plan <current> <desired>` command now uses the same leader `InfraPlanner` path as apply, with only the desired snapshot sent as the plan input. This remains distinct from HELIOS-207's snapshot binding: the former aligns the action computation, while the latter binds the reviewed bytes. `graph.Diff` survives only as a legacy compatibility API and is not the CLI plan implementation.
 
 ## Related notes
 
@@ -276,7 +273,8 @@ These notes are being produced by the documentation backlog. Links are added as 
 
 - Entrypoints and composition: `cmd/cli/main.go`, `cmd/leader/leader.go`, `cmd/worker/worker.go`, `pkg/provider/registry.go`
 - HCL and validation: `pkg/model/config.go`, `pkg/model/eval/eval.go`, `pkg/model/graph`
-- Desired/runtime state and execution: `pkg/model/desired.go`, `pkg/model/resource_state.go`, `pkg/model/convergence.go`, `pkg/infra/planner.go`, `pkg/infra/executor.go`, `pkg/infra/operation_executor.go`, `pkg/infra/reconciler.go`
-- Service composition: `pkg/service/core/core.go`, `pkg/service/leader/leader.go`, `pkg/service/worker/worker.go`
-- Manifest examples: `bin/helios/bootstrap.cluster.hcl`, `bin/helios/local-dev.cluster.hcl`, `bin/helios/integration.cluster.hcl`
-- Verification anchors: `pkg/service/core/core_test.go`, `pkg/service/leader/leader_test.go`, `pkg/infra/reconciler_test.go`, `pkg/infra/concurrency_test.go`
+- Desired/runtime state and execution: `pkg/model/desired.go`, `pkg/model/resource_state.go`, `pkg/model/convergence.go`, `pkg/model/config_snapshot.go`, `pkg/infra/planner.go`, `pkg/infra/executor.go`, `pkg/infra/operation_executor.go`, `pkg/infra/reconciler.go`, `pkg/infra/recovery.go`
+- Service composition: `pkg/service/core/core.go`, `pkg/service/core/hydration.go`, `pkg/service/leader/leader.go`, `pkg/service/worker/worker.go`
+- Secret boundary: `pkg/secret`, `pkg/controller/vault`; execution-boundary resolver installation in `pkg/service/leader/leader.go`
+- Manifest examples: `bin/helios/bootstrap.cluster.hcl`, `bin/helios/local-dev.cluster.hcl`, `bin/helios/local.cluster.hcl`, `bin/helios/integration.cluster.hcl`
+- Verification anchors: `cmd/cli/main_test.go`, `pkg/service/core/core_test.go`, `pkg/service/core/hydration_test.go`, `pkg/service/leader/leader_test.go`, `pkg/service/leader/hydration_test.go`, `pkg/service/leader/plan_apply_test.go`, `pkg/service/leader/operation_history_test.go`, `pkg/infra/reconciler_test.go`, `pkg/infra/concurrency_test.go`, `pkg/infra/recovery_test.go`

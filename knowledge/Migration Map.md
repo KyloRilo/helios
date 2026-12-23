@@ -9,7 +9,7 @@ source_paths:
   - .github/workflows/backlog-issues.yml
   - scripts/backlog/sync_issues.py
   - docs/backlog/2026-12-20-obsidian-documentation.md
-verified: 2026-12-22
+verified: 2026-12-23
 tags:
   - migration
   - navigation

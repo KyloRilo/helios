@@ -5,7 +5,7 @@ source_paths:
   - AGENTS.md
   - docs
   - docs/backlog/2026-12-20-obsidian-documentation.md
-verified: 2026-12-22
+verified: 2026-12-23
 tags:
   - navigation
   - governance
@@ -14,7 +14,6 @@ tags:
 # Helios Knowledge Base
 
 > **Migration in progress:** the legacy [`docs/`](../docs/) tree remains the authoritative repository guidance until HELIOS-296 completes cutover. This vault currently contains its foundation only, not the completed subject documentation.
-
 > **Vault-root resolution (HELIOS-295):** this PR restores the canonical `knowledge/` root. The owner selected `knowledge/System Architecture.md` for HELIOS-271, matching the merged HELIOS-270 foundation, the retained backlog, and [PR #121](https://github.com/KyloRilo/helios/pull/121). No global `HeliosKB/` rename is approved or performed. [HELIOS-295 (#111)](https://github.com/KyloRilo/helios/issues/111) and [HELIOS-296 (#112)](https://github.com/KyloRilo/helios/issues/112) continue to own final integration and cutover checks against the single `knowledge/` root.
 
 Helios is a Go proof-of-concept for orchestrating container and compute workloads from HCL manifests. This vault is being built as a source-verified, maintainable map of the implementation. It is designed to work as plain Markdown in GitHub or an ordinary editor; Obsidian graph, backlink, and property views are optional conveniences.
