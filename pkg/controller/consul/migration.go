@@ -3,6 +3,7 @@ package consul
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
@@ -13,17 +14,97 @@ import (
 const (
 	MigrationVersionKey = "helios/migration/version"
 	MigrationVersion    = 1
+
+	migrationProgressRoot = "helios/migration/progress/"
+	migrationBackupRoot   = "helios/migration/backup/"
+	migrationStagingRoot  = "helios/migration/staging/"
+	migrationRecoveryRoot = "helios/migration/recovery/"
+	migrationManifestName = "manifest.json"
+
+	MigrationStatusInProgress = "in_progress"
+	MigrationStatusCompleted  = "completed"
+	MigrationStatusFailed     = "failed"
+
+	MigrationPhaseInventory     = "inventory"
+	MigrationPhaseValidate      = "validate"
+	MigrationPhaseBackup        = "backup"
+	MigrationPhaseWriteResource = "write-resource"
+	MigrationPhaseWriteProgress = "write-progress"
+	MigrationPhaseCompleted     = "completed"
+
+	migrationStepPending    = "pending"
+	migrationStepInProgress = "in_progress"
+	migrationStepCompleted  = "completed"
+	migrationStepFailed     = "failed"
+
+	migrationProgressLease = 5 * time.Minute
 )
+
+type MigrationStep struct {
+	Name        string    `json:"name"`
+	Status      string    `json:"status"`
+	StartedAt   time.Time `json:"started_at,omitempty"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
+	LastError   string    `json:"last_error,omitempty"`
+}
+
+type MigrationProgress struct {
+	ClusterID      string          `json:"cluster_id"`
+	ClusterName    string          `json:"cluster_name"`
+	Phase          string          `json:"phase"`
+	Status         string          `json:"status"`
+	BackupKey      string          `json:"backup_key,omitempty"`
+	SourceVersion  int             `json:"source_version"`
+	TargetVersion  int             `json:"target_version"`
+	StartedAt      time.Time       `json:"started_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+	CompletedAt    time.Time       `json:"completed_at,omitempty"`
+	LastError      string          `json:"last_error,omitempty"`
+	Steps          []MigrationStep `json:"steps,omitempty"`
+	Owner          string          `json:"owner,omitempty"`
+	SourceRevision string          `json:"source_revision,omitempty"`
+	Network        string          `json:"network,omitempty"`
+	Manifest       string          `json:"manifest,omitempty"`
+}
+
+type migrationBackupKeyRecord struct {
+	Key    string `json:"key"`
+	Type   string `json:"type"`
+	SHA256 string `json:"sha256"`
+}
+
+type migrationBackupManifest struct {
+	BackupID      string                     `json:"backup_id"`
+	ClusterID     string                     `json:"cluster_id"`
+	ClusterName   string                     `json:"cluster_name"`
+	CreatedAt     time.Time                  `json:"created_at"`
+	SourceVersion int                        `json:"source_version"`
+	TargetVersion int                        `json:"target_version"`
+	Keys          []migrationBackupKeyRecord `json:"keys"`
+	Checksum      string                     `json:"checksum"`
+}
+
+type migrationRecoveryRecord struct {
+	Cluster       string    `json:"cluster"`
+	BackupPrefix  string    `json:"backup_prefix"`
+	StagingPrefix string    `json:"staging_prefix"`
+	Phase         string    `json:"phase"`
+	CreatedAt     time.Time `json:"created_at"`
+	LastError     string    `json:"last_error,omitempty"`
+}
 
 // MigrationResult captures the outcome of migrating a single cluster.
 type MigrationResult struct {
-	Cluster    string   `json:"cluster"`
-	Migrated   bool     `json:"migrated"`
-	NodesFound int      `json:"nodes_found"`
-	Skipped    bool     `json:"skipped"`
-	SkipReason string   `json:"skip_reason,omitempty"`
-	Errors     []string `json:"errors,omitempty"`
-	BackupKey  string   `json:"backup_key,omitempty"`
+	Cluster      string   `json:"cluster"`
+	Migrated     bool     `json:"migrated"`
+	DryRun       bool     `json:"dry_run,omitempty"`
+	Executed     bool     `json:"executed,omitempty"`
+	WouldMigrate bool     `json:"would_migrate,omitempty"`
+	NodesFound   int      `json:"nodes_found"`
+	Skipped      bool     `json:"skipped"`
+	SkipReason   string   `json:"skip_reason,omitempty"`
+	Errors       []string `json:"errors,omitempty"`
+	BackupKey    string   `json:"backup_key,omitempty"`
 }
 
 // MigrationReport is the aggregate result of a migration run.
@@ -40,19 +121,40 @@ type MigrationOptions struct {
 
 // Migrator converts legacy Consul KV records to the current schema.
 type Migrator struct {
-	kv    *api.KV
-	store *StateStore
+	kv               kvStore
+	store            *StateStore
+	now              func() time.Time
+	rollbackFailHook func(string) error
 }
 
 func NewMigrator(client *api.Client) *Migrator {
+	return newMigratorWithStore(client.KV(), NewStateStore(client))
+}
+
+func newMigratorWithStore(kv kvStore, store *StateStore) *Migrator {
 	return &Migrator{
-		kv:    client.KV(),
-		store: NewStateStore(client),
+		kv:    kv,
+		store: store,
+		now:   func() time.Time { return time.Now().UTC() },
 	}
 }
 
+func migrationProgressKey(cluster string) string {
+	return migrationProgressRoot + cluster
+}
+
+func migrationRecoveryKey(cluster string) string {
+	return migrationRecoveryRoot + cluster
+}
+
+func (m *Migrator) clock() time.Time {
+	if m.now != nil {
+		return m.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
 // Inventory returns all KV keys under the helios prefix, grouped by cluster.
-// This is the first step: understanding what exists before migrating.
 func (m *Migrator) Inventory() (map[string][]string, error) {
 	pairs, _, err := m.kv.List(kvPrefix+"/", nil)
 	if err != nil {
@@ -88,80 +190,70 @@ func (m *Migrator) CheckVersion() (int, error) {
 	return v, nil
 }
 
-// NeedsMigration checks if a cluster has legacy-format data (state key with
-// nodes but no resource state or desired state).
-func (m *Migrator) NeedsMigration(cluster string) (bool, string, error) {
-	// Check for legacy state key
-	_, err := m.store.LoadClusterMeta(cluster)
-	if err != nil {
-		if IsKeyNotFound(err) {
-			return false, "no legacy state found", nil
+func (m *Migrator) buildResourceState(cluster string, meta *ClusterMeta, nodes []NodeState) *model.ClusterResourceState {
+	now := m.clock()
+	clusterID := meta.ClusterID
+	if clusterID == "" {
+		clusterID = model.ClusterID(cluster)
+	}
+	crs := &model.ClusterResourceState{
+		ClusterID:   clusterID,
+		ClusterName: cluster,
+		Resources:   make([]model.ResourceState, 0, len(nodes)),
+		UpdatedAt:   now,
+	}
+
+	for _, node := range nodes {
+		resource := model.ResourceState{
+			ID:         model.ResourceID{Cluster: cluster, Name: node.Name},
+			Provider:   "docker",
+			ProviderID: node.Id,
+			Status:     mapLegacyStatus(node.Status),
+			Managed:    true,
+			DependsOn:  append([]string(nil), node.DependsOn...),
+			Outputs:    map[string]string{"legacy_status": node.Status},
+			CreatedAt:  now,
+			UpdatedAt:  now,
 		}
-		return false, "", fmt.Errorf("loading cluster meta: %w", err)
+		if node.Id != "" {
+			resource.LastObservation = &model.ObservationSnapshot{
+				Status:     model.ObsFound,
+				Health:     model.HealthUnknown,
+				ObservedAt: now,
+			}
+		}
+		crs.Resources = append(crs.Resources, resource)
 	}
-
-	// Check if new-format state already exists
-	_, err = m.store.LoadResourceState(cluster)
-	if err == nil {
-		return false, "resource state already exists", nil
-	}
-	if !IsKeyNotFound(err) {
-		return false, "", fmt.Errorf("checking resource state: %w", err)
-	}
-
-	return true, "legacy state exists without resource state", nil
+	return crs
 }
 
-// Backup writes a copy of all cluster keys to a backup prefix.
-func (m *Migrator) Backup(cluster string) (string, error) {
-	prefix := fmt.Sprintf("%s/%s/", kvPrefix, cluster)
-	pairs, _, err := m.kv.List(prefix, nil)
-	if err != nil {
-		return "", fmt.Errorf("listing cluster keys: %w", err)
-	}
-
-	backupPrefix := fmt.Sprintf("helios/migration/backup/%s/%d/", cluster, time.Now().Unix())
-	for _, pair := range pairs {
-		backupKey := backupPrefix + pair.Key[len(prefix):]
-		_, err := m.kv.Put(&api.KVPair{
-			Key:   backupKey,
-			Value: pair.Value,
-		}, nil)
-		if err != nil {
-			return backupPrefix, fmt.Errorf("backing up %s: %w", pair.Key, err)
+func (m *Migrator) validateLegacyNodes(nodes []NodeState) []string {
+	errs := make([]string, 0)
+	seen := make(map[string]struct{}, len(nodes))
+	for _, node := range nodes {
+		if node.Name == "" {
+			errs = append(errs, "legacy node has an empty name")
+			continue
+		}
+		if _, exists := seen[node.Name]; exists {
+			errs = append(errs, fmt.Sprintf("duplicate legacy node %q", node.Name))
+			continue
+		}
+		seen[node.Name] = struct{}{}
+		if !isValidLegacyStatus(node.Status) {
+			errs = append(errs, fmt.Sprintf("legacy node %q has an unrecognized status", node.Name))
 		}
 	}
-	return backupPrefix, nil
-}
-
-// Rollback restores cluster state from a backup prefix.
-func (m *Migrator) Rollback(cluster, backupPrefix string) error {
-	pairs, _, err := m.kv.List(backupPrefix, nil)
-	if err != nil {
-		return fmt.Errorf("listing backup keys: %w", err)
-	}
-
-	targetPrefix := fmt.Sprintf("%s/%s/", kvPrefix, cluster)
-	if err := m.store.deleteTree(targetPrefix); err != nil {
-		return fmt.Errorf("clearing cluster keys: %w", err)
-	}
-
-	for _, pair := range pairs {
-		restoreKey := targetPrefix + pair.Key[len(backupPrefix):]
-		_, err := m.kv.Put(&api.KVPair{
-			Key:   restoreKey,
-			Value: pair.Value,
-		}, nil)
-		if err != nil {
-			return fmt.Errorf("restoring %s: %w", restoreKey, err)
-		}
-	}
-	return nil
+	return errs
 }
 
 // MigrateCluster converts a single cluster's legacy state to the new schema.
 func (m *Migrator) MigrateCluster(cluster string, opts MigrationOptions) MigrationResult {
-	result := MigrationResult{Cluster: cluster}
+	result := MigrationResult{Cluster: cluster, DryRun: opts.DryRun}
+	if err := validateMigrationClusterName(cluster); err != nil {
+		result.Errors = append(result.Errors, err.Error())
+		return result
+	}
 
 	needs, reason, err := m.NeedsMigration(cluster)
 	if err != nil {
@@ -171,6 +263,7 @@ func (m *Migrator) MigrateCluster(cluster string, opts MigrationOptions) Migrati
 	if !needs {
 		result.Skipped = true
 		result.SkipReason = reason
+		result.Migrated = reason == "migration already completed"
 		return result
 	}
 
@@ -186,89 +279,111 @@ func (m *Migrator) MigrateCluster(cluster string, opts MigrationOptions) Migrati
 		return result
 	}
 	result.NodesFound = len(nodes)
-
-	// Validate legacy data
-	for _, n := range nodes {
-		if n.Name == "" {
-			result.Errors = append(result.Errors, fmt.Sprintf("node with empty name in cluster %s", cluster))
-		}
-		if !isValidLegacyStatus(n.Status) {
-			result.Errors = append(result.Errors, fmt.Sprintf("node %s has unrecognized status %q", n.Name, n.Status))
-		}
+	if errs := m.validateLegacyNodes(nodes); len(errs) > 0 {
+		result.Errors = append(result.Errors, errs...)
+		return result
 	}
-	if len(result.Errors) > 0 {
+
+	progress, _, err := m.loadProgress(cluster)
+	if err != nil {
+		result.Errors = append(result.Errors, err.Error())
 		return result
 	}
 
 	if opts.DryRun {
-		result.Migrated = true
+		result.WouldMigrate = true
 		return result
 	}
 
-	// Backup before migration
-	backupKey, err := m.Backup(cluster)
+	ownerSuffix, err := randomSuffix()
 	if err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("backup: %v", err))
+		result.Errors = append(result.Errors, err.Error())
 		return result
 	}
-	result.BackupKey = backupKey
+	owner := ownerSuffix
 
-	// Convert legacy nodes to ClusterResourceState
-	now := time.Now().UTC()
-	crs := &model.ClusterResourceState{
-		ClusterID:   model.ClusterID(cluster),
-		ClusterName: cluster,
-		Resources:   make([]model.ResourceState, 0, len(nodes)),
-		UpdatedAt:   now,
+	progress, claimed, skipReason, err := m.claimMigration(cluster, meta, owner)
+	if err != nil {
+		result.Errors = append(result.Errors, err.Error())
+		return result
 	}
-
-	for _, n := range nodes {
-		rs := model.ResourceState{
-			ID:         model.ResourceID{Cluster: cluster, Name: n.Name},
-			Provider:   "docker",
-			ProviderID: n.Id,
-			Status:     mapLegacyStatus(n.Status),
-			Managed:    true,
-			DependsOn:  n.DependsOn,
-			CreatedAt:  now,
-			UpdatedAt:  now,
+	if !claimed {
+		result.Skipped = true
+		result.SkipReason = skipReason
+		result.Migrated = skipReason == "migration already completed"
+		if progress != nil {
+			result.BackupKey = progress.BackupKey
 		}
-		if n.Id != "" {
-			rs.LastObservation = &model.ObservationSnapshot{
-				Status:     model.ObsFound,
-				Health:     model.HealthUnknown,
-				ObservedAt: now,
-			}
+		return result
+	}
+
+	if progress.BackupKey == "" || stepStatus(progress, MigrationPhaseBackup) != migrationStepCompleted {
+		setStep(progress, MigrationPhaseBackup, migrationStepInProgress, m.clock(), nil)
+		progress.Phase = MigrationPhaseBackup
+		if err := m.writeProgress(progress); err != nil {
+			result.Errors = append(result.Errors, err.Error())
+			return result
 		}
-		crs.Resources = append(crs.Resources, rs)
+		backupKey, err := m.Backup(cluster)
+		if err != nil {
+			m.failProgress(progress, MigrationPhaseBackup, err)
+			result.Errors = append(result.Errors, fmt.Sprintf("backup: %v", err))
+			return result
+		}
+		progress.BackupKey = backupKey
+		setStep(progress, MigrationPhaseBackup, migrationStepCompleted, m.clock(), nil)
+		progress.Phase = MigrationPhaseWriteResource
+		if err := m.writeProgress(progress); err != nil {
+			result.Errors = append(result.Errors, err.Error())
+			return result
+		}
 	}
+	result.BackupKey = progress.BackupKey
 
-	data, err := crs.Marshal()
-	if err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("marshal resource state: %v", err))
-		return result
-	}
-	if err := m.store.SaveResourceState(cluster, data); err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("save resource state: %v", err))
-		return result
-	}
-
-	// Store cluster metadata with network and manifest preserved
-	_ = meta
-
-	// Mark migration version
-	versionData, _ := json.Marshal(MigrationVersion)
-	_, err = m.kv.Put(&api.KVPair{
-		Key:   MigrationVersionKey,
-		Value: versionData,
-	}, nil)
-	if err != nil {
-		result.Errors = append(result.Errors, fmt.Sprintf("set migration version: %v", err))
+	if err := m.ensureResourceState(cluster, meta, nodes, progress); err != nil {
+		m.failProgress(progress, MigrationPhaseWriteResource, err)
+		result.Errors = append(result.Errors, err.Error())
 		return result
 	}
 
+	setStep(progress, MigrationPhaseWriteProgress, migrationStepInProgress, m.clock(), nil)
+	progress.Phase = MigrationPhaseWriteProgress
+	progress.SourceRevision = meta.Revision
+	progress.Network = meta.Network
+	progress.Manifest = meta.Manifest
+	if err := m.writeProgress(progress); err != nil {
+		result.Errors = append(result.Errors, err.Error())
+		return result
+	}
+	setStep(progress, MigrationPhaseWriteProgress, migrationStepCompleted, m.clock(), nil)
+	progress.Phase = MigrationPhaseCompleted
+	progress.Status = MigrationStatusCompleted
+	progress.CompletedAt = m.clock()
+	progress.LastError = ""
+	setStep(progress, MigrationPhaseCompleted, migrationStepCompleted, m.clock(), nil)
+	if err := m.writeProgress(progress); err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("completing migration progress: %v", err))
+		return result
+	}
+
+	result.Executed = true
 	result.Migrated = true
 	return result
+}
+
+func migrationCompleted(cluster string, kv kvStore) (bool, error) {
+	pair, _, err := kv.Get(migrationProgressKey(cluster), nil)
+	if err != nil {
+		return false, err
+	}
+	if pair == nil {
+		return false, nil
+	}
+	var progress MigrationProgress
+	if err := json.Unmarshal(pair.Value, &progress); err != nil {
+		return false, err
+	}
+	return progress.Status == MigrationStatusCompleted, nil
 }
 
 // MigrateAll runs migration for all clusters found in Consul KV.
@@ -277,93 +392,43 @@ func (m *Migrator) MigrateAll(opts MigrationOptions) (*MigrationReport, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listing clusters: %w", err)
 	}
+	sort.Strings(clusters)
 
 	report := &MigrationReport{
-		Version:   MigrationVersion,
-		Timestamp: time.Now().UTC(),
+		Version:   0,
+		Timestamp: m.clock(),
 		Clusters:  make([]MigrationResult, 0, len(clusters)),
 	}
 
+	allComplete := true
 	for _, cluster := range clusters {
 		result := m.MigrateCluster(cluster, opts)
 		report.Clusters = append(report.Clusters, result)
+		if len(result.Errors) > 0 {
+			allComplete = false
+			continue
+		}
+		complete, err := migrationCompleted(cluster, m.kv)
+		if err != nil {
+			result.Errors = append(result.Errors, err.Error())
+			report.Clusters[len(report.Clusters)-1] = result
+			allComplete = false
+			continue
+		}
+		if !complete {
+			allComplete = false
+		}
+	}
+
+	if !opts.DryRun && allComplete {
+		versionData, _ := json.Marshal(MigrationVersion)
+		if err := m.store.putBytes(MigrationVersionKey, versionData); err != nil {
+			return nil, fmt.Errorf("setting migration version: %w", err)
+		}
+		report.Version = MigrationVersion
 	}
 
 	return report, nil
-}
-
-// ValidateRecord checks if a JSON blob is a valid record of a known type.
-// Returns the type name and any validation errors.
-func ValidateRecord(key string, data []byte) (string, []string) {
-	var errs []string
-
-	// Try DesiredState
-	var ds model.DesiredState
-	if err := json.Unmarshal(data, &ds); err == nil && ds.SchemaVersion > 0 {
-		if ds.ClusterName == "" {
-			errs = append(errs, "desired state has empty cluster name")
-		}
-		return "DesiredState", errs
-	}
-
-	// Try ClusterResourceState
-	var crs model.ClusterResourceState
-	if err := json.Unmarshal(data, &crs); err == nil && crs.ClusterName != "" {
-		return "ClusterResourceState", errs
-	}
-
-	// Try ResourceState (single resource)
-	var rs model.ResourceState
-	if err := json.Unmarshal(data, &rs); err == nil && rs.ID.Name != "" {
-		return "ResourceState", errs
-	}
-
-	// Try legacy ClusterMeta
-	var meta ClusterMeta
-	if err := json.Unmarshal(data, &meta); err == nil && meta.Cluster != "" {
-		return "ClusterMeta (legacy)", errs
-	}
-
-	// Try legacy NodeState
-	var ns NodeState
-	if err := json.Unmarshal(data, &ns); err == nil && ns.Name != "" {
-		return "NodeState (legacy)", errs
-	}
-
-	// Unknown
-	var generic map[string]interface{}
-	if err := json.Unmarshal(data, &generic); err != nil {
-		errs = append(errs, fmt.Sprintf("malformed JSON at %s: %v", key, err))
-		return "unknown", errs
-	}
-
-	errs = append(errs, fmt.Sprintf("unrecognized record format at %s", key))
-	return "unknown", errs
-}
-
-func mapLegacyStatus(status string) model.ResourceStatus {
-	switch compute.Status(status) {
-	case compute.Created, compute.Up:
-		return model.ResStatusActive
-	case compute.Down:
-		return model.ResStatusActive
-	case compute.Destroyed:
-		return model.ResStatusDestroyed
-	case compute.Error:
-		return model.ResStatusFailed
-	default:
-		return model.ResStatusPending
-	}
-}
-
-func isValidLegacyStatus(status string) bool {
-	switch compute.Status(status) {
-	case compute.Init, compute.Ready, compute.Created,
-		compute.Updating, compute.Up, compute.Down,
-		compute.Destroyed, compute.Error:
-		return true
-	}
-	return status == ""
 }
 
 func splitFirst(s, sep string) []string {
@@ -376,4 +441,35 @@ func splitFirst(s, sep string) []string {
 	}
 	_ = idx
 	return []string{s}
+}
+
+func mapLegacyStatus(status string) model.ResourceStatus {
+	switch compute.Status(status) {
+	case compute.Init, compute.Ready:
+		return model.ResStatusPending
+	case compute.Created:
+		return model.ResStatusCreating
+	case compute.Up:
+		return model.ResStatusActive
+	case compute.Updating:
+		return model.ResStatusUpdating
+	case compute.Down:
+		return model.ResStatusUnknown
+	case compute.Destroyed:
+		return model.ResStatusDestroyed
+	case compute.Error:
+		return model.ResStatusFailed
+	default:
+		return model.ResStatusUnknown
+	}
+}
+
+func isValidLegacyStatus(status string) bool {
+	switch compute.Status(status) {
+	case compute.Init, compute.Ready, compute.Created,
+		compute.Updating, compute.Up, compute.Down,
+		compute.Destroyed, compute.Error:
+		return true
+	}
+	return status == ""
 }
