@@ -353,6 +353,12 @@ func (ip *InfraPlanner) planResource(
 		return action
 	}
 
+	if legacyNonDefaultProviderTransition(dr, rs, action.DesiredRev) {
+		action.Op = InfraOpUpdate
+		action.Reason = fmt.Sprintf("provider changed: %s → %s", rs.Provider, dr.Provider)
+		return action
+	}
+
 	if rs.Status == model.ResStatusDrifted {
 		action.Op = InfraOpUpdate
 		action.Reason = "resource drifted from desired state"
@@ -372,6 +378,23 @@ func desiredRevisionForResource(dr model.DesiredResource, clusterRevision string
 		return clusterRevision
 	}
 	return model.ResourceRevisionForDesired(dr)
+}
+
+// legacyNonDefaultProviderTransition handles the one migration case that the
+// legacy hash cannot distinguish by itself. Before HELIOS-301 provider was
+// omitted for every provider, so an old non-default ResourceState.DesiredRev
+// equals the legacy hash now used for desired ""/"docker". When the revision
+// comparison has already found those hashes equal, the recorded old provider
+// is the discriminator: a genuinely old default/docker resource stays noop,
+// while old non-default state changing to the default must update.
+func legacyNonDefaultProviderTransition(dr model.DesiredResource, rs *model.ResourceState, desiredRev string) bool {
+	if !strings.HasPrefix(desiredRev, "sha256:") {
+		return false
+	}
+	if dr.Provider != "" && dr.Provider != "docker" {
+		return false
+	}
+	return rs.Provider != "" && rs.Provider != "docker"
 }
 
 func canonicalDependencyKeys(id model.ResourceID, deps []string) []string {
