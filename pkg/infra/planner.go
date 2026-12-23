@@ -46,10 +46,11 @@ type InfraAction struct {
 // recorded infrastructure state. It is read-only — executing the plan is a
 // separate step.
 type InfraPlan struct {
-	ClusterName string                        `json:"cluster_name"`
-	DesiredRev  string                        `json:"desired_rev"`
-	Actions     []InfraAction                 `json:"actions"`
-	Outputs     map[string]model.PublicOutput `json:"outputs,omitempty"`
+	ClusterName    string                        `json:"cluster_name"`
+	DesiredRev     string                        `json:"desired_rev"`
+	IdempotencyKey string                        `json:"idempotency_key,omitempty"`
+	Actions        []InfraAction                 `json:"actions"`
+	Outputs        map[string]model.PublicOutput `json:"outputs,omitempty"`
 }
 
 func (p *InfraPlan) HasChanges() bool {
@@ -112,6 +113,27 @@ func (p *InfraPlan) Levels() [][]InfraAction {
 		actions = append(actions, &p.Actions[i])
 	}
 	return actionLevels(actions, false)
+}
+
+// ExecutionLevels groups mutating actions into the levels PlanExecutor runs:
+// create/update/replace in forward dependency order, then deletes in reverse
+// dependency order. Non-mutating actions do not execute and are omitted.
+func (p *InfraPlan) ExecutionLevels() [][]InfraAction {
+	var creates, deletes []*InfraAction
+	for i := range p.Actions {
+		a := &p.Actions[i]
+		switch a.Op {
+		case InfraOpNoop, InfraOpUnknown:
+			continue
+		case InfraOpDelete:
+			deletes = append(deletes, a)
+		default:
+			creates = append(creates, a)
+		}
+	}
+
+	levels := actionLevels(creates, false)
+	return append(levels, actionLevels(deletes, true)...)
 }
 
 // PlannerOption configures an InfraPlanner.
@@ -212,6 +234,9 @@ func (ip *InfraPlanner) Plan(
 func (ip *InfraPlanner) DestroyPlan(current *model.ClusterResourceState) *InfraPlan {
 	plan := &InfraPlan{
 		ClusterName: current.ClusterName,
+	}
+	if current.Incarnation != "" {
+		plan.IdempotencyKey = model.IdempotencyKeyFor(current.ClusterName, model.OpTypeDestroy, current.Incarnation)
 	}
 
 	for _, rs := range current.Resources {

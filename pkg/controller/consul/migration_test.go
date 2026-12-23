@@ -14,15 +14,15 @@ func TestMapLegacyStatus(t *testing.T) {
 		legacy string
 		want   model.ResourceStatus
 	}{
-		{"CREATED", model.ResStatusActive},
+		{"CREATED", model.ResStatusCreating},
 		{"UP", model.ResStatusActive},
-		{"DOWN", model.ResStatusActive},
+		{"DOWN", model.ResStatusUnknown},
 		{"DESTROYED", model.ResStatusDestroyed},
 		{"ERROR", model.ResStatusFailed},
 		{"INIT", model.ResStatusPending},
 		{"READY", model.ResStatusPending},
-		{"UPDATING", model.ResStatusPending},
-		{"", model.ResStatusPending},
+		{"UPDATING", model.ResStatusUpdating},
+		{"", model.ResStatusUnknown},
 	}
 
 	for _, tt := range tests {
@@ -258,10 +258,10 @@ func TestMigrationResult_NodeConversion(t *testing.T) {
 		t.Errorf("api: expected depends_on [db], got %v", api.DependsOn)
 	}
 
-	// db: CREATED → Active
+	// db: CREATED → Creating
 	db := crs.ResourceByName("db")
-	if db.Status != model.ResStatusActive {
-		t.Errorf("db: expected active, got %s", db.Status)
+	if db.Status != model.ResStatusCreating {
+		t.Errorf("db: expected creating, got %s", db.Status)
 	}
 
 	// cache: ERROR → Failed, no provider ID → no observation
