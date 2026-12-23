@@ -617,23 +617,79 @@ func TestPlanner_PreHELIOS301NonDefaultProviderStateOneTimeUpdate(t *testing.T) 
 	}
 }
 
-func TestPlanner_SyntheticRevisionCompatibilityIgnoresProvider(t *testing.T) {
-	planner := NewInfraPlanner()
-	desired := desiredState(desiredResource("web", "aws", compute.ResContainer))
-	current := clusterState(
-		resourceState("web", "gcp", compute.ResContainer, "rev2", model.ResStatusActive),
-	)
+func TestPlanner_PreHELIOS301NonDefaultToDefaultProviderUpdatesDespiteLegacyHash(t *testing.T) {
+	tests := []struct {
+		name            string
+		desiredProvider string
+	}{
+		{name: "old aws to empty provider", desiredProvider: ""},
+		{name: "old aws to explicit docker", desiredProvider: "docker"},
+	}
 
-	plan := planner.Plan(desired, current, nil)
-	action := plan.ActionByName("web")
-	if action == nil {
-		t.Fatal("expected web action")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			planner := NewInfraPlanner()
+			cluster := preHELIOS301UpgradeCluster()
+			cluster.Services[0].Provider = tt.desiredProvider
+			cluster.Services[1].Provider = tt.desiredProvider
+			desired := model.NewDesiredState(cluster)
+
+			// Pre-PR-157 state omitted provider from the hash for every
+			// provider, so the old aws state has the same DesiredRev as the
+			// new default-provider hash. ResourceState.Provider is the
+			// migration discriminator that keeps this transition visible.
+			current := clusterState(
+				resourceState("web", "aws", compute.ResContainer, preHELIOS301WebResourceRevision, model.ResStatusActive),
+				resourceState("db", "aws", compute.ResContainer, preHELIOS301DBResourceRevision, model.ResStatusActive),
+			)
+
+			plan := planner.Plan(desired, current, nil)
+			if len(plan.Actions) != 2 {
+				t.Fatalf("expected 2 actions, got %d", len(plan.Actions))
+			}
+			for _, action := range plan.Actions {
+				if action.Op != InfraOpUpdate {
+					t.Fatalf("%s: old non-default to %q must update, got %s", action.ResourceName, tt.desiredProvider, action.Op)
+				}
+				if action.CurrentRev != action.DesiredRev {
+					t.Fatalf("%s: fixture should exercise the legacy hash collision, current=%s desired=%s", action.ResourceName, action.CurrentRev, action.DesiredRev)
+				}
+			}
+		})
 	}
-	if action.DesiredRev != "rev2" {
-		t.Fatalf("synthetic cluster revision must be preserved, got %s", action.DesiredRev)
+}
+
+func TestPlanner_SyntheticRevisionCompatibilityIgnoresProvider(t *testing.T) {
+	tests := []struct {
+		name            string
+		desiredProvider string
+		currentProvider string
+	}{
+		{name: "non-default provider change", desiredProvider: "aws", currentProvider: "gcp"},
+		{name: "old non-default to empty provider", desiredProvider: "", currentProvider: "aws"},
+		{name: "old non-default to explicit docker", desiredProvider: "docker", currentProvider: "aws"},
 	}
-	if action.Op != InfraOpNoop {
-		t.Fatalf("synthetic/non-SHA revision path must stay provider-independent, got %s", action.Op)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			planner := NewInfraPlanner()
+			desired := desiredState(desiredResource("web", tt.desiredProvider, compute.ResContainer))
+			current := clusterState(
+				resourceState("web", tt.currentProvider, compute.ResContainer, "rev2", model.ResStatusActive),
+			)
+
+			plan := planner.Plan(desired, current, nil)
+			action := plan.ActionByName("web")
+			if action == nil {
+				t.Fatal("expected web action")
+			}
+			if action.DesiredRev != "rev2" {
+				t.Fatalf("synthetic cluster revision must be preserved, got %s", action.DesiredRev)
+			}
+			if action.Op != InfraOpNoop {
+				t.Fatalf("synthetic/non-SHA revision path must stay provider-independent, got %s", action.Op)
+			}
+		})
 	}
 }
 
