@@ -184,49 +184,33 @@ func (rc *ResourceController) resolve(node *compute.Node, op Operation) (Provide
 	return rc.registry.ForNode(node)
 }
 
-var statusForOp = map[Operation]struct {
-	startable    []compute.Status
-	nonStartable []compute.Status
-}{
-	OpCreate: {
-		startable:    []compute.Status{compute.Ready, compute.Destroyed},
-		nonStartable: []compute.Status{compute.Ready, compute.Destroyed},
-	},
-	OpStart: {
-		startable:    []compute.Status{compute.Created, compute.Down},
-		nonStartable: nil,
-	},
-	OpStop: {
-		startable:    []compute.Status{compute.Up},
-		nonStartable: nil,
-	},
-	OpRemove: {
-		startable:    []compute.Status{compute.Created, compute.Down},
-		nonStartable: []compute.Status{compute.Created},
-	},
+func lifecycleOperationFor(op Operation) (compute.LifecycleOperation, bool) {
+	switch op {
+	case OpCreate:
+		return compute.LifecycleCreate, true
+	case OpStart:
+		return compute.LifecycleStart, true
+	case OpStop:
+		return compute.LifecycleStop, true
+	case OpRemove:
+		return compute.LifecycleRemove, true
+	default:
+		return "", false
+	}
 }
 
 func (rc *ResourceController) validateStatus(node *compute.Node, op Operation) error {
-	rules, ok := statusForOp[op]
+	lifecycleOp, ok := lifecycleOperationFor(op)
 	if !ok {
 		return nil
 	}
 
-	var expected []compute.Status
-	if node.EffectiveType().IsStartable() {
-		expected = rules.startable
-	} else {
-		expected = rules.nonStartable
-	}
-
+	expected := compute.LifecycleStatuses(node.EffectiveType(), lifecycleOp)
 	if expected == nil {
 		return fmt.Errorf("operation %q not valid for resource type %q", op, node.EffectiveType())
 	}
-
-	for _, s := range expected {
-		if node.Status == s {
-			return nil
-		}
+	if compute.CanPerformLifecycleOperation(node.EffectiveType(), node.Status, lifecycleOp) {
+		return nil
 	}
 
 	return fmt.Errorf(

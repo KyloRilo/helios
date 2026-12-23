@@ -4,12 +4,7 @@ Current bugs, dead code, missing functionality, design concerns, and parity gaps
 
 ## Bugs
 
-- **Legacy `AwsCtrl` embeds `CompImpl` with a nil `CtrlShim`** — promoted lifecycle calls can panic. The separate AWS SDK provider is not affected. Tracked by HELIOS-266 (`pkg/controller/compute/aws.go`).
-- **`AddTags` value receiver** — tag mutations are silently lost (`pkg/model/compute/node.go`). Tracked by HELIOS-267.
-- **Docker build/validation/healthcheck semantics** — the image-plus-context branch in `createNode` is unreachable; build `args`/`target` are parsed but ignored; only the first healthcheck reaches the runtime while Consul registers all of them. Tracked by HELIOS-265 (`pkg/controller/compute/docker.go`, `pkg/provider/docker/provider.go`).
-- **`api.dockerfile` references nonexistent `cmd/api/`** — the image build fails (`bin/docker/api.dockerfile`). Tracked by HELIOS-268.
 - **Health monitor treats observation errors as healthy** — a Consul health-query failure returns healthy, hiding workload failures. Tracked by HELIOS-263 (`pkg/service/core/health_monitor.go`).
-- **CLI plan and apply use different planning paths** — legacy CLI plan compares only a subset of fields while leader apply uses revision-based infrastructure planning. Tracked by HELIOS-269 (`cmd/cli/main.go`, `pkg/service/leader/leader.go`).
 - **`WorkerConfig.ProjectDir` is ignored** — worker build paths are hardcoded to `/helios/project`. Deferred low-priority configuration cleanup; no current story.
 
 ## Dead Code
@@ -63,7 +58,7 @@ Configuration options supported by Docker Compose but not yet in the Helios HCL 
 
 **Low Impact / Nice-to-have:**
 - `deploy` orchestration policies (placement, rollback, update config) — `replicas` exists but does not create multiple instances
-- Advanced build options (`cache_from`, `ssh`, `build.extra_hosts`); basic `args`/`target` are modeled but currently ignored, tracked by HELIOS-265
+- Advanced build options (`cache_from`, `ssh`, `build.extra_hosts`); basic `args`/`target` are forwarded to Docker builds
 - `x-*` extensions — no custom metadata blocks
 
 ## Kubernetes Parity Gaps

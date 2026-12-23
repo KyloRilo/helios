@@ -20,6 +20,7 @@ func (op *Operation) Clone() *Operation {
 	clone.AcceptedAt = cloneTimePtr(op.AcceptedAt)
 	clone.StartedAt = cloneTimePtr(op.StartedAt)
 	clone.EndedAt = cloneTimePtr(op.EndedAt)
+	clone.redactor = op.redactor
 	if op.Tasks != nil {
 		clone.Tasks = make([]Task, len(op.Tasks))
 		for i := range op.Tasks {
@@ -35,5 +36,6 @@ func (t Task) Clone() Task {
 	clone.DispatchedAt = cloneTimePtr(t.DispatchedAt)
 	clone.StartedAt = cloneTimePtr(t.StartedAt)
 	clone.EndedAt = cloneTimePtr(t.EndedAt)
+	clone.redactor = t.redactor
 	return clone
 }

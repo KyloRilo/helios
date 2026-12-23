@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/hashicorp/consul/api"
 )
 
@@ -71,6 +72,10 @@ func resourceStateKey(cluster string) string {
 	return fmt.Sprintf("%s/%s/resources/state", kvPrefix, cluster)
 }
 
+func leaderConfigKey(cluster string) string {
+	return fmt.Sprintf("%s/%s/config/current", kvPrefix, cluster)
+}
+
 func singleResourceKey(cluster, resourceName string) string {
 	return fmt.Sprintf("%s/%s/resources/items/%s", kvPrefix, cluster, url.PathEscape(resourceName))
 }
@@ -112,48 +117,97 @@ func (s *StateStore) putContext(ctx context.Context, key string, value interface
 // putBytes writes a key with create-only CAS for new keys and bounded
 // read/CAS retries for existing keys.
 func (s *StateStore) putBytes(key string, data []byte) error {
+	return s.putBytesContext(context.Background(), key, data)
+}
+
+func (s *StateStore) putBytesContext(ctx context.Context, key string, data []byte) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+
 	for attempt := 0; attempt < maxCASRetries; attempt++ {
-		existing, _, err := s.kv.Get(key, nil)
+		existing, _, err := s.kv.Get(key, (&api.QueryOptions{}).WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("consul kv get %q for CAS: %w", key, err)
 		}
 
-		pair := &api.KVPair{Key: key, Value: data, ModifyIndex: 0}
+		op := &api.KVTxnOp{Verb: api.KVCAS, Key: key, Value: data, Index: 0}
 		if existing != nil {
-			pair.ModifyIndex = existing.ModifyIndex
+			op.Index = existing.ModifyIndex
 		}
 
-		ok, _, err := s.kv.CAS(pair, nil)
+		var ok bool
+		if s.fence != nil {
+			ok, err = s.txnWithFence(ctx, op)
+		} else {
+			ok, _, err = s.kv.CAS(&api.KVPair{Key: key, Value: data, ModifyIndex: op.Index}, (&api.WriteOptions{}).WithContext(ctx))
+		}
 		if err != nil {
 			return fmt.Errorf("consul kv cas %q: %w", key, err)
 		}
 		if ok {
 			return nil
 		}
-		casBackoff(attempt)
+		if err := casBackoffContext(ctx, attempt); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("consul kv cas %q: concurrent modification after %d attempts", key, maxCASRetries)
 }
 
-func (s *StateStore) fencedTxn(ctx context.Context, mutation *api.KVTxnOp) error {
-	ops := api.KVTxnOps{
-		&api.KVTxnOp{
+func (s *StateStore) doTxn(ctx context.Context, ops api.KVTxnOps) (bool, *api.KVTxnResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := context.Cause(ctx); err != nil {
+		return false, nil, err
+	}
+	txn := s.txn
+	if txn == nil {
+		txn = s.kv.Txn
+	}
+	ok, resp, _, err := txn(ops, (&api.QueryOptions{}).WithContext(ctx))
+	return ok, resp, err
+}
+
+// txnWithFence applies mutations atomically with a check that the bootstrap
+// lock key is still owned by this store's session. A session-check failure is
+// permanent for the caller; ordinary CAS/check conflicts remain retryable.
+func (s *StateStore) txnWithFence(ctx context.Context, mutations ...*api.KVTxnOp) (bool, error) {
+	ops := make(api.KVTxnOps, 0, len(mutations)+1)
+	if s.fence != nil {
+		ops = append(ops, &api.KVTxnOp{
 			Verb:    api.KVCheckSession,
 			Key:     s.fence.lockKey,
 			Session: s.fence.session,
-		},
-		mutation,
+		})
 	}
-	ok, resp, _, err := s.txn(ops, (&api.QueryOptions{}).WithContext(ctx))
+	ops = append(ops, mutations...)
+
+	ok, resp, err := s.doTxn(ctx, ops)
+	if err != nil {
+		return false, err
+	}
+	if !ok && s.fence != nil && resp != nil {
+		for _, txnErr := range resp.Errors {
+			if txnErr.OpIndex == 0 {
+				return false, fmt.Errorf("%w: %v", ErrBootstrapLockLost, resp.Errors)
+			}
+		}
+	}
+	return ok, nil
+}
+
+func (s *StateStore) fencedTxn(ctx context.Context, mutation *api.KVTxnOp) error {
+	ok, err := s.txnWithFence(ctx, mutation)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		detail := "unknown transaction failure"
-		if resp != nil {
-			detail = fmt.Sprint(resp.Errors)
-		}
-		return fmt.Errorf("%w: %s", ErrBootstrapLockLost, detail)
+		return fmt.Errorf("consul fenced transaction failed")
 	}
 	return nil
 }
@@ -187,6 +241,21 @@ func casBackoff(attempt int) {
 		d = 10 * time.Millisecond
 	}
 	time.Sleep(d)
+}
+
+func casBackoffContext(ctx context.Context, attempt int) error {
+	d := time.Duration(attempt+1) * time.Millisecond
+	if d > 10*time.Millisecond {
+		d = 10 * time.Millisecond
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *StateStore) get(key string, out interface{}) error {
@@ -261,24 +330,32 @@ func (s *StateStore) list(prefix string) (api.KVPairs, error) {
 }
 
 func (s *StateStore) SaveDesiredState(cluster string, data []byte) error {
+	return s.SaveDesiredStateContext(context.Background(), cluster, data)
+}
+
+func (s *StateStore) SaveDesiredStateContext(ctx context.Context, cluster string, data []byte) error {
 	var snapshot struct {
 		Revision string `json:"revision"`
 	}
 	if err := json.Unmarshal(data, &snapshot); err == nil && snapshot.Revision != "" {
-		return s.SaveDesiredSnapshot(cluster, snapshot.Revision, data)
+		return s.saveDesiredSnapshot(ctx, cluster, snapshot.Revision, data)
 	}
-	return s.putBytes(desiredKey(cluster), data)
+	return s.putBytesContext(ctx, desiredKey(cluster), data)
 }
 
 // SaveDesiredSnapshot writes the immutable revision and the current pointer
 // in one transaction. The revision is created with CAS and an existing
 // revision must already contain identical content.
 func (s *StateStore) SaveDesiredSnapshot(cluster, revision string, data []byte) error {
+	return s.saveDesiredSnapshot(context.Background(), cluster, revision, data)
+}
+
+func (s *StateStore) saveDesiredSnapshot(ctx context.Context, cluster, revision string, data []byte) error {
 	revKey := desiredRevisionKey(cluster, revision)
 	currentKey := desiredKey(cluster)
 
 	for attempt := 0; attempt < maxCASRetries; attempt++ {
-		revisionPair, _, err := s.kv.Get(revKey, nil)
+		revisionPair, _, err := s.kv.Get(revKey, (&api.QueryOptions{}).WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("consul kv get desired revision %q: %w", revKey, err)
 		}
@@ -286,7 +363,7 @@ func (s *StateStore) SaveDesiredSnapshot(cluster, revision string, data []byte) 
 			return fmt.Errorf("desired revision %q already exists with different content", revision)
 		}
 
-		currentPair, _, err := s.kv.Get(currentKey, nil)
+		currentPair, _, err := s.kv.Get(currentKey, (&api.QueryOptions{}).WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
 		}
@@ -315,14 +392,16 @@ func (s *StateStore) SaveDesiredSnapshot(cluster, revision string, data []byte) 
 			currentOp.Index = currentPair.ModifyIndex
 		}
 
-		ok, _, _, err := s.kv.Txn(api.KVTxnOps{revisionOp, currentOp}, nil)
+		ok, err := s.txnWithFence(ctx, revisionOp, currentOp)
 		if err != nil {
 			return fmt.Errorf("consul kv transaction for desired state %q: %w", cluster, err)
 		}
 		if ok {
 			return nil
 		}
-		casBackoff(attempt)
+		if err := casBackoffContext(ctx, attempt); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("consul kv transaction for desired state %q: concurrent modification after %d attempts", cluster, maxCASRetries)
 }
@@ -343,11 +422,15 @@ func (s *StateStore) LoadDesiredState(cluster string) ([]byte, error) {
 // before the deletion transaction or fail and retry against the post-delete
 // state, so it cannot leave a pointer to a revision removed by delete-tree.
 func (s *StateStore) DeleteDesiredState(cluster string) error {
+	return s.deleteDesiredState(context.Background(), cluster)
+}
+
+func (s *StateStore) deleteDesiredState(ctx context.Context, cluster string) error {
 	currentKey := desiredKey(cluster)
 	revisionPrefix := desiredRevisionPrefix(cluster)
 
 	for attempt := 0; attempt < maxCASRetries; attempt++ {
-		currentPair, _, err := s.kv.Get(currentKey, nil)
+		currentPair, _, err := s.kv.Get(currentKey, (&api.QueryOptions{}).WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
 		}
@@ -358,17 +441,19 @@ func (s *StateStore) DeleteDesiredState(cluster string) error {
 			currentOp.Index = currentPair.ModifyIndex
 		}
 
-		ok, _, _, err := s.kv.Txn(api.KVTxnOps{
-			{Verb: api.KVDeleteTree, Key: revisionPrefix},
+		ok, err := s.txnWithFence(ctx,
+			&api.KVTxnOp{Verb: api.KVDeleteTree, Key: revisionPrefix},
 			currentOp,
-		}, nil)
+		)
 		if err != nil {
 			return fmt.Errorf("consul kv transaction deleting desired state %q: %w", cluster, err)
 		}
 		if ok {
 			return nil
 		}
-		casBackoff(attempt)
+		if err := casBackoffContext(ctx, attempt); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("consul kv transaction deleting desired state %q: concurrent modification after %d attempts", cluster, maxCASRetries)
 }
@@ -376,9 +461,13 @@ func (s *StateStore) DeleteDesiredState(cluster string) error {
 // SaveDesiredRevision writes a revision-keyed snapshot using create-only CAS.
 // If the revision already exists, its content must match exactly.
 func (s *StateStore) SaveDesiredRevision(cluster, revision string, data []byte) error {
+	return s.saveDesiredRevision(context.Background(), cluster, revision, data)
+}
+
+func (s *StateStore) saveDesiredRevision(ctx context.Context, cluster, revision string, data []byte) error {
 	key := desiredRevisionKey(cluster, revision)
 	for attempt := 0; attempt < maxCASRetries; attempt++ {
-		existing, _, err := s.kv.Get(key, nil)
+		existing, _, err := s.kv.Get(key, (&api.QueryOptions{}).WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("consul kv get desired revision %q: %w", key, err)
 		}
@@ -386,21 +475,36 @@ func (s *StateStore) SaveDesiredRevision(cluster, revision string, data []byte) 
 			if !bytes.Equal(existing.Value, data) {
 				return fmt.Errorf("desired revision %q already exists with different content", revision)
 			}
-			return nil
+			ok, err := s.txnWithFence(ctx, &api.KVTxnOp{
+				Verb:  api.KVCheckIndex,
+				Key:   key,
+				Index: existing.ModifyIndex,
+			})
+			if err != nil {
+				return fmt.Errorf("consul kv check desired revision %q: %w", key, err)
+			}
+			if ok {
+				return nil
+			}
+			casBackoff(attempt)
+			continue
 		}
 
-		success, _, err := s.kv.CAS(&api.KVPair{
-			Key:         key,
-			Value:       data,
-			ModifyIndex: 0,
-		}, nil)
+		success, err := s.txnWithFence(ctx, &api.KVTxnOp{
+			Verb:  api.KVCAS,
+			Key:   key,
+			Value: data,
+			Index: 0,
+		})
 		if err != nil {
 			return fmt.Errorf("consul kv cas desired revision %q: %w", key, err)
 		}
 		if success {
 			return nil
 		}
-		casBackoff(attempt)
+		if err := casBackoffContext(ctx, attempt); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("consul kv cas desired revision %q: concurrent modification after %d attempts", key, maxCASRetries)
 }
@@ -440,10 +544,15 @@ func (s *StateStore) DeleteDesiredRevision(cluster, revision string) error {
 	return s.delete(desiredRevisionKey(cluster, revision))
 }
 
-// PruneDesiredRevisions deletes the oldest revision snapshots, keeping at
-// most keep revisions. The revision referenced by the current desired-state
-// pointer is always retained.
+// PruneDesiredRevisions is the compatibility wrapper for the original
+// retention contract: keep at most keep revisions in total, always including
+// the current revision. New callers should use
+// PruneDesiredStateRevisionsWithPolicy so protected revisions can be supplied.
 func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error) {
+	return s.pruneDesiredRevisions(context.Background(), cluster, keep)
+}
+
+func (s *StateStore) pruneDesiredRevisions(ctx context.Context, cluster string, keep int) (int, error) {
 	if keep < 1 {
 		return 0, fmt.Errorf("desired-state retention must be at least 1, got %d", keep)
 	}
@@ -456,20 +565,9 @@ func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error
 		return 0, nil
 	}
 
-	activeRevision := ""
-	current, err := s.LoadDesiredState(cluster)
+	activeRevision, err := s.currentDesiredRevision(cluster)
 	if err != nil {
-		if !IsKeyNotFound(err) {
-			return 0, err
-		}
-	} else {
-		var state struct {
-			Revision string `json:"revision"`
-		}
-		if err := json.Unmarshal(current, &state); err != nil {
-			return 0, fmt.Errorf("parsing current desired state for %q: %w", cluster, err)
-		}
-		activeRevision = state.Revision
+		return 0, err
 	}
 	activeKey := ""
 	if activeRevision != "" {
@@ -482,21 +580,113 @@ func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error
 			candidates = append(candidates, pair)
 		}
 	}
-
-	sort.Slice(candidates, func(i, j int) bool {
-		if candidates[i].CreateIndex == candidates[j].CreateIndex {
-			return candidates[i].Key < candidates[j].Key
-		}
-		return candidates[i].CreateIndex < candidates[j].CreateIndex
-	})
+	sortRevisionPairsOldestFirst(candidates)
 
 	toDelete := len(pairs) - keep
 	if toDelete > len(candidates) {
 		toDelete = len(candidates)
 	}
+	return s.deleteRevisionCandidatesContext(ctx, cluster, candidates[:toDelete])
+}
+
+// PruneDesiredStateRevisionsWithPolicy keeps the newest policy.Keep revisions
+// and also retains every protected revision, including the current revision.
+// Protected revisions may push the retained count above policy.Keep.
+// Caller-supplied pins are the protection seam; durable operation, recovery,
+// and rollback sources must be connected explicitly by callers.
+func (s *StateStore) PruneDesiredStateRevisionsWithPolicy(cluster string, policy model.DesiredStateRetentionPolicy, protectedRevisions []string) (int, error) {
+	if policy.Keep == 0 {
+		return 0, fmt.Errorf("desired-state retention must be at least %d", model.MinDesiredStateRetention)
+	}
+	policy = policy.Normalized()
+	if err := policy.Validate(); err != nil {
+		return 0, err
+	}
+
+	pairs, err := s.list(desiredRevisionPrefix(cluster))
+	if err != nil {
+		return 0, err
+	}
+	if len(pairs) == 0 {
+		return 0, nil
+	}
+
+	protected := make(map[string]struct{}, len(protectedRevisions)+1)
+	for _, revision := range protectedRevisions {
+		if revision != "" {
+			protected[desiredRevisionKey(cluster, revision)] = struct{}{}
+		}
+	}
+	currentRevision, err := s.currentDesiredRevision(cluster)
+	if err != nil {
+		return 0, err
+	}
+	if currentRevision != "" {
+		protected[desiredRevisionKey(cluster, currentRevision)] = struct{}{}
+	}
+
+	sortRevisionPairsOldestFirst(pairs)
+	keep := make(map[string]struct{}, policy.Keep+len(protected))
+	for i := len(pairs) - 1; i >= 0 && len(keep) < policy.Keep; i-- {
+		keep[pairs[i].Key] = struct{}{}
+	}
+	for key := range protected {
+		keep[key] = struct{}{}
+	}
+
+	candidates := make(api.KVPairs, 0, len(pairs))
+	for _, pair := range pairs {
+		if _, ok := keep[pair.Key]; !ok {
+			candidates = append(candidates, pair)
+		}
+	}
+	return s.deleteRevisionCandidates(cluster, candidates)
+}
+
+func sortRevisionPairsOldestFirst(pairs api.KVPairs) {
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].CreateIndex == pairs[j].CreateIndex {
+			return pairs[i].Key < pairs[j].Key
+		}
+		return pairs[i].CreateIndex < pairs[j].CreateIndex
+	})
+}
+
+func (s *StateStore) currentDesiredRevision(cluster string) (string, error) {
+	current, err := s.LoadDesiredState(cluster)
+	if err != nil {
+		if IsKeyNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	var state struct {
+		Revision string `json:"revision"`
+	}
+	if err := json.Unmarshal(current, &state); err != nil {
+		return "", fmt.Errorf("parsing current desired state for %q: %w", cluster, err)
+	}
+	return state.Revision, nil
+}
+
+func (s *StateStore) deleteRevisionCandidates(cluster string, candidates api.KVPairs) (int, error) {
 	deleted := 0
-	for _, pair := range candidates[:toDelete] {
+	for _, pair := range candidates {
 		removed, err := s.deleteRevisionIfNotCurrent(cluster, pair.Key, pair.ModifyIndex)
+		if err != nil {
+			return deleted, err
+		}
+		if removed {
+			deleted++
+		}
+	}
+	return deleted, nil
+}
+
+func (s *StateStore) deleteRevisionCandidatesContext(ctx context.Context, cluster string, candidates api.KVPairs) (int, error) {
+	deleted := 0
+	for _, pair := range candidates {
+		removed, err := s.deleteRevisionIfNotCurrentContext(ctx, cluster, pair.Key, pair.ModifyIndex)
 		if err != nil {
 			return deleted, err
 		}
@@ -512,7 +702,11 @@ func (s *StateStore) PruneDesiredRevisions(cluster string, keep int) (int, error
 // that advances the current pointer makes the transaction fail and leaves the
 // revision in place.
 func (s *StateStore) deleteRevisionIfNotCurrent(cluster, key string, revisionIndex uint64) (bool, error) {
-	currentPair, _, err := s.kv.Get(desiredKey(cluster), nil)
+	return s.deleteRevisionIfNotCurrentContext(context.Background(), cluster, key, revisionIndex)
+}
+
+func (s *StateStore) deleteRevisionIfNotCurrentContext(ctx context.Context, cluster, key string, revisionIndex uint64) (bool, error) {
+	currentPair, _, err := s.kv.Get(desiredKey(cluster), (&api.QueryOptions{}).WithContext(ctx))
 	if err != nil {
 		return false, fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
 	}
@@ -537,10 +731,10 @@ func (s *StateStore) deleteRevisionIfNotCurrent(cluster, key string, revisionInd
 		checkCurrent.Index = currentPair.ModifyIndex
 	}
 
-	ok, _, _, err := s.kv.Txn(api.KVTxnOps{
+	ok, err := s.txnWithFence(ctx,
 		checkCurrent,
-		{Verb: api.KVDeleteCAS, Key: key, Index: revisionIndex},
-	}, nil)
+		&api.KVTxnOp{Verb: api.KVDeleteCAS, Key: key, Index: revisionIndex},
+	)
 	if err != nil {
 		return false, fmt.Errorf("consul kv prune revision %q: %w", key, err)
 	}
@@ -548,7 +742,7 @@ func (s *StateStore) deleteRevisionIfNotCurrent(cluster, key string, revisionInd
 }
 
 func (s *StateStore) SaveResourceState(cluster string, data []byte) error {
-	return s.putBytes(resourceStateKey(cluster), data)
+	return s.putBytesContext(context.Background(), resourceStateKey(cluster), data)
 }
 
 func (s *StateStore) LoadResourceState(cluster string) ([]byte, error) {
@@ -563,16 +757,39 @@ func (s *StateStore) LoadResourceState(cluster string) ([]byte, error) {
 }
 
 func (s *StateStore) DeleteResourceState(cluster string) error {
-	if err := s.delete(resourceStateKey(cluster)); err != nil {
+	return s.deleteResourceState(context.Background(), cluster)
+}
+
+func (s *StateStore) deleteResourceState(ctx context.Context, cluster string) error {
+	if err := s.deleteContext(ctx, resourceStateKey(cluster)); err != nil {
 		return err
 	}
-	return s.deleteTree(singleResourcePrefix(cluster))
+	return s.deleteTreeContext(ctx, singleResourcePrefix(cluster))
+}
+
+func (s *StateStore) SaveLeaderConfig(cluster string, data []byte) error {
+	return s.putBytes(leaderConfigKey(cluster), data)
+}
+
+func (s *StateStore) LoadLeaderConfig(cluster string) ([]byte, error) {
+	pair, _, err := s.kv.Get(leaderConfigKey(cluster), nil)
+	if err != nil {
+		return nil, fmt.Errorf("consul kv get leader config for %q: %w", cluster, err)
+	}
+	if pair == nil {
+		return nil, &KeyNotFoundError{Key: leaderConfigKey(cluster)}
+	}
+	return pair.Value, nil
+}
+
+func (s *StateStore) DeleteLeaderConfig(cluster string) error {
+	return s.delete(leaderConfigKey(cluster))
 }
 
 // SaveSingleResource writes a single resource state entry. New entries use
 // create-only CAS; concurrent updates retry against the latest ModifyIndex.
 func (s *StateStore) SaveSingleResource(cluster, resourceName string, data []byte) error {
-	return s.putBytes(singleResourceKey(cluster, resourceName), data)
+	return s.putBytesContext(context.Background(), singleResourceKey(cluster, resourceName), data)
 }
 
 func (s *StateStore) LoadSingleResource(cluster, resourceName string) ([]byte, error) {

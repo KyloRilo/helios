@@ -14,6 +14,7 @@ var _ model.StateStore = (*ConsulStateStore)(nil)
 var _ model.ContextStateStore = (*ConsulStateStore)(nil)
 var _ model.DesiredStateStore = (*ConsulStateStore)(nil)
 var _ model.ResourceStateStore = (*ConsulStateStore)(nil)
+var _ model.LeaderConfigStore = (*ConsulStateStore)(nil)
 
 // ConsulStateStore implements model.StateStore backed by Consul KV.
 type ConsulStateStore struct {
@@ -49,6 +50,19 @@ func (c *ConsulController) StateStoreForBootstrapLease(cluster string, lease *Bo
 	session := lease.SessionID()
 	if session == "" {
 		return nil, fmt.Errorf("bootstrap lock lease has no session for fenced state writes")
+	}
+	return newConsulStateStoreWithFence(c.client, cluster, session), nil
+}
+
+// StateStoreForBootstrapSession returns a store fenced to an existing
+// bootstrap lock session. Writes still fail unless the lock key is currently
+// held by that exact session.
+func (c *ConsulController) StateStoreForBootstrapSession(cluster, session string) (*ConsulStateStore, error) {
+	if c == nil || c.client == nil {
+		return nil, fmt.Errorf("consul client is not initialized")
+	}
+	if session == "" {
+		return nil, fmt.Errorf("bootstrap lock session is required for fenced state writes")
 	}
 	return newConsulStateStoreWithFence(c.client, cluster, session), nil
 }
@@ -210,6 +224,10 @@ func (c *ConsulStateStore) PruneDesiredStateRevisions(clusterName string, keep i
 	return c.store.PruneDesiredRevisions(clusterName, keep)
 }
 
+func (c *ConsulStateStore) PruneDesiredStateRevisionsWithPolicy(clusterName string, policy model.DesiredStateRetentionPolicy, protectedRevisions []string) (int, error) {
+	return c.store.PruneDesiredStateRevisionsWithPolicy(clusterName, policy, protectedRevisions)
+}
+
 func (c *ConsulStateStore) DeleteDesiredState(clusterName string) error {
 	return c.store.DeleteDesiredState(clusterName)
 }
@@ -240,4 +258,24 @@ func (c *ConsulStateStore) SaveSingleResourceState(clusterName string, rs *model
 
 func (c *ConsulStateStore) DeleteResourceState(clusterName string) error {
 	return c.store.DeleteResourceState(clusterName)
+}
+
+func (c *ConsulStateStore) SaveLeaderConfigSnapshot(snapshot *model.LeaderConfigSnapshot) error {
+	data, err := snapshot.Marshal()
+	if err != nil {
+		return fmt.Errorf("marshaling leader config snapshot: %w", err)
+	}
+	return c.store.SaveLeaderConfig(snapshot.Cluster.Name, data)
+}
+
+func (c *ConsulStateStore) LoadLeaderConfigSnapshot(clusterName string) (*model.LeaderConfigSnapshot, error) {
+	data, err := c.store.LoadLeaderConfig(clusterName)
+	if err != nil {
+		return nil, err
+	}
+	return model.UnmarshalLeaderConfigSnapshot(data)
+}
+
+func (c *ConsulStateStore) DeleteLeaderConfigSnapshot(clusterName string) error {
+	return c.store.DeleteLeaderConfig(clusterName)
 }

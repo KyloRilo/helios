@@ -7,6 +7,7 @@ import (
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 const desiredStateSchemaVersion = 1
@@ -182,7 +183,7 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 			EnvFile:     svc.EnvFile,
 			Ports:       svc.Ports,
 			Volumes:     svc.Volumes,
-			Environment: svc.Environment,
+			Environment: secret.RedactMap(svc.Environment),
 			Labels:      svc.Labels,
 			Expose:      svc.Expose,
 			Networks:    svc.Networks,
@@ -193,7 +194,7 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 		r.Service.Build = &BuildSpec{
 			Context:    svc.Build.Context,
 			Dockerfile: svc.Build.Dockerfile,
-			Args:       svc.Build.Args,
+			Args:       secret.RedactMap(svc.Build.Args),
 			Target:     svc.Build.Target,
 		}
 	}
@@ -363,27 +364,30 @@ func (r DesiredResource) ToNode() *compute.Node {
 	} else if r.Service.Image != "" {
 		opts = append(opts, compute.WithImage(r.Service.Image))
 	}
-	for _, hc := range r.Service.Healthchecks {
-		opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
-			Name:                   hc.Name,
-			Test:                   hc.Test,
-			HTTP:                   hc.HTTP,
-			Method:                 hc.Method,
-			TCP:                    hc.TCP,
-			UDP:                    hc.UDP,
-			GRPC:                   hc.GRPC,
-			Args:                   hc.Args,
-			Interval:               hc.Interval,
-			Timeout:                hc.Timeout,
-			Retries:                hc.Retries,
-			StartPeriod:            hc.StartPeriod,
-			TLSSkipVerify:          hc.TLSSkipVerify,
-			GRPCUseTLS:             hc.GRPCUseTLS,
-			SuccessBeforePassing:   hc.SuccessBeforePassing,
-			FailuresBeforeCritical: hc.FailuresBeforeCritical,
-			DeregisterAfter:        hc.DeregisterAfter,
-		}))
-		break
+	if len(r.Service.Healthchecks) > 0 {
+		healthchecks := make([]compute.Healthcheck, len(r.Service.Healthchecks))
+		for i, hc := range r.Service.Healthchecks {
+			healthchecks[i] = compute.Healthcheck{
+				Name:                   hc.Name,
+				Test:                   hc.Test,
+				HTTP:                   hc.HTTP,
+				Method:                 hc.Method,
+				TCP:                    hc.TCP,
+				UDP:                    hc.UDP,
+				GRPC:                   hc.GRPC,
+				Args:                   hc.Args,
+				Interval:               hc.Interval,
+				Timeout:                hc.Timeout,
+				Retries:                hc.Retries,
+				StartPeriod:            hc.StartPeriod,
+				TLSSkipVerify:          hc.TLSSkipVerify,
+				GRPCUseTLS:             hc.GRPCUseTLS,
+				SuccessBeforePassing:   hc.SuccessBeforePassing,
+				FailuresBeforeCritical: hc.FailuresBeforeCritical,
+				DeregisterAfter:        hc.DeregisterAfter,
+			}
+		}
+		opts = append(opts, compute.WithHealthchecks(healthchecks))
 	}
 	if r.Service.Resources != nil {
 		opts = append(opts, compute.WithResources(&compute.Resources{
@@ -540,6 +544,37 @@ func (ds *DesiredState) ToHServices() []HService {
 		svcs[i] = svc
 	}
 	return svcs
+}
+
+// RedactedCopy returns a deep copy whose sensitive literals are replaced
+// with the redaction marker. References and non-sensitive values remain intact.
+func (r DesiredResource) RedactedCopy() DesiredResource {
+	out := r.Clone()
+	out.Service.Environment = secret.RedactMap(r.Service.Environment)
+	if out.Service.Build != nil {
+		out.Service.Build.Args = secret.RedactMap(r.Service.Build.Args)
+	}
+	out.Properties = secret.RedactAnyMap(r.Properties)
+	return out
+}
+
+// MarshalJSON applies the same redaction as RedactedCopy so direct JSON
+// encoding cannot bypass defensive persistence.
+func (r DesiredResource) MarshalJSON() ([]byte, error) {
+	type alias DesiredResource
+	out := r.RedactedCopy()
+	return json.Marshal(alias(out))
+}
+
+// MarshalJSON applies defensive redaction to the service spec.
+func (s ServiceSpec) MarshalJSON() ([]byte, error) {
+	type alias ServiceSpec
+	out := s.Clone()
+	out.Environment = secret.RedactMap(s.Environment)
+	if out.Build != nil {
+		out.Build.Args = secret.RedactMap(s.Build.Args)
+	}
+	return json.Marshal(alias(out))
 }
 
 // Marshal returns a deterministic JSON serialization.

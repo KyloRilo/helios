@@ -1,4 +1,4 @@
-.PHONY: default build unit race integration-compile integration fmt-check tidy-check check test-makefile cli up down validate ui
+.PHONY: default build unit race integration-compile integration consul-integration-compile consul-integration fmt-check tidy-check check test-makefile cli up down validate ui
 
 CLI_BIN := bin/helios/helios
 
@@ -33,6 +33,12 @@ integration-compile: build
 
 integration: build integration-compile
 	go test -v ./test/integration/... -timeout 600s
+
+consul-integration-compile: build
+	go test -run '^$$' ./test/integration/...
+
+consul-integration: build consul-integration-compile
+	HELIOS_CONSUL_FAULT_TESTS=1 go test -v -count=1 -timeout 900s ./test/integration/... -run '^TestBootstrapConsul'
 
 test-makefile:
 	./scripts/test-makefile.sh

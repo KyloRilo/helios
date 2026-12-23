@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -265,6 +266,99 @@ func TestReadFile(t *testing.T) {
 	}
 }
 
+func TestLocalClusterManifestHasNoAPIService(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(cwd, "../..")
+
+	conf, err := ReadManifestFile(filepath.Join(root, "bin/helios/local.cluster.hcl"))
+	if err != nil {
+		t.Fatalf("read local cluster manifest: %v", err)
+	}
+	if len(conf.Clusters) != 1 {
+		t.Fatalf("expected 1 cluster but got %d", len(conf.Clusters))
+	}
+
+	services := make(map[string]HService)
+	for _, svc := range conf.Clusters[0].Services {
+		services[svc.Name] = svc
+	}
+	if _, ok := services["api"]; ok {
+		t.Error("local cluster manifest must not define the removed API service")
+	}
+
+	for _, name := range []string{"core", "worker"} {
+		svc, ok := services[name]
+		if !ok {
+			t.Errorf("expected local cluster service %q", name)
+			continue
+		}
+		if svc.Build == nil {
+			t.Errorf("expected service %q to have a build configuration", name)
+			continue
+		}
+		dockerfile := filepath.Join(root, filepath.FromSlash(svc.Build.Dockerfile))
+		if _, err := os.Stat(dockerfile); err != nil {
+			t.Errorf("service %q Dockerfile %q: %v", name, svc.Build.Dockerfile, err)
+		}
+	}
+}
+
+func TestAPIDockerfileTargetRemoved(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(cwd, "../..")
+
+	if _, err := os.Stat(filepath.Join(root, "bin/docker/api.dockerfile")); !os.IsNotExist(err) {
+		t.Errorf("expected bin/docker/api.dockerfile to be removed, got stat error %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(root, "bin/docker"))
+	if err != nil {
+		t.Fatalf("read Dockerfile directory: %v", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !(name == "Dockerfile" || strings.HasSuffix(strings.ToLower(name), ".dockerfile")) {
+			continue
+		}
+		path := filepath.Join(root, "bin/docker", name)
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		for lineNo, line := range strings.Split(string(content), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 || !strings.EqualFold(fields[0], "copy") {
+				continue
+			}
+			if len(fields) > 1 && strings.HasPrefix(fields[1], "--from=") {
+				continue
+			}
+			sources := fields[1:]
+			for len(sources) > 0 && strings.HasPrefix(sources[0], "--") {
+				sources = sources[1:]
+			}
+			if len(sources) < 2 {
+				continue
+			}
+			for _, source := range sources[:len(sources)-1] {
+				if strings.Contains(source, "://") {
+					continue
+				}
+				sourcePath := filepath.Join(root, filepath.FromSlash(source))
+				if _, err := os.Stat(sourcePath); err != nil {
+					t.Errorf("%s:%d: COPY source %q: %v", name, lineNo+1, source, err)
+				}
+			}
+		}
+	}
+}
+
 func TestReadLocalDevClusterFile(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -306,6 +400,24 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	}
 	if len(lastService.DependsOn) != 8 {
 		t.Errorf("expected worker to have 8 deps (leaders + consul servers + otel-collector + vault) but got %d: %v", len(lastService.DependsOn), lastService.DependsOn)
+	}
+
+	for i := 1; i <= 2; i++ {
+		worker := services[7+i]
+		expectedName := fmt.Sprintf("helios-worker-%d", i)
+		if worker.Name != expectedName {
+			t.Fatalf("service[%d]: expected %q but got %q", 8+i, expectedName, worker.Name)
+		}
+		if worker.Hostname != expectedName {
+			t.Errorf("%s hostname: expected %q but got %q", expectedName, expectedName, worker.Hostname)
+		}
+		if got := worker.Environment["CONSUL_NODE_NAME"]; got != expectedName {
+			t.Errorf("%s CONSUL_NODE_NAME: expected %q but got %q", expectedName, expectedName, got)
+		}
+		key := filepath.Join(".helios", "tmp", fmt.Sprintf("worker_cfg-%d", i-1))
+		if got := worker.Volumes[key]; got != "/helios/config/config.hcl" {
+			t.Errorf("%s config volume: expected worker_cfg-%d mounted at /helios/config/config.hcl but got %q", expectedName, i-1, got)
+		}
 	}
 }
 

@@ -1,10 +1,14 @@
 package leader
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 
 	pb "github.com/KyloRilo/helios/pkg/api/proto"
+	"github.com/KyloRilo/helios/pkg/controller/consul"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
@@ -110,6 +114,30 @@ func TestParseLeaderConfigMissingPort(t *testing.T) {
 	`)
 	if err == nil {
 		t.Error("expected error for missing port but got nil")
+	}
+}
+
+func TestLeaderArgsCarriesRetentionPolicy(t *testing.T) {
+	l, err := NewLeader(t.Context(), LeaderArgs{
+		Stub:     true,
+		Conf:     &model.LeaderConfig{DesiredStateRetention: 3},
+		CoreArgs: core.CoreArgs{Conf: genClusterConfig()},
+	})
+	if err != nil {
+		t.Fatalf("NewLeader: %v", err)
+	}
+	if got := l.core.DesiredStateRetentionPolicy().Keep; got != 3 {
+		t.Fatalf("core retention = %d, want 3", got)
+	}
+}
+
+func TestLeaderArgsDefaultsToSafeRetention(t *testing.T) {
+	l, err := NewLeader(t.Context(), LeaderArgs{Stub: true, CoreArgs: core.CoreArgs{Conf: genClusterConfig()}})
+	if err != nil {
+		t.Fatalf("NewLeader: %v", err)
+	}
+	if got := l.core.DesiredStateRetentionPolicy().Keep; got != model.DefaultDesiredStateRetention {
+		t.Fatalf("core retention = %d, want default %d", got, model.DefaultDesiredStateRetention)
 	}
 }
 
@@ -340,5 +368,185 @@ func genClusterConfig() *model.HCluster {
 			{Name: "db", Image: "postgres:16"},
 			{Name: "api", Image: "nginx:latest", DependsOn: []string{"db"}},
 		},
+	}
+}
+
+func TestBootstrapLockWaitDecision(t *testing.T) {
+	tests := []struct {
+		name    string
+		state   consul.BootstrapLockState
+		ready   bool
+		wantErr bool
+	}{
+		{name: "free", state: consul.BootstrapLockState{Status: consul.BootstrapLockFree}, ready: true},
+		{name: "expired", state: consul.BootstrapLockState{Status: consul.BootstrapLockExpired}, ready: true},
+		{name: "held", state: consul.BootstrapLockState{Status: consul.BootstrapLockHeld}},
+		{name: "malformed", state: consul.BootstrapLockState{Status: consul.BootstrapLockMalformed, Owner: "legacy"}, wantErr: true},
+		{name: "unknown", state: consul.BootstrapLockState{Status: consul.BootstrapLockStatus(99)}, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ready, err := bootstrapLockWaitDecision(tc.state)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if ready != tc.ready {
+				t.Fatalf("ready = %v, want %v", ready, tc.ready)
+			}
+		})
+	}
+}
+
+func TestBootstrapLockMalformedErrorIncludesOwner(t *testing.T) {
+	_, err := bootstrapLockWaitDecision(consul.BootstrapLockState{
+		Status: consul.BootstrapLockMalformed,
+		Owner:  "legacy",
+	})
+	if err == nil || !strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("expected actionable malformed ownership error, got %v", err)
+	}
+}
+
+func TestBootstrapLockClusterIsConsistent(t *testing.T) {
+	l := &LeaderService{conf: &model.LeaderConfig{ClusterName: "prod"}}
+	if got := l.bootstrapLockCluster(); got != "prod" {
+		t.Fatalf("configured cluster = %q", got)
+	}
+
+	l = &LeaderService{conf: &model.LeaderConfig{}}
+	if got := l.bootstrapLockCluster(); got != "helios" {
+		t.Fatalf("default cluster = %q", got)
+	}
+
+	l = &LeaderService{}
+	if got := l.bootstrapLockCluster(); got != "helios" {
+		t.Fatalf("nil config cluster = %q", got)
+	}
+}
+
+type recordStateStore struct {
+	state       *model.ClusterState
+	saveCalls   int
+	removeCalls int
+	onSave      func()
+}
+
+func (s *recordStateStore) Save(state *model.ClusterState) error {
+	s.saveCalls++
+	s.state = state
+	if s.onSave != nil {
+		s.onSave()
+	}
+	return nil
+}
+
+func (s *recordStateStore) Load(string) (*model.ClusterState, error) {
+	return s.state, nil
+}
+
+func (s *recordStateStore) Remove(string) error {
+	s.removeCalls++
+	return nil
+}
+
+func (s *recordStateStore) Exists(string) (bool, error) {
+	return s.state != nil, nil
+}
+
+type recordContextStateStore struct {
+	recordStateStore
+	saveContextCalls   int
+	removeContextCalls int
+	onSaveContext      func()
+}
+
+func (s *recordContextStateStore) SaveContext(context.Context, *model.ClusterState) error {
+	s.saveContextCalls++
+	if s.onSaveContext != nil {
+		s.onSaveContext()
+	}
+	return nil
+}
+
+func (s *recordContextStateStore) RemoveContext(context.Context, string) error {
+	s.removeContextCalls++
+	return nil
+}
+
+func TestBootstrapStopError(t *testing.T) {
+	if err := bootstrapStopError(context.Background()); err != nil {
+		t.Fatalf("active context = %v, want nil", err)
+	}
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(consul.ErrBootstrapLockLost)
+	if err := bootstrapStopError(ctx); !errors.Is(err, consul.ErrBootstrapLockLost) {
+		t.Fatalf("lost lease error = %v", err)
+	}
+}
+
+func TestPersistBootstrapStateStopsWhenLeaseLostBeforeWrites(t *testing.T) {
+	src := &recordContextStateStore{}
+	dst := &recordContextStateStore{}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(consul.ErrBootstrapLockLost)
+
+	err := persistBootstrapState(ctx, "prod", &model.ClusterState{Cluster: "prod"}, src, dst)
+
+	if !errors.Is(err, consul.ErrBootstrapLockLost) {
+		t.Fatalf("expected lease-lost error, got %v", err)
+	}
+	if dst.saveCalls != 0 || dst.saveContextCalls != 0 {
+		t.Fatalf("destination writes = %d/%d, want none", dst.saveCalls, dst.saveContextCalls)
+	}
+	if src.removeCalls != 0 || src.removeContextCalls != 0 {
+		t.Fatalf("source removals = %d/%d, want none", src.removeCalls, src.removeContextCalls)
+	}
+}
+
+func TestPersistBootstrapStateStopsAfterMigrationWhenLeaseLost(t *testing.T) {
+	src := &recordContextStateStore{
+		recordStateStore: recordStateStore{state: &model.ClusterState{Cluster: "prod"}},
+	}
+	dst := &recordContextStateStore{}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	dst.onSaveContext = func() { cancel(consul.ErrBootstrapLockLost) }
+
+	err := persistBootstrapState(ctx, "prod", &model.ClusterState{Cluster: "prod"}, src, dst)
+
+	if !errors.Is(err, consul.ErrBootstrapLockLost) {
+		t.Fatalf("expected lease-lost error, got %v", err)
+	}
+	if dst.saveContextCalls != 1 {
+		t.Fatalf("destination writes = %d, want migration only", dst.saveContextCalls)
+	}
+	if src.removeCalls != 0 || src.removeContextCalls != 0 {
+		t.Fatalf("source removals = %d/%d, want none", src.removeCalls, src.removeContextCalls)
+	}
+}
+
+func TestPersistBootstrapStateWritesWhileLeaseHeld(t *testing.T) {
+	src := &recordContextStateStore{
+		recordStateStore: recordStateStore{state: &model.ClusterState{Cluster: "prod"}},
+	}
+	dst := &recordContextStateStore{}
+
+	if err := persistBootstrapState(context.Background(), "prod", &model.ClusterState{Cluster: "prod"}, src, dst); err != nil {
+		t.Fatalf("persistBootstrapState: %v", err)
+	}
+	if dst.saveCalls != 0 || dst.saveContextCalls != 1 {
+		t.Fatalf("destination writes = %d/%d, want migration only", dst.saveCalls, dst.saveContextCalls)
+	}
+	if src.saveCalls != 1 {
+		t.Fatalf("local state saves = %d, want 1", src.saveCalls)
+	}
+	if src.removeContextCalls != 1 {
+		t.Fatalf("source removals = %d, want 1", src.removeContextCalls)
 	}
 }

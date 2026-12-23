@@ -3,6 +3,7 @@ package infra
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -875,9 +876,11 @@ func TestExpandPlanExecute_DockerServiceFieldsAndOutputs(t *testing.T) {
 			Labels:      map[string]string{"tier": "web"},
 			Expose:      []string{"9090"},
 			Networks:    []string{"frontend"},
-			Healthchecks: []model.HealthcheckSpec{{
-				Name: "http", Test: "curl localhost", Interval: "10s",
-			}},
+			Healthchecks: []model.HealthcheckSpec{
+				{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+				{Name: "cmd", Test: "curl localhost", Interval: "10s"},
+				{Name: "tcp", TCP: "localhost:9090", Interval: "10s"},
+			},
 			Resources: &model.ResourcesSpec{CPULimit: "1.0", MemoryLimit: "512m"},
 		},
 	})
@@ -949,12 +952,138 @@ func TestExpandPlanExecute_DockerServiceFieldsAndOutputs(t *testing.T) {
 	if !foundNetwork {
 		t.Fatalf("network missing: %v", node.Networks)
 	}
-	if node.Healthcheck == nil || node.Healthcheck.Name != "http" ||
+	if node.Healthcheck == nil || node.Healthcheck.Name != "cmd" ||
 		node.Resources == nil || node.Resources.CPULimit != "1.0" {
 		t.Fatalf("healthcheck/resources lost: %#v %#v", node.Healthcheck, node.Resources)
 	}
+	if len(node.Healthchecks) != 3 {
+		t.Fatalf("executor node lost healthchecks: %#v", node.Healthchecks)
+	}
 	if state.ResourceByName("api").ProviderID == "" || state.ResourceByName("api").Status != model.ResStatusActive {
 		t.Fatalf("state not updated: %#v", state.ResourceByName("api"))
+	}
+}
+
+func TestExecutor_LocalDevConfigVolumesReachCreatedNodes(t *testing.T) {
+	desired := &model.DesiredState{
+		ClusterID:   "local-dev",
+		ClusterName: "local-dev",
+		Revision:    "rev1",
+		Resources: []model.DesiredResource{
+			{
+				ID:       model.ResourceID{Cluster: "local-dev", Name: "helios-worker-1"},
+				Provider: "docker",
+				Service: model.ServiceSpec{
+					Image:    "helios:local",
+					Hostname: "helios-worker-1",
+					Volumes: map[string]string{
+						".helios/tmp/worker_cfg-0": "/helios/config/config.hcl",
+						"/var/run/docker.sock":     "/var/run/docker.sock",
+					},
+					Environment: map[string]string{"CONSUL_NODE_NAME": "helios-worker-1"},
+				},
+			},
+			{
+				ID:       model.ResourceID{Cluster: "local-dev", Name: "otel-collector"},
+				Provider: "docker",
+				Service: model.ServiceSpec{
+					Image:   "otel/opentelemetry-collector-contrib:latest",
+					Volumes: map[string]string{".helios/tmp/otel_cfg": "/etc/otelcol/config.yaml"},
+				},
+			},
+		},
+	}
+	expanded, err := ExpandServices(desired, NewDefaultExpanderRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	created := make(map[string]*compute.Node)
+	prov := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(_ context.Context, n *compute.Node) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			created[n.Name] = n
+			return "id-" + n.Name, nil
+		},
+	}
+	plan := NewInfraPlanner().Plan(expanded, &model.ClusterResourceState{ClusterName: "local-dev"}, nil)
+	result := NewPlanExecutor(newExecRC(prov)).Execute(t.Context(), plan, &model.ClusterResourceState{ClusterName: "local-dev"})
+	if result.HasFailures() {
+		t.Fatalf("execution failed: %#v", result.FailedResources())
+	}
+
+	worker := created["helios-worker-1"]
+	if worker == nil {
+		t.Fatalf("worker not created: %#v", created)
+	}
+	if worker.Volumes[".helios/tmp/worker_cfg-0"] != "/helios/config/config.hcl" {
+		t.Errorf("worker config mount missing: %v", worker.Volumes)
+	}
+	otel := created["otel-collector"]
+	if otel == nil {
+		t.Fatalf("otel collector not created: %#v", created)
+	}
+	if otel.Volumes[".helios/tmp/otel_cfg"] != "/etc/otelcol/config.yaml" {
+		t.Errorf("otel config mount missing: %v", otel.Volumes)
+	}
+}
+
+func TestExpandedHealthcheckOrderDoesNotChangeResourceRevision(t *testing.T) {
+	reg := NewExpanderRegistry()
+	if err := reg.Register(NewDockerExpander()); err != nil {
+		t.Fatal(err)
+	}
+	newResource := func(healthchecks []model.HealthcheckSpec) model.DesiredResource {
+		return model.DesiredResource{
+			ID:       model.ResourceID{Cluster: "prod", Name: "api"},
+			Provider: "docker",
+			Service: model.ServiceSpec{
+				Image:        "myapp:v1",
+				Healthchecks: healthchecks,
+			},
+		}
+	}
+	http := model.HealthcheckSpec{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"}
+	cmd := model.HealthcheckSpec{Name: "cmd", Test: "curl -f localhost", Interval: "5s"}
+	first := newResource([]model.HealthcheckSpec{http, cmd})
+	second := newResource([]model.HealthcheckSpec{cmd, http})
+
+	expand := func(resource model.DesiredResource) model.DesiredResource {
+		expanded, err := ExpandServices(expandDesiredState("prod", resource), reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(expanded.Resources) != 1 {
+			t.Fatalf("expanded resources = %d, want 1", len(expanded.Resources))
+		}
+		if len(expanded.Resources[0].Service.Healthchecks) != 2 {
+			t.Fatalf("expanded healthchecks = %#v, want 2", expanded.Resources[0].Service.Healthchecks)
+		}
+		return expanded.Resources[0]
+	}
+
+	firstExpanded := expand(first)
+	secondExpanded := expand(second)
+	if model.ResourceRevisionForDesired(firstExpanded) != model.ResourceRevisionForDesired(secondExpanded) {
+		t.Fatal("reordering healthchecks must not change the expanded resource revision")
+	}
+
+	desired := expandDesiredState("prod", firstExpanded)
+	desired.Revision = model.ConfigRevision(model.HCluster{Name: "prod", Services: []model.HService{{
+		Name:  "api",
+		Image: first.Service.Image,
+		Healthchecks: []model.Healthcheck{
+			{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+			{Name: "cmd", Test: "curl -f localhost", Interval: "5s"},
+		},
+	}}})
+	plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+	if len(plan.Actions) != 1 || plan.Actions[0].DesiredRev != model.ResourceRevisionForDesired(firstExpanded) {
+		t.Fatalf("plan revision does not match the expanded resource revision: %#v", plan.Actions)
 	}
 }
 

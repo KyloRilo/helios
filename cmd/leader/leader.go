@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -88,10 +89,22 @@ func main() {
 		log.Fatalf("failed to self-organize: %v", err)
 	}
 
+	// Hydrate before starting the actor/health loop. A failure leaves the
+	// process running in degraded mode so status can report the cause, but
+	// every mutation and plan remains gated.
+	if err := l.Hydrate(ctx); err != nil {
+		log.Printf("Leader %s not ready: %v", conf.Name, err)
+	}
+
 	l.SpinUp()
 
-	log.Printf("Leader %s started (node_id=%s, raft_bind=%s)",
-		conf.Name, nodeID, raftBind)
+	if l.Ready() {
+		log.Printf("Leader %s started (node_id=%s, raft_bind=%s)",
+			conf.Name, nodeID, raftBind)
+	} else {
+		log.Printf("Leader %s started degraded (node_id=%s, raft_bind=%s)",
+			conf.Name, nodeID, raftBind)
+	}
 
 	<-ctx.Done()
 	log.Println("Shutting down leader")
@@ -104,13 +117,19 @@ func newLeaderService(ctx context.Context, conf *model.LeaderConfig, raftCfg *he
 	if err != nil {
 		return nil, err
 	}
+	retention, err := conf.DesiredStateRetentionPolicy()
+	if err != nil {
+		return nil, fmt.Errorf("leader retention config: %w", err)
+	}
 	return leader.NewLeader(ctx, leader.LeaderArgs{
 		Conf: conf,
 		CoreArgs: core.CoreArgs{
-			Conf:      nil,
-			Registry:  registry,
-			Expanders: provider.NewDefaultExpanderRegistry(),
+			Conf:                  nil,
+			Registry:              registry,
+			Expanders:             provider.NewDefaultExpanderRegistry(),
+			DesiredStateRetention: retention,
 		},
-		RaftCfg: raftCfg,
+		RaftCfg:   raftCfg,
+		Retention: retention,
 	})
 }

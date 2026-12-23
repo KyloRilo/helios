@@ -3,10 +3,12 @@ package model
 import (
 	"fmt"
 	"os"
+	"sort"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/eval"
 	"github.com/KyloRilo/helios/pkg/model/graph"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/hashicorp/hcl/v2/gohcl"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -24,8 +26,7 @@ func readConfigFile(path string, target interface{}, overrides ...map[string]cty
 
 	diags := gohcl.DecodeBody(body, ctx, target)
 	if diags.HasErrors() {
-		fmt.Printf("HCL error: %s", diags.Error())
-		return fmt.Errorf("Failed to parse config: %s", diags.Error())
+		return fmt.Errorf("Failed to parse config: %s", secret.RedactText(diags.Error()))
 	}
 
 	return nil
@@ -39,7 +40,7 @@ func parseConfig(conf string, target interface{}, overrides ...map[string]cty.Va
 
 	diags := gohcl.DecodeBody(body, ctx, target)
 	if diags.HasErrors() {
-		return fmt.Errorf("Unable to Decode Body => %s", diags.Error())
+		return fmt.Errorf("Unable to Decode Body => %s", secret.RedactText(diags.Error()))
 	}
 
 	return nil
@@ -155,7 +156,39 @@ func (svc HService) IsValid() (bool, error) {
 		return false, fmt.Errorf("Service %s replicas must be non-negative", svc.Name)
 	}
 
+	if err := compute.ValidateHealthcheckProbes(healthcheckProbes(svc.Healthchecks)); err != nil {
+		return false, fmt.Errorf("Service %s has invalid healthchecks: %w", svc.Name, err)
+	}
+
+	if err := validateSensitiveConfig("environment", svc.Environment); err != nil {
+		return false, fmt.Errorf("Service %s %w", svc.Name, err)
+	}
+	if svc.Build != nil {
+		if err := validateSensitiveConfig("build args", svc.Build.Args); err != nil {
+			return false, fmt.Errorf("Service %s %w", svc.Name, err)
+		}
+	}
+
 	return true, nil
+}
+
+func validateSensitiveConfig(kind string, values map[string]string) error {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := values[key]
+		if value == "" || !secret.IsSensitiveKey(key) {
+			continue
+		}
+		if secret.IsVaultReference(value) || value == secret.Marker {
+			continue
+		}
+		return fmt.Errorf("contains literal value for sensitive %s key %q; use vault:<path>#<field>", kind, key)
+	}
+	return nil
 }
 
 type Build struct {
@@ -215,7 +248,11 @@ type LeaderConfig struct {
 	VaultAddr    string            `hcl:"vault_addr,optional"`
 	VaultToken   string            `hcl:"vault_token,optional"`
 	ManifestPath string            `hcl:"manifest_path,optional"`
-	Healthchecks []Healthcheck     `hcl:"healthcheck,block"`
+
+	// DesiredStateRetention is the number of desired-state revision snapshots
+	// to keep after each successful write. Zero means the safe default (10).
+	DesiredStateRetention int           `hcl:"desired_state_retention,optional"`
+	Healthchecks          []Healthcheck `hcl:"healthcheck,block"`
 }
 
 func (cfg LeaderConfig) IsValid() (bool, error) {
@@ -228,7 +265,22 @@ func (cfg LeaderConfig) IsValid() (bool, error) {
 	if cfg.Port == 0 {
 		return false, fmt.Errorf("leader config: port is required")
 	}
+	if cfg.DesiredStateRetention < 0 {
+		return false, fmt.Errorf("leader config: desired_state_retention must be between %d and %d, got %d", MinDesiredStateRetention, MaxDesiredStateRetention, cfg.DesiredStateRetention)
+	}
+	if cfg.DesiredStateRetention > MaxDesiredStateRetention {
+		return false, fmt.Errorf("leader config: desired_state_retention must be between %d and %d, got %d", MinDesiredStateRetention, MaxDesiredStateRetention, cfg.DesiredStateRetention)
+	}
 	return true, nil
+}
+
+// DesiredStateRetentionPolicy resolves the optional HCL retention setting into
+// a validated policy. Unset (zero) uses DefaultDesiredStateRetention.
+func (cfg LeaderConfig) DesiredStateRetentionPolicy() (DesiredStateRetentionPolicy, error) {
+	if cfg.DesiredStateRetention == 0 {
+		return DefaultDesiredStateRetentionPolicy(), nil
+	}
+	return NewDesiredStateRetentionPolicy(cfg.DesiredStateRetention)
 }
 
 type WorkerConfig struct {

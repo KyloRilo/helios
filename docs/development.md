@@ -155,6 +155,7 @@ Before merging a backlog batch, manually cross-reference it with `docs/backlog/`
 
 - `HELIOS_CONFIG_FILE` env var overrides the default config path for the CLI and TUI
 - Leader binary uses `--config` flag (default `/helios/config/config.hcl`)
+- Leader HCL supports optional `desired_state_retention = N` (1–100). Omitted or explicit zero selects the default of 10; negative and over-100 values fail validation. The policy is applied after every successful desired-state write. Canonical storage/protection semantics are in [Consul KV State Store](clustering.md#consul-kv-state-store).
 - Config files live in `bin/helios/` (e.g., `local.cluster.hcl`, `local-dev.cluster.hcl`, `integration.cluster.hcl`)
 
 ## Integration Testing with the CLI

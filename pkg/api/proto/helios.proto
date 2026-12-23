@@ -8,10 +8,26 @@ package proto;
 
 message ClusterStatusRequest {}
 
+message DesiredStateRetentionStatus {
+  int32 retained_revisions = 1;
+  int32 configured_retention = 2;
+  int64 last_pruned_unix = 3;
+  int32 last_deleted_count = 4;
+  int64 prune_runs_total = 5;
+  int64 prune_failures_total = 6;
+  int64 pruned_revisions_total = 7;
+  string last_prune_error = 8;
+  string status_error = 9;
+}
+
 message ClusterStatusResponse {
   string cluster_name = 1;
   string network = 2;
   repeated NodeStatus nodes = 3;
+  DesiredStateRetentionStatus desired_retention = 4;
+  bool ready = 5;
+  string readiness_reason = 6;
+  string readiness_message = 7;
 }
 
 message NodeStatus {
