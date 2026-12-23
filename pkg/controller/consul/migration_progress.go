@@ -313,6 +313,16 @@ func (m *Migrator) NeedsMigration(cluster string) (bool, string, error) {
 
 	_, err = m.store.LoadResourceState(cluster)
 	if err == nil {
+		progress, hasProgress, err := m.loadProgress(cluster)
+		if err != nil {
+			return false, "", err
+		}
+		if hasProgress {
+			if progress.Status == MigrationStatusCompleted {
+				return false, "migration already completed", nil
+			}
+			return true, "incomplete migration can be resumed", nil
+		}
 		return false, "", fmt.Errorf("legacy state and resource state both exist for %q without migration progress", cluster)
 	}
 	if !IsKeyNotFound(err) {

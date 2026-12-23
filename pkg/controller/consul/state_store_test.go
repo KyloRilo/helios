@@ -100,6 +100,7 @@ type fakeKV struct {
 	beforeTxn  func(api.KVTxnOps)
 	failCAS    func(string) bool
 	failCASErr func(string) error
+	beforeGet  func(string)
 	failGet    bool
 	failList   bool
 }
@@ -123,6 +124,9 @@ func (f *fakeKV) nextIndexLocked() uint64 {
 }
 
 func (f *fakeKV) Get(key string, _ *api.QueryOptions) (*api.KVPair, *api.QueryMeta, error) {
+	if f.beforeGet != nil {
+		f.beforeGet(key)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failGet {
