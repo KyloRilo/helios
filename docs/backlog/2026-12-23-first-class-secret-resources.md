@@ -2,7 +2,7 @@
 
 **Status:** Proposed for review  
 **Last reviewed:** 2026-12-23  
-**Scope:** Replace inline `vault:<path>#<field>` secret strings with first-class HCL secret blocks referenced like object resources; optionally seed Vault from sensitive config without persisting plaintext; synchronize, detect drift, and support rollback.
+**Scope:** Replace inline `vault:<path>#<field>` secret strings with first-class HCL secret blocks referenced like object resources; seed Vault from sensitive config without persisting plaintext; synchronize, detect drift, support rollback, provide a secure CLI-to-Helios upload path, and offer a separate CLI secret management/rotation surface.
 
 ## Review baseline
 
@@ -10,11 +10,13 @@ Checked against `origin/master` at `99bba71`, the canonical backlog, all open an
 
 - PR #136 implements HELIOS-223 (redact secrets from durable state and diagnostics) for inline `vault:<path>#<field>` references. It intentionally does not change the HCL resource model. The owner wants a larger follow-up that replaces inline secret references with first-class secret blocks, outside PR #136.
 - The owner has now expanded that follow-up: a secret value may be supplied in config, preferably through a variable passed into the secret block; a reference with no value in config or Vault must error; config values missing in Vault must synchronize; an existing Vault value that differs must require explicit overwrite confirmation; and secret rollback must be supported.
+- The owner has further expanded the plan to include a Vault-agnostic CLI upload path: the CLI must not require direct Vault credentials or write Vault itself; secret material must reach Helios over an encrypted/authenticated transport; Helios-side code must perform Vault writes; and a separate CLI secret management/rotation surface must exist.
 - The current evaluator extracts `object` blocks into `object.<name>[index].path` before dynamic-block expansion, and exposes only `service` and `cluster` reference namespaces. HCL clusters currently contain only `service` blocks; there is no `secret` block type, secret reference namespace, or secret resource model.
 - On the PR #136 head, `pkg/secret/reference.go` parses `vault:<path>#<field>`, `pkg/controller/vault/resolver.go` resolves references, and `pkg/infra/executor.go` resolves env/build-arg values only on a cloned provider-bound node at execution time. `pkg/model/config.go` rejects literal values for sensitive-looking keys; `pkg/model/desired.go`, `config_snapshot.go`, `revision.go`, `resource_state.go`, `operation.go`, and CLI rendering redact or preserve references. These seams are the compatibility baseline.
+- The CLI currently talks to the leader through Proto.Actor request messages (`pkg/api/proto/helios.proto` and `pkg/service/leader/leader.go`) over a remote configuration created in `pkg/controller/actor/actor.go`; no TLS, authentication, or secret-upload message exists. The CLI loads manifests with variables but has no secret management command or secure upload channel. This is the baseline for the new transport/CLI stories.
 - Existing docs and open PRs #143 (secret-reference docs), #136 (secret redaction), #121 (domain model), #137 (Consul migration), #138 (migration docs), #133/#134/#135 (operation/plan work), and #114 (architecture docs) must be kept aligned. No existing open or closed story proposes first-class secret blocks. HELIOS-223 remains the P0 inline-reference redaction/implementation story; this batch extends its model.
 - PR #143 is paused/superseded and must not merge as current guidance. Preserve it as design and migration input for HELIOS-303/307/308/309, and let HELIOS-308 own replacement documentation after the block model lands; do not modify or close PR #143 from this batch.
-- HELIOS-301/HELIOS-302 are allocated in merged PR #128. HELIOS-303 through HELIOS-310 were unused in backlog, issues, PRs, and branches at allocation time.
+- HELIOS-301/HELIOS-302 are allocated in merged PR #128. HELIOS-303 through HELIOS-312 were unused in backlog, issues, PRs, and branches at allocation time.
 - HELIOS-223 is the P0 security baseline; HELIOS-273/274 own HCL schema/evaluation documentation, HELIOS-276 owns resource identity, HELIOS-277/286 own state/Vault ownership, HELIOS-280/281/284/286/292 own execution and operational documentation, HELIOS-221 owns leader hydration, HELIOS-224 owns Consul migration/rollback, and HELIOS-247 owns declarative observability config.
 
 ### Design decisions this batch must resolve
@@ -35,6 +37,9 @@ The design must also define:
 - **Drift and confirmation:** how drift is represented without exposing values (fingerprints/version IDs only), and how plan/apply behaves interactively and non-interactively. Automation must never silently overwrite a drifted secret; non-interactive apply must require a pre-approved plan/token or fail.
 - **Rollback:** both compensating rollback when synchronization fails partway and explicit rollback to a prior Vault version/value, preserving secret history. Define how cluster/resource rollback interacts with secret rollback, and whether rollback is an operation, CLI action, or separate workflow.
 - **Lifecycle:** create, update, delete, import/adopt, missing value, Vault unavailable/sealed/permission denied, and partial-failure cases.
+- **CLI-to-Helios transport:** a Vault-agnostic upload path that never requires direct Vault access from the CLI and never puts secret material in manifest-path-only requests. Define the message/API shape, protocol (Proto.Actor/protobuf or another versioned RPC), and how the CLI reaches the leader. The transport must be encrypted and authenticated, with explicit identity/authorization for secret writes, replay protection, bounded request size/timeouts, and secret-safe errors. Decide whether the actor transport's current plaintext remote configuration is upgraded, tunneled, or bypassed, and do not claim Proto.Actor is a public secure API by default.
+- **Helios-side Vault writes:** the leader owns Vault credentials and writes; the CLI receives only a reference/version result, never a resolved secret. Define how a supplied value is held in memory, redacted, cleared, and never logged or persisted after the request.
+- **CLI secret management/rotation surface:** separate commands from apply/plan for upload/create, inspect metadata (not value), rotate, rollback, and delete/adopt. Define confirmation, non-interactive flags, idempotent retry, and how rotation updates references without exposing the old/new value.
 - **Recommendation and owner decision:** recommend the safest default for each open point; explicitly call out only decisions that genuinely require owner input after the recommendation. Do not invent a decision merely because a question exists.
 
 ### Definition of done for this batch
@@ -45,9 +50,10 @@ A story is complete only when:
 2. Secret material is never persisted or logged; references, redaction, and execution-boundary resolution are covered by negative tests.
 3. Config-to-Vault synchronization is idempotent and safe: missing values error, absent Vault values synchronize, and drift requires confirmation before overwrite.
 4. Rollback preserves secret history and is tested for both failed synchronization and explicit rollback; interactions with cluster/resource rollback are documented.
-5. Compatibility and migration behavior for existing `vault:` references is explicit, including error cases and no silent downgrade.
-6. Source anchors, docs, and known-issue references are updated without duplicating other stories' ownership.
-7. Verification evidence, including environment limitations, is recorded on the GitHub issue.
+5. CLI upload uses encrypted, authenticated transport and Helios-side Vault writes; CLI secret management/rotation is a distinct surface from apply/plan.
+6. Compatibility and migration behavior for existing `vault:` references is explicit, including error cases and no silent downgrade.
+7. Source anchors, docs, and known-issue references are updated without duplicating other stories' ownership.
+8. Verification evidence, including environment limitations, is recorded on the GitHub issue.
 
 ### Proposed sequencing
 
@@ -57,10 +63,12 @@ A story is complete only when:
 4. **HELIOS-306** resolves references at execution boundaries and wires all provider-bound paths.
 5. **HELIOS-307** adds Vault synchronization, CAS/version handling, drift detection/confirmation, lifecycle operations, and rollback.
 6. **HELIOS-308** defines and implements the old-syntax/state migration and compatibility window.
-7. **HELIOS-309** verifies sync/drift/rollback end-to-end, including non-interactive behavior and failure injection.
-8. **HELIOS-310** publishes the verified user, operator, synchronization, drift, and rollback documentation.
+7. **HELIOS-309** builds the secure CLI-to-Helios transport and secret upload API.
+8. **HELIOS-310** adds the separate CLI secret management/rotation surface on top of that transport.
+9. **HELIOS-311** verifies sync/drift/rollback, transport, and CLI security end-to-end, including failure injection.
+10. **HELIOS-312** publishes the verified user, operator, synchronization, drift, rotation, and rollback documentation.
 
-HELIOS-306 and the Vault-facing parts of 307 may be developed in parallel only after the reference model is stable; 309 depends on 307; 310 lands with the corresponding user-visible capability rather than being left to the end.
+HELIOS-306 and the Vault-facing parts of 307 may be developed in parallel only after the reference model is stable; 309 depends on 307; 310 depends on 309; 311 depends on 309/310; 312 lands with the corresponding user-visible capability rather than being left to the end.
 
 ---
 
@@ -76,8 +84,10 @@ GitHub Issues are the source of truth for completion state. This index records s
 | HELIOS-306 | Resolve referenced secrets at execution boundaries | P0 | HELIOS-223, HELIOS-255, HELIOS-280, HELIOS-303, HELIOS-305 |
 | HELIOS-307 | Synchronize config secrets with Vault and support drift-safe rollback | P0 | HELIOS-223, HELIOS-276, HELIOS-303, HELIOS-304, HELIOS-305, HELIOS-306 |
 | HELIOS-308 | Migrate vault syntax and preserve secret compatibility | P1 | HELIOS-223, HELIOS-273, HELIOS-274, HELIOS-303, HELIOS-304, HELIOS-305, HELIOS-307 |
-| HELIOS-309 | Verify secret synchronization, drift, and rollback safety | P0 | HELIOS-221, HELIOS-255, HELIOS-303, HELIOS-305, HELIOS-306, HELIOS-307 |
-| HELIOS-310 | Document first-class secret resources and operations | P1 | HELIOS-277, HELIOS-286, HELIOS-292, HELIOS-303, HELIOS-304, HELIOS-305, HELIOS-306, HELIOS-307, HELIOS-308, HELIOS-309 |
+| HELIOS-309 | Build secure CLI-to-Helios secret transport | P0 | HELIOS-223, HELIOS-276, HELIOS-288, HELIOS-303, HELIOS-305, HELIOS-307 |
+| HELIOS-310 | Add CLI secret management and rotation commands | P0 | HELIOS-276, HELIOS-303, HELIOS-307, HELIOS-308, HELIOS-309 |
+| HELIOS-311 | Verify secret synchronization, transport, and rotation safety | P0 | HELIOS-221, HELIOS-255, HELIOS-303, HELIOS-305, HELIOS-306, HELIOS-307, HELIOS-309, HELIOS-310 |
+| HELIOS-312 | Document first-class secret resources and operations | P1 | HELIOS-277, HELIOS-286, HELIOS-288, HELIOS-289, HELIOS-292, HELIOS-303, HELIOS-304, HELIOS-305, HELIOS-306, HELIOS-307, HELIOS-308, HELIOS-309, HELIOS-310, HELIOS-311 |
 
 ---
 
@@ -110,6 +120,8 @@ Record the selected design and rejected alternatives in an ADR or equivalent dur
 - [ ] Config-only versus provider-managed lifecycle is decided, including who provisions, rotates, deletes, imports/adopts, and whether Helios writes to Vault.
 - [ ] A reference-only secret with no config value and no Vault value is defined as an error; missing-value, empty-value, wrong-type, and unavailable-Vault behavior are specified.
 - [ ] Config-value handling identifies every point where the value could leak (HCL evaluation, desired state, plans, operation records, snapshots, diagnostics, logs, metrics/traces, CLI output, revision) and the mechanism preventing it.
+- [ ] The CLI upload/transport contract is explicit: Vault-agnostic CLI, encrypted/authenticated channel, Helios-side Vault writes, leader identity/authorization, replay/size/timeout limits, and no plaintext fallback.
+- [ ] The separate CLI secret management/rotation surface is specified with command boundaries, metadata-only output, safe input methods, non-interactive behavior, rotation/rollback, and downstream workload implications.
 - [ ] The precedence matrix covers config present/absent/empty, Vault present/absent/different/same, Vault errors, and non-interactive contexts, with an explicit default action for each.
 - [ ] Vault KV v2 version/CAS semantics are specified for read, create, update, delete, and rollback, including path mapping, version pinning, race handling, history preservation, and unsupported-CAS behavior.
 - [ ] Drift detection compares config and Vault without exposing values, identifies conflicting versions, and requires explicit user confirmation before any overwrite; non-interactive plans cannot silently overwrite.
@@ -317,43 +329,123 @@ Check generated docs and diagnostics contain no secret material.
 
 ---
 
-## HELIOS-309: Verify secret synchronization, drift, and rollback safety
+## HELIOS-309: Build secure CLI-to-Helios secret transport
 
 **Priority:** P0  
-**Issue type:** Task  
-**Type:** Testing / Vault / Reliability
+**Issue type:** Feature  
+**Type:** Security / Transport / API
 
 ### Current gap
 
-Config-to-Vault synchronization and rollback are safety-critical distributed mutations. Unit tests alone cannot prove behavior under Vault latency, CAS conflicts, concurrent writers, leader changes, or partial failures. The story must verify that no path silently overwrites drift, leaks config values, or loses secret history.
+The CLI currently communicates with the leader through Proto.Actor request messages over a remote configuration created in `pkg/controller/actor/actor.go`; no TLS, authentication, or secret-upload message exists. `PlanUpdateRequest` and `ApplyPlanRequest` support manifest paths and desired-state snapshots, not secret material, and the CLI has no secret upload path. The owner requires a Vault-agnostic CLI path that does not need direct Vault access, with encrypted/authenticated transport and Helios-side Vault writes.
 
 ### Scope
 
-Build bounded, deterministic integration and failure-injection coverage for the sync/drift/rollback implementation, using a fake or real Vault test topology as appropriate. Verify non-interactive behavior, concurrent writes, leader interruption, and recovery. Coordinate with HELIOS-257 for general coordinator failure injection and HELIOS-258 for state-store release readiness rather than duplicating their scope.
+Design and implement the secure transport/API selected by HELIOS-303 for CLI-to-Helios secret upload. The CLI must not hold Vault credentials or write Vault directly. It must send secret material only over an encrypted, authenticated channel to the leader/secret service, which performs the Vault write. Add protobuf/RPC message definitions or another versioned API as decided, including request identity, authorization, replay protection, size limits, timeouts, and secret-safe errors. Update actor/remote configuration or provide a documented tunnel/alternative; do not claim the existing plaintext Proto.Actor transport is secure.
+
+Define how the CLI obtains and validates the leader identity, how users are authenticated/authorized, how keys/tokens are stored and rotated, and how errors distinguish auth failure, transport failure, and Vault failure without exposing secret values. Ensure the plaintext value is held only in memory for the request, redacted in all diagnostic surfaces, and never persisted by the transport or operation history.
+
+### Acceptance criteria
+
+- [ ] The CLI can upload a secret to Helios without direct Vault credentials or network access to Vault; the leader/Helios side performs the Vault write.
+- [ ] Transport is encrypted and authenticated, with explicit identity and authorization for secret write/read/rotation/delete operations; unauthenticated or unauthorized requests fail closed.
+- [ ] The selected API is versioned and defines request/response fields for reference identity, optional value payload, operation ID/idempotency key, expected version, and secret-safe errors.
+- [ ] Replay protection, request size limits, timeouts, idempotency, and retry behavior are defined and tested; duplicate uploads do not create duplicate secrets or versions.
+- [ ] Secret values never appear in protobuf debug output, logs, metrics, traces, operation history, CLI output, error strings, or persisted transport state.
+- [ ] The leader/Helios side clears or bounds sensitive buffers where practical and never writes the uploaded value to desired state, plans, snapshots, or operation records.
+- [ ] The existing actor transport is either upgraded to the selected secure channel or explicitly bypassed/tunneled with a documented secure deployment model; no plaintext fallback is allowed for secret operations.
+- [ ] Authentication/authorization failure, leader unavailable, network failure, and Vault failure are distinguishable without leaking secrets; partial failures are idempotent/recoverable.
+- [ ] Tests cover encrypted/authenticated transport, unauthorized callers, replay, oversized payloads, timeouts, duplicate requests, secret-safe errors, and no-direct-Vault-from-CLI behavior.
+- [ ] The transport contract is compatible with the rotation commands in HELIOS-310 and the sync/drift behavior in HELIOS-307.
+
+### Verification
+
+```text
+go test ./pkg/api/proto ./pkg/controller/actor ./pkg/service/leader ./cmd/cli
+Run transport security tests with synthetic secrets only.
+Verify the CLI cannot reach Vault and that no plaintext appears in wire/test logs.
+```
+
+---
+
+## HELIOS-310: Add CLI secret management and rotation commands
+
+**Priority:** P0  
+**Issue type:** Feature  
+**Type:** CLI / Secret lifecycle
+
+### Current gap
+
+The CLI has no secret-specific command surface. Users must manage Vault directly or pass values through manifests, and there is no safe way to rotate, inspect metadata, delete, or roll back a secret through Helios. The owner wants a separate management/rotation surface that uses the secure transport from HELIOS-309 and Helios-side Vault writes from HELIOS-307.
+
+### Scope
+
+Add distinct CLI commands/subcommands for secret create/upload, metadata inspection, rotation, rollback, and delete/adopt as selected by the design. These commands must not require direct Vault credentials and must never print secret values. They must use the secure transport, support interactive confirmation and explicit non-interactive flags, and return references/versions/status rather than secret material.
+
+Define command syntax, output, idempotency, error handling, rotation semantics (new version, reference update, downstream rollout), and how rotation interacts with drift confirmation, failed sync rollback, and cluster/resource rollback. Ensure old/new values are never both held in logs or output and avoid requiring the user to put values in shell history where possible (stdin/file descriptor/secure prompt alternatives).
+
+### Acceptance criteria
+
+- [ ] CLI provides dedicated secret management commands separate from `apply`/`plan`, with documented syntax for upload/create, metadata inspect, rotate, rollback, and delete/adopt.
+- [ ] Commands never require direct Vault access and never print secret values, including in errors, debug output, shell history guidance, or dry-run output.
+- [ ] Interactive secret input supports a safe path that avoids command-line arguments where practical; non-interactive usage has explicit, auditable flags and no silent overwrite.
+- [ ] Rotation creates a new Vault version, updates the reference/version metadata used by Helios, and triggers or documents the required workload rollout without resolving values into desired state.
+- [ ] Rotation and rollback are idempotent and safe under retry, concurrent callers, and leader failover; stale version/CAS conflicts are surfaced as drift, not overwritten.
+- [ ] Metadata inspection shows reference, version, status, and non-secret metadata only; unknown/deleted secrets are clearly distinguished from unavailable Vault.
+- [ ] Delete/adopt semantics are explicit about whether Vault data, references, and workloads are affected; destructive actions require confirmation.
+- [ ] Commands integrate with the secure transport's auth, replay protection, request limits, and secret-safe errors.
+- [ ] Tests cover command parsing, output redaction, rotation, rollback, metadata, delete/adopt, non-interactive refusal, auth failure, and transport failure.
+- [ ] CLI docs/help clearly state that secret values must not be passed in shell arguments where a secure alternative exists and that Vault credentials belong to Helios, not the CLI.
+
+### Verification
+
+```text
+go test ./cmd/cli ./pkg/service/leader ./pkg/controller/vault
+Run CLI secret command tests with fake transport and synthetic secrets.
+Check help/output/errors for secret absence and safe shell usage guidance.
+```
+
+---
+
+## HELIOS-311: Verify secret synchronization, transport, and rotation safety
+
+**Priority:** P0  
+**Issue type:** Task  
+**Type:** Testing / Security / Reliability
+
+### Current gap
+
+Config-to-Vault synchronization, encrypted CLI transport, and rotation are safety-critical distributed mutations. Unit tests alone cannot prove behavior under Vault latency, CAS conflicts, concurrent writers, leader changes, transport failures, or partial failures. The story must verify that no path silently overwrites drift, leaks config/uploaded values, or loses secret history.
+
+### Scope
+
+Build bounded, deterministic integration and failure-injection coverage for the sync/drift/rollback implementation and the secure CLI transport/management commands, using fake or real Vault and transport test topologies as appropriate. Verify non-interactive behavior, concurrent writes, leader interruption, replay/auth failures, and recovery. Coordinate with HELIOS-257 for general coordinator failure injection and HELIOS-258 for state-store release readiness rather than duplicating their scope.
 
 ### Acceptance criteria
 
 - [ ] A test topology exercises Vault version/CAS reads and writes and can inject latency, write failures, stale versions, and concurrent updates.
+- [ ] The CLI transport is exercised for encryption/authentication, authorization failure, replay, oversized payloads, timeout, duplicate/idempotent requests, and leader failover without exposing secrets.
+- [ ] CLI secret upload, rotation, rollback, metadata, and delete/adopt commands are exercised against the transport and Vault test topology; no command requires direct Vault access.
 - [ ] Config-to-Vault create, no-op, and explicit overwrite paths are verified end-to-end, while drift without confirmation never overwrites.
-- [ ] Non-interactive plan/apply refuses drifted overwrites, while an explicitly approved change follows the designed path and is audited.
+- [ ] Non-interactive plan/apply and secret commands refuse drifted overwrites, while an explicitly approved change follows the designed path and is audited.
 - [ ] Missing value in both config and Vault fails before mutation; Vault unavailable/sealed/permission failures fail safely with secret-free errors.
 - [ ] Failed multi-secret sync compensates prior writes or records the exact recovery path, with no secret history lost and no false success.
 - [ ] Explicit rollback restores the prior value/version and preserves later history; cluster/resource rollback interaction is verified.
 - [ ] Leader interruption and concurrent CAS races are tested for eventual safe behavior and no silent data loss.
-- [ ] Captured plans, state, operation history, logs, metrics, traces, CLI output, and errors contain no config or resolved secret values.
+- [ ] Captured wire/transport data, plans, state, operation history, logs, metrics, traces, CLI output, and errors contain no config/uploaded/resolved secret values.
 - [ ] Test output distinguishes product failures from Vault/environment failures and uses only synthetic sentinels.
 
 ### Verification
 
 ```text
-go test ./pkg/controller/vault ./pkg/infra ./pkg/service/core ./pkg/service/leader ./cmd/cli
-Run sync/drift/rollback failure-injection tests repeatedly.
+go test ./pkg/controller/vault ./pkg/infra ./pkg/service/core ./pkg/service/leader ./cmd/cli ./pkg/controller/actor
+Run sync/drift/rotation/transport failure-injection tests repeatedly.
 Record environment, failures, and evidence on the issue.
 ```
 
 ---
 
-## HELIOS-310: Document first-class secret resources and operations
+## HELIOS-312: Document first-class secret resources and operations
 
 **Priority:** P1  
 **Issue type:** Task  
@@ -361,29 +453,31 @@ Record environment, failures, and evidence on the issue.
 
 ### Current gap
 
-The HCL reference, clustering/Vault docs, known-issues guidance, and runbooks currently describe inline `vault:` references and sensitive-key validation. They must be updated to the new resource model, including config-value supply, Vault synchronization, drift confirmation, rollback, troubleshooting, and migration, without duplicating canonical ownership in other documentation stories.
+The HCL reference, clustering/Vault docs, CLI reference, known-issues guidance, and runbooks currently describe inline `vault:` references and sensitive-key validation, with no secure secret upload/management surface. They must be updated to the new resource model, transport, lifecycle, troubleshooting, and migration, without duplicating canonical ownership in other documentation stories.
 
 ### Scope
 
-Document the selected secret block/reference model, sensitive variable/value handling, config-only versus provider-managed lifecycle, provisioning/rotation/deletion, execution-time resolution, config-to-Vault sync, drift confirmation, non-interactive behavior, rollback, validation/redaction, compatibility/migration, and operational troubleshooting. Coordinate with HELIOS-273/274 (HCL), HELIOS-276 (resource identity), HELIOS-277/286 (state/Vault), HELIOS-280/281/284 (execution/reconciliation), HELIOS-292 (operations), and PR #143 rather than creating parallel contradictory documentation.
+Document the selected secret block/reference model, sensitive variable/value handling, config-only versus provider-managed lifecycle, provisioning/rotation/deletion, execution-time resolution, config-to-Vault sync, drift confirmation, non-interactive behavior, secure CLI transport, secret management commands, rollback, validation/redaction, compatibility/migration, and operational troubleshooting. Coordinate with HELIOS-273/274 (HCL), HELIOS-276 (resource identity), HELIOS-277/286 (state/Vault), HELIOS-288 (API/messaging), HELIOS-289 (CLI), HELIOS-292 (operations), and PR #143 rather than creating parallel contradictory documentation.
 
 ### Acceptance criteria
 
 - [ ] HCL reference documents the secret block, reference syntax, sensitive variable/value input, `for_each`, validation errors, and complete env/build-arg/provider-property examples without real secrets.
-- [ ] Operations docs explain how to provision a secret, configure Vault access, supply a config value, synchronize it, reference fields, rotate values, remove references, and verify resolution, including what Helios does and does not manage.
+- [ ] Operations docs explain how to provision a secret, configure Vault access on the Helios side, supply a config value, synchronize it, reference fields, rotate values, remove references, and verify resolution, including what Helios does and does not manage.
+- [ ] CLI docs cover the secret upload/management/rotation commands, secure input alternatives to command-line arguments, authentication/authorization setup, non-interactive flags, output redaction, and the fact that the CLI does not need direct Vault access.
+- [ ] Transport/API docs describe the encrypted/authenticated channel, identity model, message contracts, replay protection, limits/timeouts, and failure modes without exposing implementation-sensitive secrets.
 - [ ] Sync/drift docs define the precedence matrix, absent-value errors, no-op behavior, confirmation prompts, non-interactive behavior, CAS/version requirements, and safe automation patterns.
-- [ ] Rollback docs cover failed-sync compensation and explicit rollback to prior versions, history preservation, and interaction with cluster/resource rollback.
+- [ ] Rollback docs cover failed-sync compensation and explicit rollback to prior versions, history preservation, CLI rollback commands, and interaction with cluster/resource rollback.
 - [ ] Compatibility/migration docs cover old `vault:` syntax, mixed syntax, persisted state, rollback, and the transition timeline from HELIOS-308.
-- [ ] Security docs state the exact persistence/redaction/execution boundaries and heuristic limitations, and clearly distinguish references, config values, resolved values, redaction markers, and provider-bound runtime copies.
-- [ ] Troubleshooting covers missing resolver, permission denied, missing secret/field, non-string field, invalid block/reference, empty values, drift conflicts, CAS failures, rotation, Vault unavailable, and safe rollback.
+- [ ] Security docs state exact persistence/redaction/execution boundaries and heuristic limitations, and distinguish references, config/uploaded values, resolved values, redaction markers, and provider-bound runtime copies.
+- [ ] Troubleshooting covers missing resolver, transport/auth failure, permission denied, missing secret/field, non-string field, invalid block/reference, empty values, drift conflicts, CAS failures, rotation, Vault unavailable, and safe rollback.
 - [ ] Source anchors are checked against the implemented revision, and docs identify any behavior that remains unimplemented or PR #136-specific.
 - [ ] Cross-links are added to relevant HCL/domain/state/Vault/CLI/operations notes without duplicating canonical explanations; PR #143 and stale inline-reference docs are updated or explicitly superseded.
-- [ ] Examples and tests use synthetic sentinels only and are validated against the new parser/executor.
+- [ ] Examples and tests use synthetic sentinels only and are validated against the new parser/executor/CLI.
 
 ### Verification
 
 ```text
-Validate examples against the new parser and execution tests.
+Validate examples against the new parser, execution tests, and CLI help/output.
 Check links/anchors and source-revision labels.
 Run relevant documentation checks where available and record environment limits.
 ```
@@ -399,11 +493,12 @@ Run relevant documentation checks where available and record environment limits.
 | HELIOS-224 | Owns Consul migration/rollback; Vault secret rollback is separate and must not alter Consul migration semantics. |
 | HELIOS-247 | Declarative observability config may consume secret references later; no shared implementation is assumed. |
 | HELIOS-255 | Operation/history surfaces must remain secret-free when references become structured and sync operations are recorded. |
-| HELIOS-257 / HELIOS-258 | Own general coordination and state-store failure injection/release verification; HELIOS-309 covers secret-specific behavior. |
+| HELIOS-257 / HELIOS-258 | Own general coordination and state-store failure injection/release verification; HELIOS-311 covers secret-specific behavior. |
 | HELIOS-273 / HELIOS-274 | Own HCL schema and evaluator documentation. |
 | HELIOS-276 | Owns resource identity, references, outputs, and construct boundaries. |
 | HELIOS-277 / HELIOS-286 | Own state ownership and Vault authentication/token flow. |
 | HELIOS-280 / HELIOS-281 / HELIOS-284 | Own planning, reconciliation, and service execution documentation. |
+| HELIOS-288 / HELIOS-289 | Own API/messaging and CLI command documentation, including the secret transport and management commands. |
 | HELIOS-292 | Owns local cluster operations and secret provisioning runbooks. |
 | PR #114 / PR #121 / PR #143 | Open documentation work must not contradict the new model; PR #143 specifically documents inline references and is paused/superseded. |
 | PR #136 | Source baseline for redaction, reference parsing, and execution-boundary behavior. Do not modify it from this batch. |
