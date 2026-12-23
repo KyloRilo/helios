@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,7 +16,10 @@ import (
 	"github.com/KyloRilo/helios/pkg/secret"
 )
 
-const coreSecretSentinel = "helios-test-secret-7f3a91"
+const (
+	coreSecretSentinel      = "helios-test-secret-7f3a91"
+	coreBuildSecretSentinel = "helios-test-build-secret-91b7c2"
+)
 
 type coreResolver struct {
 	calls  atomic.Int32
@@ -28,9 +33,11 @@ func (r *coreResolver) Resolve(_ context.Context, ref secret.Reference) (string,
 
 type coreCapturingProvider struct {
 	*infra.FakeProvider
-	seenEnv  map[string]string
-	seenArgs map[string]string
-	calls    atomic.Int32
+	seenEnv   map[string]string
+	seenArgs  map[string]string
+	calls     atomic.Int32
+	createErr func(*compute.Node) error
+	startErr  func(*compute.Node) error
 }
 
 func newCoreCapturingProvider() *coreCapturingProvider {
@@ -49,7 +56,17 @@ func (p *coreCapturingProvider) Create(ctx context.Context, node *compute.Node) 
 			p.seenArgs[key] = value
 		}
 	}
+	if p.createErr != nil {
+		return "", p.createErr(node)
+	}
 	return p.FakeProvider.Create(ctx, node)
+}
+
+func (p *coreCapturingProvider) Start(ctx context.Context, node *compute.Node) error {
+	if p.startErr != nil {
+		return p.startErr(node)
+	}
+	return p.FakeProvider.Start(ctx, node)
 }
 
 func coreSecretCluster() *model.HCluster {
@@ -225,6 +242,116 @@ func TestSecretRedaction_CreateAndStartNodeRejectsLiteralAlias(t *testing.T) {
 	}
 	if provider.calls.Load() != 0 {
 		t.Fatal("provider called with literal sensitive value")
+	}
+}
+
+func TestSecretRedaction_CreateAndStartNodeProviderErrorsRedacted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*coreCapturingProvider)
+		wantNode  bool
+	}{
+		{
+			name: "create",
+			configure: func(provider *coreCapturingProvider) {
+				provider.createErr = func(node *compute.Node) error {
+					return fmt.Errorf("provider create echoed env=%s build-arg=%s",
+						node.Env["DB_PASSWORD"], node.Context.Args["API_TOKEN"])
+				}
+			},
+		},
+		{
+			name: "start",
+			configure: func(provider *coreCapturingProvider) {
+				provider.startErr = func(node *compute.Node) error {
+					return fmt.Errorf("provider start echoed env=%s build-arg=%s",
+						node.Env["DB_PASSWORD"], node.Context.Args["API_TOKEN"])
+				}
+			},
+			wantNode: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newCoreCapturingProvider()
+			resolver := &coreResolver{values: map[string]string{
+				"vault:secret/data/db#password": coreSecretSentinel,
+				"vault:secret/data/build#token": coreBuildSecretSentinel,
+			}}
+			svc := newSecretCore(t, provider, &recordingStateStore{}, resolver)
+			tc.configure(provider)
+
+			node, err := svc.CreateAndStartNode(t.Context(), svc.conf.Services[0], "helios-test-cluster")
+			if err == nil {
+				t.Fatal("expected provider failure")
+			}
+			if (node != nil) != tc.wantNode {
+				t.Fatalf("node presence = %v, want %v", node != nil, tc.wantNode)
+			}
+			assertCoreNoSecret(t, err.Error(), coreSecretSentinel, coreBuildSecretSentinel)
+			if !strings.Contains(err.Error(), secret.Marker) {
+				t.Fatalf("expected redaction marker in %q", err.Error())
+			}
+		})
+	}
+}
+
+func TestSecretRedaction_HealthMonitorRestartProviderErrorsRedacted(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*coreCapturingProvider)
+	}{
+		{
+			name: "create",
+			configure: func(provider *coreCapturingProvider) {
+				provider.createErr = func(node *compute.Node) error {
+					return fmt.Errorf("provider create echoed env=%s build-arg=%s",
+						node.Env["DB_PASSWORD"], node.Context.Args["API_TOKEN"])
+				}
+			},
+		},
+		{
+			name: "start",
+			configure: func(provider *coreCapturingProvider) {
+				provider.startErr = func(node *compute.Node) error {
+					return fmt.Errorf("provider start echoed env=%s build-arg=%s",
+						node.Env["DB_PASSWORD"], node.Context.Args["API_TOKEN"])
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := newCoreCapturingProvider()
+			resolver := &coreResolver{values: map[string]string{
+				"vault:secret/data/db#password": coreSecretSentinel,
+				"vault:secret/data/build#token": coreBuildSecretSentinel,
+			}}
+			svc := newSecretCore(t, provider, &recordingStateStore{}, resolver)
+			svc.conf.Services[0].Restart = string(compute.RestartAlways)
+			if err := svc.CreateCluster(t.Context()); err != nil {
+				t.Fatalf("CreateCluster: %v", err)
+			}
+			tc.configure(provider)
+			svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"app": true}})
+
+			var logs strings.Builder
+			previous := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(previous) })
+
+			hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+			err := hm.check(t.Context())
+			if err == nil {
+				t.Fatal("expected provider failure")
+			}
+			assertCoreNoSecret(t, err.Error(), coreSecretSentinel, coreBuildSecretSentinel)
+			assertCoreNoSecret(t, logs.String(), coreSecretSentinel, coreBuildSecretSentinel)
+			if !strings.Contains(err.Error(), secret.Marker) {
+				t.Fatalf("expected redaction marker in %q", err.Error())
+			}
+			if !strings.Contains(logs.String(), secret.Marker) {
+				t.Fatalf("expected redaction marker in health logs %q", logs.String())
+			}
+		})
 	}
 }
 

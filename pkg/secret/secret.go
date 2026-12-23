@@ -145,27 +145,43 @@ func redactMapValue(key, value string) string {
 
 func redactAnyValue(key string, value any) any {
 	parentSensitive := IsSensitiveKey(key)
+	childKey := func(nested string) string {
+		if parentSensitive {
+			return key
+		}
+		return nested
+	}
 	switch typed := value.(type) {
 	case string:
 		return redactMapValue(key, typed)
 	case map[string]string:
 		out := make(map[string]string, len(typed))
-		for childKey, item := range typed {
-			sensitivityKey := childKey
-			if parentSensitive {
-				sensitivityKey = key
-			}
-			out[childKey] = redactMapValue(sensitivityKey, item)
+		for nested, item := range typed {
+			out[nested] = redactMapValue(childKey(nested), item)
+		}
+		return out
+	case map[string][]string:
+		out := make(map[string][]string, len(typed))
+		for nested, items := range typed {
+			out[nested] = redactStringSlice(childKey(nested), items)
+		}
+		return out
+	case map[string]map[string]string:
+		out := make(map[string]map[string]string, len(typed))
+		for nested, items := range typed {
+			out[nested] = redactAnyValue(childKey(nested), items).(map[string]string)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any, len(typed))
-		for childKey, item := range typed {
-			sensitivityKey := childKey
-			if parentSensitive {
-				sensitivityKey = key
-			}
-			out[childKey] = redactAnyValue(sensitivityKey, item)
+		for nested, item := range typed {
+			out[nested] = redactAnyValue(childKey(nested), item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(typed))
+		for i, item := range typed {
+			out[i] = redactAnyValue(key, item).(map[string]any)
 		}
 		return out
 	case []any:
@@ -175,14 +191,18 @@ func redactAnyValue(key string, value any) any {
 		}
 		return out
 	case []string:
-		out := make([]string, len(typed))
-		for i, item := range typed {
-			out[i] = redactMapValue(key, item)
-		}
-		return out
+		return redactStringSlice(key, typed)
 	default:
 		return value
 	}
+}
+
+func redactStringSlice(key string, values []string) []string {
+	out := make([]string, len(values))
+	for i, value := range values {
+		out[i] = redactMapValue(key, value)
+	}
+	return out
 }
 
 // SafeError preserves the original error for errors.Is/errors.As while

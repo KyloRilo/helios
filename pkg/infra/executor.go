@@ -366,26 +366,36 @@ func collectPropertyValues(redactor *secret.Redactor, values map[string]any) {
 
 func collectPropertyValue(redactor *secret.Redactor, key string, value any) {
 	sensitive := secret.IsSensitiveKey(key)
+	nestedKey := func(child string) string {
+		if sensitive {
+			return key
+		}
+		return child
+	}
 	switch typed := value.(type) {
 	case string:
 		if sensitive {
 			redactor.Add(typed)
 		}
 	case map[string]string:
-		for childKey, item := range typed {
-			if sensitive {
-				collectPropertyValue(redactor, key, item)
-				continue
-			}
-			collectPropertyValue(redactor, childKey, item)
+		for child, item := range typed {
+			collectPropertyValue(redactor, nestedKey(child), item)
+		}
+	case map[string][]string:
+		for child, items := range typed {
+			collectPropertyValue(redactor, nestedKey(child), items)
+		}
+	case map[string]map[string]string:
+		for child, items := range typed {
+			collectPropertyValue(redactor, nestedKey(child), items)
 		}
 	case map[string]any:
-		for childKey, item := range typed {
-			if sensitive {
-				collectPropertyValue(redactor, key, item)
-				continue
-			}
-			collectPropertyValue(redactor, childKey, item)
+		for child, item := range typed {
+			collectPropertyValue(redactor, nestedKey(child), item)
+		}
+	case []map[string]any:
+		for _, item := range typed {
+			collectPropertyValue(redactor, key, item)
 		}
 	case []any:
 		for _, item := range typed {

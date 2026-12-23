@@ -8,7 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/secret"
@@ -258,21 +257,21 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 		replacement := NodeFromService(*svc)
 		replacement.Networks = append(replacement.Networks, networkName)
 
-		redactor := secret.NewRedactor()
-		if err := infra.ResolveNodeSecrets(ctx, hm.core.SecretResolver(), replacement, redactor); err != nil {
+		redactor, err := hm.core.resolveNodeSecrets(ctx, replacement)
+		if err != nil {
 			return secret.NewSafeError(fmt.Errorf("resolving restart secrets for %s: %w", rs.ID.Key(), err), redactor)
 		}
 
 		id, err := hm.core.controller.Create(ctx, replacement)
 		if err != nil {
-			lastErr = fmt.Errorf("create (attempt %d): %w", attempt, err)
+			lastErr = fmt.Errorf("create (attempt %d): %w", attempt, secret.NewSafeError(err, redactor))
 			log.Printf("health-monitor: %s %v", rs.ID.Key(), lastErr)
 			continue
 		}
 		replacement.Id = id
 
 		if err := hm.core.controller.Start(ctx, replacement); err != nil {
-			lastErr = fmt.Errorf("start (attempt %d): %w", attempt, err)
+			lastErr = fmt.Errorf("start (attempt %d): %w", attempt, secret.NewSafeError(err, redactor))
 			log.Printf("health-monitor: %s %v", rs.ID.Key(), lastErr)
 			_ = hm.core.controller.Remove(ctx, replacement)
 			continue

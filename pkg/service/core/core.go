@@ -663,31 +663,34 @@ func (cs *CoreService) WaitForNodeExit(ctx context.Context, name string) (int64,
 }
 
 // resolveNodeSecrets is the single execution-boundary path for any
-// provider-bound node created outside PlanExecutor.
-func (cs *CoreService) resolveNodeSecrets(ctx context.Context, node *compute.Node) error {
+// provider-bound node created outside PlanExecutor. The returned redactor holds
+// every value resolved onto the node so callers can protect later provider
+// errors from exposing them.
+func (cs *CoreService) resolveNodeSecrets(ctx context.Context, node *compute.Node) (*secret.Redactor, error) {
 	redactor := secret.NewRedactor()
 	if err := infra.ResolveNodeSecrets(ctx, cs.SecretResolver(), node, redactor); err != nil {
-		return secret.NewSafeError(err, redactor)
+		return redactor, secret.NewSafeError(err, redactor)
 	}
-	return nil
+	return redactor, nil
 }
 
 func (cs *CoreService) CreateAndStartNode(ctx context.Context, svc model.HService, networkName string) (*compute.Node, error) {
 	node := NodeFromService(svc)
 	node.Networks = append(node.Networks, networkName)
 
-	if err := cs.resolveNodeSecrets(ctx, node); err != nil {
+	redactor, err := cs.resolveNodeSecrets(ctx, node)
+	if err != nil {
 		return nil, fmt.Errorf("create %s: %w", svc.Name, err)
 	}
 
 	id, err := cs.controller.Create(ctx, node)
 	if err != nil {
-		return nil, fmt.Errorf("create %s: %w", svc.Name, err)
+		return nil, fmt.Errorf("create %s: %w", svc.Name, secret.NewSafeError(err, redactor))
 	}
 	node.Id = id
 
 	if err := cs.controller.Start(ctx, node); err != nil {
-		return node, fmt.Errorf("start %s: %w", svc.Name, err)
+		return node, fmt.Errorf("start %s: %w", svc.Name, secret.NewSafeError(err, redactor))
 	}
 
 	cs.registerNode(node)

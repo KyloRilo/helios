@@ -1,6 +1,7 @@
 package secret
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -231,6 +232,60 @@ func TestRedactor_RedactsCommonAliasAssignments(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRedactAnyMap_PropertyContainerShapes(t *testing.T) {
+	cases := []struct {
+		name  string
+		value func(string) any
+	}{
+		{
+			name: "map of string slices",
+			value: func(value string) any {
+				return map[string][]string{"items": {value}}
+			},
+		},
+		{
+			name: "slice of maps",
+			value: func(value string) any {
+				return []map[string]any{{"value": value}}
+			},
+		},
+		{
+			name: "map of string maps",
+			value: func(value string) any {
+				return map[string]map[string]string{"inner": {"value": value}}
+			},
+		},
+		{
+			name: "combinations through any slice",
+			value: func(value string) any {
+				return []any{
+					map[string][]string{"items": {value}},
+					[]map[string]any{{"value": value}},
+					map[string]map[string]string{"inner": {"value": value}},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := RedactAnyMap(map[string]any{"credentials": tc.value(testSentinel)})
+			data, err := jsonMarshal(out)
+			if err != nil {
+				t.Fatalf("marshal redacted properties: %v", err)
+			}
+			assertNoSecret(t, string(data), testSentinel)
+			if !strings.Contains(string(data), Marker) {
+				t.Fatalf("expected marker in %s", data)
+			}
+		})
+	}
+}
+
+func jsonMarshal(value any) ([]byte, error) {
+	return json.Marshal(value)
 }
 
 func TestRedactAnyMap_SensitiveSlicesAndNestedMaps(t *testing.T) {

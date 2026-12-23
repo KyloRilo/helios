@@ -299,6 +299,72 @@ func TestSecretRedaction_CommonAliasSlicesAndNestedValues(t *testing.T) {
 	}
 }
 
+func TestSecretRedaction_PropertyContainerShapesPersistRedacted(t *testing.T) {
+	cases := []struct {
+		name  string
+		value func(string) any
+	}{
+		{
+			name: "map of string slices",
+			value: func(value string) any {
+				return map[string][]string{"items": {value}}
+			},
+		},
+		{
+			name: "slice of maps",
+			value: func(value string) any {
+				return []map[string]any{{"value": value}}
+			},
+		},
+		{
+			name: "map of string maps",
+			value: func(value string) any {
+				return map[string]map[string]string{"inner": {"value": value}}
+			},
+		},
+		{
+			name: "combinations through any slice",
+			value: func(value string) any {
+				return []any{
+					map[string][]string{"items": {value}},
+					[]map[string]any{{"value": value}},
+					map[string]map[string]string{"inner": {"value": value}},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resource := DesiredResource{
+				ID:         ResourceID{Cluster: "prod", Name: "app"},
+				Provider:   "docker",
+				Properties: map[string]any{"credentials": tc.value(modelSecretSentinel)},
+			}
+			desired := &DesiredState{
+				SchemaVersion: 1,
+				ClusterName:   "prod",
+				Resources:     []DesiredResource{resource},
+			}
+
+			data, err := json.Marshal(desired)
+			if err != nil {
+				t.Fatalf("marshal desired: %v", err)
+			}
+			assertModelNoSecret(t, string(data), modelSecretSentinel)
+			if !strings.Contains(string(data), secret.Marker) {
+				t.Fatalf("expected marker in %s", data)
+			}
+
+			copyData, err := json.Marshal(resource.RedactedCopy())
+			if err != nil {
+				t.Fatalf("marshal redacted copy: %v", err)
+			}
+			assertModelNoSecret(t, string(copyData), modelSecretSentinel)
+		})
+	}
+}
+
 func TestSecretRedaction_RecordObservationKeepsLiveProviderID(t *testing.T) {
 	rs := NewResourceState(ResourceID{Cluster: "prod", Name: "db"}, "docker", "container", "rev1")
 	rs.SetSecretRedactor(secret.NewRedactor(modelSecretSentinel))

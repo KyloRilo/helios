@@ -240,6 +240,57 @@ func TestSecretRedaction_PropertySlicesEnterExecutionRedactor(t *testing.T) {
 	}
 }
 
+func TestSecretRedaction_PropertyContainerShapesEnterExecutionRedactor(t *testing.T) {
+	cases := []struct {
+		name  string
+		value func(string) any
+	}{
+		{
+			name: "map of string slices",
+			value: func(value string) any {
+				return map[string][]string{"items": {value}}
+			},
+		},
+		{
+			name: "slice of maps",
+			value: func(value string) any {
+				return []map[string]any{{"value": value}}
+			},
+		},
+		{
+			name: "map of string maps",
+			value: func(value string) any {
+				return map[string]map[string]string{"inner": {"value": value}}
+			},
+		},
+		{
+			name: "combinations through any slice",
+			value: func(value string) any {
+				return []any{
+					map[string][]string{"items": {value}},
+					[]map[string]any{{"value": value}},
+					map[string]map[string]string{"inner": {"value": value}},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			redactor := secret.NewRedactor()
+			collectPropertyValues(redactor, map[string]any{
+				"credentials": tc.value(execSecretSentinel),
+			})
+
+			got := redactor.Redact("prefix " + execSecretSentinel + " suffix")
+			assertExecNoSecret(t, got, execSecretSentinel)
+			if !strings.Contains(got, secret.Marker) {
+				t.Fatalf("expected redaction marker in %q", got)
+			}
+		})
+	}
+}
+
 func TestSecretRedaction_ReconcilerError(t *testing.T) {
 	resolver := &countingResolver{values: map[string]string{
 		"vault:secret/data/db#password": execSecretSentinel,
