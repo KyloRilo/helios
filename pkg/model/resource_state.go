@@ -184,7 +184,7 @@ func (rs *ResourceState) RecordObservation(obs *ObservedResource) {
 		redactor:   redactor,
 	}
 	if obs.ProviderID != "" {
-		rs.ProviderID = redactor.Redact(obs.ProviderID)
+		rs.ProviderID = obs.ProviderID
 	}
 	rs.UpdatedAt = time.Now().UTC()
 }

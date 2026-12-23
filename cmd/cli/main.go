@@ -42,6 +42,23 @@ func cliRedact(text string) string {
 	return cliSecretRedactor.Redact(text)
 }
 
+// truncateRedacted redacts before truncating and never cuts a redaction
+// marker into an invalid fragment. The full marker is kept when the value
+// containing it has to be shortened.
+func truncateRedacted(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	redacted := cliRedact(text)
+	if len(redacted) <= limit {
+		return redacted
+	}
+	if markerAt := strings.Index(redacted, secret.Marker); markerAt >= 0 && markerAt < limit {
+		return redacted[:markerAt] + secret.Marker
+	}
+	return redacted[:limit]
+}
+
 const usage = `helios - AI-first Docker/compute orchestrator
 
 Usage:
@@ -782,14 +799,8 @@ func renderOpsList(w io.Writer, list *pb.ListOperationsResponse) error {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tTYPE\tSTATUS\tREVISION\tTASKS\tCREATED")
 	for _, op := range list.Operations {
-		id := cliRedact(op.Id)
-		if len(id) > 8 {
-			id = id[:8]
-		}
-		rev := cliRedact(op.Revision)
-		if len(rev) > 8 {
-			rev = rev[:8]
-		}
+		id := truncateRedacted(op.Id, 8)
+		rev := truncateRedacted(op.Revision, 8)
 		tasks := fmt.Sprintf("%d/%d", op.SucceededTasks, op.TotalTasks)
 		if op.FailedTasks > 0 {
 			tasks += fmt.Sprintf(" (%d failed)", op.FailedTasks)
@@ -847,13 +858,10 @@ func renderOpsDetail(w io.Writer, detail *pb.GetOperationResponse) error {
 		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(tw, "  RESOURCE\tACTION\tSTATUS\tATTEMPTS\tPROVIDER ID\tERROR")
 		for _, t := range op.Tasks {
-			provID := cliRedact(t.ProviderId)
-			if len(provID) > 12 {
-				provID = provID[:12]
-			}
-			errMsg := cliRedact(t.Error)
-			if len(errMsg) > 40 {
-				errMsg = errMsg[:40] + "..."
+			provID := truncateRedacted(t.ProviderId, 12)
+			errMsg := truncateRedacted(t.Error, 40)
+			if len(cliRedact(t.Error)) > 40 && !strings.HasSuffix(errMsg, secret.Marker) {
+				errMsg += "..."
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t%d\t%s\t%s\n",
 				cliRedact(t.ResourceName), cliRedact(t.Action), cliRedact(t.Status), t.Attempts, provID, errMsg)

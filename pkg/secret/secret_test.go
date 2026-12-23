@@ -192,3 +192,80 @@ func TestRedactMap_PreservesReferencesAndNonSensitiveValues(t *testing.T) {
 		t.Fatal("input map was mutated")
 	}
 }
+
+func TestIsSensitiveKey_CommonAliases(t *testing.T) {
+	sensitive := []string{
+		"DB_PASS",
+		"DB_PWD",
+		"PRIVATE_KEY",
+		"CREDENTIALS",
+		"AUTH",
+		"auth_token",
+		"client_credentials",
+	}
+	for _, key := range sensitive {
+		t.Run(key, func(t *testing.T) {
+			if !IsSensitiveKey(key) {
+				t.Fatalf("expected %q to be sensitive", key)
+			}
+		})
+	}
+
+	ordinary := []string{"AUTHOR", "AUTHORS", "COMPASS", "PASSWORDLESS"}
+	for _, key := range ordinary {
+		t.Run(key, func(t *testing.T) {
+			if IsSensitiveKey(key) {
+				t.Fatalf("expected %q to be ordinary", key)
+			}
+		})
+	}
+}
+
+func TestRedactor_RedactsCommonAliasAssignments(t *testing.T) {
+	for _, key := range []string{"DB_PASS", "DB_PWD", "PRIVATE_KEY", "CREDENTIALS", "AUTH"} {
+		t.Run(key, func(t *testing.T) {
+			text := key + "=" + testSentinel
+			assertNoSecret(t, RedactText(text), testSentinel)
+			if !strings.Contains(RedactText(text), Marker) {
+				t.Fatalf("expected marker for %s", key)
+			}
+		})
+	}
+}
+
+func TestRedactAnyMap_SensitiveSlicesAndNestedMaps(t *testing.T) {
+	ref := "vault:secret/data/db#password"
+	in := map[string]any{
+		"password": []string{testSentinel, ref, "plain"},
+		"credentials": []any{
+			testSentinel,
+			map[string]any{"value": testSentinel, "region": "local"},
+			[]any{testSentinel},
+		},
+		"ordinary": []string{"one", "two"},
+	}
+
+	out := RedactAnyMap(in)
+	password := out["password"].([]string)
+	if password[0] != Marker || password[1] != ref || password[2] != Marker {
+		t.Fatalf("sensitive string slice was not redacted: %#v", password)
+	}
+	credentials := out["credentials"].([]any)
+	if credentials[0] != Marker {
+		t.Fatalf("sensitive slice value was not redacted: %#v", credentials[0])
+	}
+	nested := credentials[1].(map[string]any)
+	if len(nested) != 2 || nested["value"] != Marker || nested["region"] != Marker {
+		t.Fatalf("nested map under sensitive key was not redacted: %#v", nested)
+	}
+	if credentials[2].([]any)[0] != Marker {
+		t.Fatalf("nested slice under sensitive key was not redacted: %#v", credentials[2])
+	}
+	ordinary := out["ordinary"].([]string)
+	if ordinary[0] != "one" || ordinary[1] != "two" {
+		t.Fatal("ordinary slice changed")
+	}
+	if in["password"].([]string)[0] != testSentinel {
+		t.Fatal("input map mutated")
+	}
+}

@@ -75,6 +75,50 @@ cluster "prod" {
 	}
 }
 
+func TestSecretRedaction_CLITruncationKeepsMarkerAndNoSecret(t *testing.T) {
+	old := cliSecretRedactor
+	cliSecretRedactor = secret.NewRedactor(cliSecretSentinel)
+	t.Cleanup(func() { cliSecretRedactor = old })
+
+	list := &pb.ListOperationsResponse{
+		Operations: []*pb.OperationSummary{{
+			Id:       "op-" + cliSecretSentinel,
+			Revision: "rev-" + cliSecretSentinel,
+			Type:     "apply",
+			Status:   "failed",
+		}},
+	}
+	var listOut bytes.Buffer
+	if err := renderOpsList(&listOut, list); err != nil {
+		t.Fatalf("render list: %v", err)
+	}
+	assertCLINoSecret(t, listOut.String(), cliSecretSentinel)
+	if strings.Contains(strings.ReplaceAll(listOut.String(), secret.Marker, ""), "[REDACT") {
+		t.Fatalf("truncated redaction marker in list: %q", listOut.String())
+	}
+
+	detail := &pb.GetOperationResponse{
+		Operation: &pb.OperationDetail{
+			Id: "op-1",
+			Tasks: []*pb.TaskDetail{{
+				ProviderId: "provider-" + cliSecretSentinel,
+				Error:      "password=" + cliSecretSentinel,
+			}},
+		},
+	}
+	var detailOut bytes.Buffer
+	if err := renderOpsDetail(&detailOut, detail); err != nil {
+		t.Fatalf("render detail: %v", err)
+	}
+	assertCLINoSecret(t, detailOut.String(), cliSecretSentinel)
+	if strings.Contains(strings.ReplaceAll(detailOut.String(), secret.Marker, ""), "[REDACT") {
+		t.Fatalf("truncated redaction marker in detail: %q", detailOut.String())
+	}
+	if strings.Contains(detailOut.String(), secret.Marker+"...") {
+		t.Fatalf("redaction marker should not be followed by a truncation suffix: %q", detailOut.String())
+	}
+}
+
 func TestSecretRedaction_CLIErrors(t *testing.T) {
 	old := cliSecretRedactor
 	cliSecretRedactor = secret.NewRedactor(cliSecretSentinel)

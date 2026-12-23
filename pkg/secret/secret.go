@@ -12,7 +12,7 @@ import (
 // Marker replaces sensitive values in durable state and diagnostics.
 const Marker = "[REDACTED]"
 
-const sensitiveKeyPattern = `(?:[a-z0-9]+[_-])*(?:secret[_-]?access[_-]?key|client[_-]?secret|secret|token|password|passwd|api[_-]?key|access[_-]?key(?:[_-]?id)?|session[_-]?token)(?:[_-][a-z0-9]+)*`
+const sensitiveKeyPattern = `(?:[a-z0-9]+[_-])*(?:secret[_-]?access[_-]?key|client[_-]?secret|secret|token|password|passwd|passphrase|pwd|pass|private[_-]?key|credentials?|auth(?:[_-]?(?:token|key|secret))?|api[_-]?key|access[_-]?key(?:[_-]?id)?|session[_-]?token)(?:[_-][a-z0-9]+)*`
 
 var (
 	sensitiveKeyRegex            = regexp.MustCompile(`(?i)^` + sensitiveKeyPattern + `$`)
@@ -144,23 +144,40 @@ func redactMapValue(key, value string) string {
 }
 
 func redactAnyValue(key string, value any) any {
+	parentSensitive := IsSensitiveKey(key)
 	switch typed := value.(type) {
 	case string:
 		return redactMapValue(key, typed)
 	case map[string]string:
-		return RedactMap(typed)
+		out := make(map[string]string, len(typed))
+		for childKey, item := range typed {
+			sensitivityKey := childKey
+			if parentSensitive {
+				sensitivityKey = key
+			}
+			out[childKey] = redactMapValue(sensitivityKey, item)
+		}
+		return out
 	case map[string]any:
-		return RedactAnyMap(typed)
+		out := make(map[string]any, len(typed))
+		for childKey, item := range typed {
+			sensitivityKey := childKey
+			if parentSensitive {
+				sensitivityKey = key
+			}
+			out[childKey] = redactAnyValue(sensitivityKey, item)
+		}
+		return out
 	case []any:
 		out := make([]any, len(typed))
 		for i, item := range typed {
-			out[i] = redactAnyValue("", item)
+			out[i] = redactAnyValue(key, item)
 		}
 		return out
 	case []string:
 		out := make([]string, len(typed))
 		for i, item := range typed {
-			out[i] = RedactText(item)
+			out[i] = redactMapValue(key, item)
 		}
 		return out
 	default:

@@ -8,8 +8,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
 
 type LeaderCheck interface {
@@ -255,6 +257,11 @@ func (hm *HealthMonitor) restartNode(ctx context.Context, rs *model.ResourceStat
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		replacement := NodeFromService(*svc)
 		replacement.Networks = append(replacement.Networks, networkName)
+
+		redactor := secret.NewRedactor()
+		if err := infra.ResolveNodeSecrets(ctx, hm.core.SecretResolver(), replacement, redactor); err != nil {
+			return secret.NewSafeError(fmt.Errorf("resolving restart secrets for %s: %w", rs.ID.Key(), err), redactor)
+		}
 
 		id, err := hm.core.controller.Create(ctx, replacement)
 		if err != nil {

@@ -189,6 +189,57 @@ func TestSecretRedaction_InfraPlan(t *testing.T) {
 	}
 }
 
+func TestSecretRedaction_PropertySlicesEnterExecutionRedactor(t *testing.T) {
+	resolver := &countingResolver{values: map[string]string{
+		"vault:secret/data/db#password": execSecretSentinel,
+	}}
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(_ context.Context, n *compute.Node) (string, error) {
+			return "", fmt.Errorf("provider rejected %s", execSecretSentinel)
+		},
+	}
+	executor := NewPlanExecutor(newExecRC(provider), WithSecretResolver(resolver))
+	plan := secretPlanForAction(t, model.DesiredResource{
+		ID:       model.ResourceID{Cluster: "prod", Name: "app"},
+		Provider: "docker",
+		Service: model.ServiceSpec{
+			Image:       "nginx",
+			Environment: map[string]string{"DB_PASSWORD": "vault:secret/data/db#password"},
+		},
+		Properties: map[string]any{
+			"password": []string{execSecretSentinel},
+			"credentials": []any{
+				execSecretSentinel,
+				map[string]any{"value": execSecretSentinel, "region": "local"},
+				[]string{execSecretSentinel},
+			},
+		},
+	})
+	state := &model.ClusterResourceState{ClusterName: "prod"}
+	result, op := NewOperationExecutor(executor).ExecuteWithOperation(t.Context(), plan, state, model.OpTypeApply)
+
+	if result.Results[0].Success {
+		t.Fatal("expected provider failure")
+	}
+	for _, text := range []string{
+		result.Results[0].Error,
+		op.Error,
+		op.Tasks[0].Error,
+	} {
+		assertExecNoSecret(t, text, execSecretSentinel)
+	}
+	for name, text := range map[string]string{
+		"result": result.Results[0].Error,
+		"task":   op.Tasks[0].Error,
+	} {
+		if !strings.Contains(text, secret.Marker) {
+			t.Fatalf("expected redaction marker in %s", name)
+		}
+	}
+}
+
 func TestSecretRedaction_ReconcilerError(t *testing.T) {
 	resolver := &countingResolver{values: map[string]string{
 		"vault:secret/data/db#password": execSecretSentinel,

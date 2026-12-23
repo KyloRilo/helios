@@ -320,19 +320,40 @@ func collectSensitiveValues(redactor *secret.Redactor, values map[string]string)
 
 func collectPropertyValues(redactor *secret.Redactor, values map[string]any) {
 	for key, value := range values {
-		switch typed := value.(type) {
-		case string:
-			if secret.IsSensitiveKey(key) {
-				redactor.Add(typed)
+		collectPropertyValue(redactor, key, value)
+	}
+}
+
+func collectPropertyValue(redactor *secret.Redactor, key string, value any) {
+	sensitive := secret.IsSensitiveKey(key)
+	switch typed := value.(type) {
+	case string:
+		if sensitive {
+			redactor.Add(typed)
+		}
+	case map[string]string:
+		for childKey, item := range typed {
+			if sensitive {
+				collectPropertyValue(redactor, key, item)
+				continue
 			}
-		case map[string]any:
-			collectPropertyValues(redactor, typed)
-		case []any:
-			for _, item := range typed {
-				if nested, ok := item.(map[string]any); ok {
-					collectPropertyValues(redactor, nested)
-				}
+			collectPropertyValue(redactor, childKey, item)
+		}
+	case map[string]any:
+		for childKey, item := range typed {
+			if sensitive {
+				collectPropertyValue(redactor, key, item)
+				continue
 			}
+			collectPropertyValue(redactor, childKey, item)
+		}
+	case []any:
+		for _, item := range typed {
+			collectPropertyValue(redactor, key, item)
+		}
+	case []string:
+		for _, item := range typed {
+			collectPropertyValue(redactor, key, item)
 		}
 	}
 }
@@ -534,28 +555,55 @@ func (e *PlanExecutor) executeAction(
 }
 
 func (e *PlanExecutor) resolveNodeSecrets(ctx context.Context, node *compute.Node, redactor *secret.Redactor) error {
+	return ResolveNodeSecrets(ctx, e.secretResolver, node, redactor)
+}
+
+// ResolveNodeSecrets resolves vault references and rejects literal sensitive
+// env/build-arg values on a provider-bound node. It copies the node's secret
+// maps before resolving so callers' service/plan state is never mutated.
+func ResolveNodeSecrets(ctx context.Context, resolver secret.Resolver, node *compute.Node, redactor *secret.Redactor) error {
 	if node == nil {
 		return nil
 	}
-	if err := e.resolveSecretMap(ctx, "environment", node.Env, redactor); err != nil {
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	node.Env = cloneSecretMap(node.Env)
+	if node.Context != nil {
+		nodeContext := *node.Context
+		nodeContext.Args = cloneSecretMap(node.Context.Args)
+		node.Context = &nodeContext
+	}
+	if err := resolveSecretMap(ctx, resolver, "environment", node.Env, redactor); err != nil {
 		return err
 	}
 	if node.Context != nil {
-		if err := e.resolveSecretMap(ctx, "build arg", node.Context.Args, redactor); err != nil {
+		if err := resolveSecretMap(ctx, resolver, "build arg", node.Context.Args, redactor); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *PlanExecutor) resolveSecretMap(ctx context.Context, kind string, values map[string]string, redactor *secret.Redactor) error {
+func cloneSecretMap(values map[string]string) map[string]string {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]string, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out
+}
+
+func resolveSecretMap(ctx context.Context, resolver secret.Resolver, kind string, values map[string]string, redactor *secret.Redactor) error {
 	for key, value := range values {
 		if secret.IsVaultReference(value) {
-			if e.secretResolver == nil {
+			if resolver == nil {
 				return fmt.Errorf("resolving %s key %q: no secret resolver configured", kind, key)
 			}
 			ref, _ := secret.ParseVaultReference(value)
-			resolved, err := e.secretResolver.Resolve(ctx, ref)
+			resolved, err := resolver.Resolve(ctx, ref)
 			if err != nil {
 				return fmt.Errorf("resolving %s key %q: %w", kind, key, err)
 			}

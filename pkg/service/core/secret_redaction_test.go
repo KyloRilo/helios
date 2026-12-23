@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
@@ -170,6 +171,132 @@ func TestSecretRedaction_CoreSetterInstallsResolver(t *testing.T) {
 	}
 	if provider.seenEnv["DB_PASSWORD"] != coreSecretSentinel {
 		t.Fatal("setter-installed resolver was not used")
+	}
+}
+
+func TestSecretRedaction_CreateAndStartNodeResolvesAtBoundary(t *testing.T) {
+	provider := newCoreCapturingProvider()
+	store := &recordingStateStore{}
+	resolver := &coreResolver{values: map[string]string{
+		"vault:secret/data/db#password": coreSecretSentinel,
+		"vault:secret/data/build#token": coreSecretSentinel,
+	}}
+	svc := newSecretCore(t, provider, store, resolver)
+	original := svc.conf.Services[0]
+
+	node, err := svc.CreateAndStartNode(t.Context(), original, "helios-test-cluster")
+	if err != nil {
+		t.Fatalf("CreateAndStartNode: %v", err)
+	}
+	if node == nil {
+		t.Fatal("expected created node")
+	}
+	if provider.seenEnv["DB_PASSWORD"] != coreSecretSentinel {
+		t.Fatal("provider did not receive resolved env")
+	}
+	if provider.seenArgs["API_TOKEN"] != coreSecretSentinel {
+		t.Fatal("provider did not receive resolved build arg")
+	}
+	if resolver.calls.Load() != 2 {
+		t.Fatalf("resolver calls = %d, want 2", resolver.calls.Load())
+	}
+	if original.Environment["DB_PASSWORD"] != "vault:secret/data/db#password" {
+		t.Fatal("resolved env written back to source service")
+	}
+	if original.Build.Args["API_TOKEN"] != "vault:secret/data/build#token" {
+		t.Fatal("resolved build args written back to source service")
+	}
+}
+
+func TestSecretRedaction_CreateAndStartNodeRejectsLiteralAlias(t *testing.T) {
+	provider := newCoreCapturingProvider()
+	store := &recordingStateStore{}
+	svc := newSecretCore(t, provider, store, &coreResolver{values: map[string]string{}})
+	svc.conf.Services[0].Environment = map[string]string{"DB_PASS": coreSecretSentinel}
+	svc.conf.Services[0].Build = nil
+
+	_, err := svc.CreateAndStartNode(t.Context(), svc.conf.Services[0], "helios-test-cluster")
+	if err == nil {
+		t.Fatal("expected literal secret rejection")
+	}
+	assertCoreNoSecret(t, err.Error(), coreSecretSentinel)
+	if !strings.Contains(err.Error(), "DB_PASS") {
+		t.Fatal("error must identify sensitive key")
+	}
+	if provider.calls.Load() != 0 {
+		t.Fatal("provider called with literal sensitive value")
+	}
+}
+
+func TestSecretRedaction_HealthMonitorRestartResolvesAtBoundary(t *testing.T) {
+	provider := newCoreCapturingProvider()
+	store := &recordingStateStore{}
+	resolver := &coreResolver{values: map[string]string{
+		"vault:secret/data/db#password": coreSecretSentinel,
+		"vault:secret/data/build#token": coreSecretSentinel,
+	}}
+	svc := newSecretCore(t, provider, store, resolver)
+	svc.conf.Services[0].Restart = string(compute.RestartAlways)
+	if err := svc.CreateCluster(t.Context()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	resolver.calls.Store(0)
+	provider.calls.Store(0)
+	svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"app": true}})
+
+	hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+	if err := hm.check(t.Context()); err != nil {
+		t.Fatalf("health check: %v", err)
+	}
+	if provider.calls.Load() == 0 {
+		t.Fatal("health restart did not create replacement")
+	}
+	if provider.seenEnv["DB_PASSWORD"] != coreSecretSentinel {
+		t.Fatalf("restarted provider env was not resolved: %#v", provider.seenEnv)
+	}
+	if provider.seenArgs["API_TOKEN"] != coreSecretSentinel {
+		t.Fatalf("restarted provider build args were not resolved: %#v", provider.seenArgs)
+	}
+	if resolver.calls.Load() != 2 {
+		t.Fatalf("resolver calls on restart = %d, want 2", resolver.calls.Load())
+	}
+	if svc.conf.Services[0].Environment["DB_PASSWORD"] != "vault:secret/data/db#password" {
+		t.Fatal("health restart wrote resolved env back to service config")
+	}
+	if svc.conf.Services[0].Build.Args["API_TOKEN"] != "vault:secret/data/build#token" {
+		t.Fatal("health restart wrote resolved build args back to service config")
+	}
+}
+
+func TestSecretRedaction_HealthMonitorRestartRejectsLiteralAlias(t *testing.T) {
+	provider := newCoreCapturingProvider()
+	store := &recordingStateStore{}
+	resolver := &coreResolver{values: map[string]string{
+		"vault:secret/data/db#password": coreSecretSentinel,
+		"vault:secret/data/build#token": coreSecretSentinel,
+	}}
+	svc := newSecretCore(t, provider, store, resolver)
+	svc.conf.Services[0].Restart = string(compute.RestartAlways)
+	if err := svc.CreateCluster(t.Context()); err != nil {
+		t.Fatalf("CreateCluster: %v", err)
+	}
+	svc.conf.Services[0].Environment = map[string]string{"AUTH": coreSecretSentinel}
+	svc.conf.Services[0].Build = nil
+	resolver.calls.Store(0)
+	provider.calls.Store(0)
+	svc.SetHealthQuerier(&healthQuerierStub{unhealthy: map[string]bool{"app": true}})
+
+	hm := NewHealthMonitor(&svc, 50*time.Millisecond)
+	err := hm.check(t.Context())
+	if err == nil {
+		t.Fatal("expected literal secret rejection")
+	}
+	assertCoreNoSecret(t, err.Error(), coreSecretSentinel)
+	if !strings.Contains(err.Error(), "AUTH") {
+		t.Fatal("error must identify sensitive key")
+	}
+	if provider.calls.Load() != 0 {
+		t.Fatal("provider called with literal sensitive value")
 	}
 }
 

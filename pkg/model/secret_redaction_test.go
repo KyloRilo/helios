@@ -231,4 +231,98 @@ func TestSecretRedaction_ConfigRevisionHidesSensitiveLiterals(t *testing.T) {
 	}
 }
 
+func TestSecretRedaction_CommonAliasesFailClosed(t *testing.T) {
+	aliases := []string{"DB_PASS", "DB_PWD", "PRIVATE_KEY", "CREDENTIALS", "AUTH"}
+	for _, key := range aliases {
+		t.Run(key, func(t *testing.T) {
+			svc := HService{
+				Name:        "app",
+				Image:       "nginx",
+				Environment: map[string]string{key: modelSecretSentinel},
+			}
+			ok, err := svc.IsValid()
+			if ok || err == nil {
+				t.Fatal("expected sensitive literal rejection")
+			}
+			assertModelNoSecret(t, err.Error(), modelSecretSentinel)
+			if !strings.Contains(err.Error(), key) {
+				t.Fatalf("error must identify sensitive key %q", key)
+			}
+
+			cluster := HCluster{Name: "prod", Services: []HService{svc}}
+			desired := NewDesiredState(cluster)
+			data, err := json.Marshal(desired)
+			if err != nil {
+				t.Fatalf("marshal desired: %v", err)
+			}
+			assertModelNoSecret(t, string(data), modelSecretSentinel)
+			if !strings.Contains(string(data), secret.Marker) {
+				t.Fatal("alias literal was not redacted from desired state")
+			}
+			assertModelNoSecret(t, ConfigRevision(cluster), modelSecretSentinel)
+		})
+	}
+}
+
+func TestSecretRedaction_CommonAliasSlicesAndNestedValues(t *testing.T) {
+	ref := "vault:secret/data/db#password"
+	cluster := HCluster{
+		Name: "prod",
+		Services: []HService{{
+			Name:  "app",
+			Image: "nginx",
+			Build: &Build{
+				Context: ".", Dockerfile: "Dockerfile",
+				Args: map[string]string{"PRIVATE_KEY": modelSecretSentinel},
+			},
+		}},
+	}
+	desired := NewDesiredState(cluster)
+	resource := desired.ResourceMap()["app"]
+	resource.Properties = map[string]any{
+		"password":    []string{modelSecretSentinel, ref},
+		"credentials": []any{modelSecretSentinel, map[string]any{"value": modelSecretSentinel}},
+		"auth":        []any{modelSecretSentinel},
+	}
+	desired.Resources[0].Properties = resource.Properties
+
+	data, err := json.Marshal(desired)
+	if err != nil {
+		t.Fatalf("marshal desired: %v", err)
+	}
+	assertModelNoSecret(t, string(data), modelSecretSentinel)
+	if !strings.Contains(string(data), ref) {
+		t.Fatal("vault reference under sensitive slice was not preserved")
+	}
+	if resource.Service.Build.Args["PRIVATE_KEY"] != secret.Marker {
+		t.Fatal("alias build arg was not redacted")
+	}
+}
+
+func TestSecretRedaction_RecordObservationKeepsLiveProviderID(t *testing.T) {
+	rs := NewResourceState(ResourceID{Cluster: "prod", Name: "db"}, "docker", "container", "rev1")
+	rs.SetSecretRedactor(secret.NewRedactor(modelSecretSentinel))
+	providerID := "provider-" + modelSecretSentinel
+
+	rs.RecordObservation(&ObservedResource{
+		Status:     ObsFound,
+		Health:     HealthHealthy,
+		ProviderID: providerID,
+		Attrs:      map[string]string{"token": modelSecretSentinel},
+		ObservedAt: testTime(),
+	})
+
+	if rs.ProviderID != providerID {
+		t.Fatalf("live provider ID was mutated: %q", rs.ProviderID)
+	}
+	data, err := json.Marshal(rs)
+	if err != nil {
+		t.Fatalf("marshal resource state: %v", err)
+	}
+	assertModelNoSecret(t, string(data), modelSecretSentinel)
+	if !strings.Contains(string(data), "provider-"+secret.Marker) {
+		t.Fatalf("serialized provider ID was not redacted: %s", data)
+	}
+}
+
 func testTime() (t time.Time) { return time.Unix(1, 0).UTC() }
