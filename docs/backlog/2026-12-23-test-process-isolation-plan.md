@@ -5,7 +5,7 @@
 **Story:** [HELIOS-313: Keep test execution listener-free and containerized](2026-12-23-test-process-isolation.md)
 **Pull request:** #155 (draft)
 **Branch:** `backlog/test-process-isolation`
-**Base ref:** `origin/master` at `0be62c671b2d35b37edd1a152e996f5426a2e9bf`
+**Base ref:** `origin/master` at `a1197d1b62ad3b6d4d3a4a8cd84897b5160db0d3`
 **Implementation branch:** create a separate branch only after owner authorization; do not implement on the backlog-proposal branch.
 
 ## Done means
@@ -16,7 +16,7 @@
 - `TestMain` and `TestHelperProcessBootstrapLock` are removed from `test/integration/bootstrap_consul_fault_test.go`.
 - Helper session renewal is preserved while the container is alive, the crash kill stops renewal, and session invalidation plus lock handoff are verified through the existing timing bounds.
 - Production metrics remain enabled by default and a real containerized leader with defaults is scraped successfully on `:2222`. The smoke test is metrics-only, inherits the entrypoint token, and verifies exact metrics network/image cleanup or a documented labelled retention policy.
-- Ordinary unit/race tests are listener-free, Docker-backed integration suites are container-only, and all evidence is recorded on the implementing issue.
+- Ordinary local unit/race tests are listener-free and require no elevation, firewall/security exception, or OS permission change on Windows, macOS, and Linux. Docker-backed integration suites are container-only; all evidence is recorded on the implementing issue.
 - `make ui`, the short-lived CLI self-exec test, and the benign core `TestMain` remain explicitly allowed.
 
 Only the backlog story and this plan are committed in the planning PR. All non-doc files listed below are future implementation files and must not be modified until the owner authorizes implementation.
@@ -25,13 +25,13 @@ Only the backlog story and this plan are committed in the planning PR. All non-d
 
 ### Verified current state
 
-- `pkg/service/leader/leader.go:996-1107` defines `NewLeader`. Normal non-stub behavior is selected by `normalLeader := !args.Stub && args.Conf != nil && args.Conf.ManifestPath == ""` at line 1016. The normal path reaches `actor.NewActorSysController` at lines 1092-1099; bootstrap production path calls it again at line 1304.
+- `pkg/service/leader/leader.go:1022-1133` defines `NewLeader`. Normal non-stub behavior is selected by `normalLeader := !args.Stub && args.Conf != nil && args.Conf.ManifestPath == ""` at line 1042. The normal path reaches `actor.NewActorSysController` at lines 1118-1125; bootstrap production path calls it again at line 1337.
 - `pkg/controller/actor/actor.go:121-145` defines `NewActorSysController`. Lines 130-133 default `MetricsPort` to 2222, and line 140 calls `initOtel`.
 - `pkg/controller/actor/otel.go:34-80` defines `initOtel`. Lines 71-80 create the Prometheus handler and run `http.ListenAndServe(fmt.Sprintf(":%d", port), mux)` in a goroutine; the error is discarded.
 - `pkg/service/leader/review_regression_test.go:95-107`, `TestNormalLeaderInitializesRegistryStoresAndReadiness`, is non-stub with empty `Conf.ManifestPath` and reaches the listener.
 - `pkg/service/leader/operation_history_test.go:25-41`, `newDurableHistoryLeader`, is the second non-stub normal-leader leak. Supplied stores avoid real Consul state but do not return before actor construction.
 - Inert stub sites are `pkg/service/leader/leader_test.go:22-27` (`stubLeader`), `leader_test.go:121-125`, `leader_test.go:135`, `leader_test.go:305-311`, `pkg/service/leader/hydration_test.go:97-106`, and `pkg/service/leader/plan_apply_test.go:77-83`. All set `Stub: true`; they must not be mislabeled as non-stub.
-- Production construction paths are `pkg/service/leader/leader.go:1092` and `:1304`, `pkg/controller/actor/actor.go:140`, `cmd/leader/leader.go:124`, and `cmd/worker/worker.go:48`. The audit table covers every test-file construction under `pkg/service/leader`; it does not claim there are no production callers.
+- Production construction paths are `pkg/service/leader/leader.go:1118` and `:1337`, `pkg/controller/actor/actor.go:140`, `cmd/leader/leader.go:124`, and `cmd/worker/worker.go:48`. The audit table covers every test-file construction under `pkg/service/leader`; it does not claim there are no production callers.
 - `internal/testutil/consul/helper.go:20-24` defines the `HelperProcess{Cluster, Session, PID}` handshake; `RunHelperProcess` at lines 26-45 acquires the lock and blocks; `StartHelperProcess` at lines 47-81 returns `*exec.Cmd`, re-executes `os.Args[0]`, and exposes `cmd.Process.Kill`/`Wait` semantics.
 - `test/integration/bootstrap_consul_fault_test.go:22-27` currently makes `TestMain` dispatch the helper whenever `HELIOS_CONSUL_HELPER=1`, regardless of `-run`. `TestHelperProcessBootstrapLock` is at lines 29-34. Both must be removed; no helper branch may remain.
 - `TestBootstrapConsulCrashExpiryAndLockDelayRecovery` is at lines 376-419 and `TestBootstrapConsulWaiterRecoversAfterExpiry` at lines 496-520. They must keep their timing assertions: session gone within 45 seconds, lock delay with 250ms tolerance, replacement within 45 seconds, waiter recovery within 45 seconds.
@@ -50,9 +50,9 @@ Only the backlog story and this plan are committed in the planning PR. All non-d
 
 ### Non-negotiables
 
-- No host listener in ordinary unit/race tests and no host fallback for Docker-dependent helpers.
+- No host listener, elevation, firewall/security exception, or OS permission change in ordinary local unit/race tests on Windows, macOS, or Linux. No host fallback for Docker-dependent helpers.
 - No test may receive `*exec.Cmd` or `*os.Process` for the Consul helper, and no helper container may use host-mapped `TestCluster.Addrs`.
-- Pre-fix reproductions run only in disposable CI/container jobs; local unit/race commands are post-fix only.
+- Pre-fix reproductions run only in disposable CI/container jobs; local unit/race commands are post-fix only and require no OS permission changes on Windows, macOS, or Linux.
 - Do not remove or reclassify the allowed short-lived CLI self-exec or benign core `TestMain`.
 - Preserve HELIOS-222/HELIOS-231 ownership of reconciliation and Docker lifecycle product behavior.
 - Preserve the `make ui` host-side interactive TUI exception.
@@ -216,7 +216,7 @@ The helper command validates `HelperAddrEnv` and `HelperClusterEnv`; `HelperGate
 | Modify | `.github/workflows/docker-integration.yml`, `Makefile` | Ensure helper image build/run and production metrics scrape run in Docker-enabled Ubuntu jobs; retain unit/race package parity. |
 | Modify/Create | containerized leader metrics smoke test under `test/integration/...` | Start leader container with production defaults and scrape `:2222`; no host leader daemon. |
 | Modify | `cmd/cli/main_test.go`, `pkg/service/core/core_test.go` | No functional change expected; document/allow existing short-lived self-exec and benign TestMain, adjust only if references need clarity. |
-| Modify | docs/backlog and issue evidence | Record red/green output, audit, commands, CI/artifacts, firewall evidence, cleanup results. |
+| Modify | docs/backlog and issue evidence | Record red/green output, audit, commands, CI/artifacts, listener/permission observations, cleanup results. |
 
 ## Container helper design details
 
@@ -298,7 +298,7 @@ Each step is intended to be one reviewable PR-sized increment within the single 
 - **Owner:** implementing worker
 - **Done means:** disposable CI/container evidence shows both non-stub sites start a listener; audit classifies all test/production call sites and fails future non-stub additions without the seam.
 - **Depends on:** none
-- **Branch/base:** implementation branch from `origin/master` `0be62c671b2d35b37edd1a152e996f5426a2e9bf`
+- **Branch/base:** implementation branch from `origin/master` `a1197d1b62ad3b6d4d3a4a8cd84897b5160db0d3`
 - **Default model / strongest model:** current model / strongest available reasoning model for concurrency and test-isolation edge cases
 - **Context brief:** `NewLeader` normal path, `newDurableHistoryLeader`, all stub sites, `initOtel`; pre-fix host runs are prohibited.
 - **Tasks:** add package-local construction audit test; add listener observer harness; capture red output for both non-stub sites; classify stubs as inert; include production caller inventory.
@@ -375,7 +375,7 @@ Do not reuse the local-dev fixture implicitly, and do not bypass the production 
 - **Leader config:** write a test-specific minimal HCL file and mount it read-only at `/helios/config/metrics.hcl`. Required values are `name = "metrics-leader"`, `cluster_name = "metrics-smoke"`, `host = "metrics-leader"`, `port = 6331`, `node_id = "1"`, `raft_dir = "/tmp/helios-raft/1"`, `raft_bind = "metrics-leader:6330"`, and `raft_peers = {}`; leave `manifest_path`, `vault_addr`, and `otlp_endpoint` empty so normal mode does not invoke the bootstrap manifest or external Vault/OTLP.
 - **Leader environment/entrypoint:** run the unmodified production entrypoint/image with `CONSUL_RETRY_JOIN=consul-server-1` (non-empty so the entrypoint starts the local agent and waits for `consul members`), `CONSUL_NODE_NAME=metrics-leader`, and `VAULT_ADDR` unset/empty so the entrypoint's Vault wait/curl block is skipped. The entrypoint writes the ACL config with the management token and at `bin/docker/leader-entrypoint.sh:44` exports `CONSUL_HTTP_TOKEN="$CONSUL_MGMT_TOKEN"` (with `CONSUL_HTTP_ADDR=127.0.0.1:8500` at line 43) immediately before `exec ./leader`. The leader inherits that token; the test must not set or override `CONSUL_HTTP_TOKEN` and must not require a separate leader token env, and token values must be redacted from logs/artifacts. Leave `HELIOS_BOOTSTRAP` unset and pass `--config /helios/config/metrics.hcl`. Start the leader on the network with hostname/alias `metrics-leader`, no host-published ports, and no test telemetry override. The container is long-lived because `cmd/leader` blocks after `SpinUp`; the test does not start or stop a host leader.
 - **Bootstrap/Raft dependency (not a readiness gate):** the single Consul server plus the leader's local agent is the minimal dependency, but the smoke test does not require full bootstrap/hydration success. Normal leader startup calls `WaitAndOrganize`, which inspects the `metrics-smoke` bootstrap lock, treats a missing lock as free, and may bootstrap a singleton Raft from `raft_peers = {}`; metrics may serve while that work is still progressing or degraded. Do not claim singleton Raft bootstraps successfully as a gate, do not require `leader.Ready()`, successful `Hydrate`, complete Raft leadership, or seeded desired/resource/leader-config state. If implementation discovers another dependency, document the exact extra container/config/readiness gate instead of assuming local-dev; setup failures are `ENV_SETUP_FAILURE`.
-- **Scraping:** run a temporary `curlimages/curl` (or equivalent) container on `helios-metrics-<runID>` and poll `http://metrics-leader:2222/` with a bounded timeout after the Consul/local-agent/leader containers are up. Do not gate on `leader.Ready()`, `Hydrate`, or Raft leadership. Do not publish the leader metrics port to the host unless the implementation deliberately chooses and documents that alternative. Assert HTTP 200 and a non-empty Prometheus body containing `target_info` with the production OTel service identity for `metrics-leader` (or the equivalent production resource label); record the exact matched family/label in evidence. If a Helios operation/reconcile/retention metric is emitted during startup, assert at least one such family as an additional check without requiring a specific counter value. Metrics may serve while hydration/Raft progress is occurring or remains degraded.
+- **Scraping:** run a temporary `curlimages/curl` (or equivalent) container on `helios-metrics-<runID>` and poll `http://metrics-leader:2222/` with a bounded timeout after the Consul/local-agent/leader containers are up. Do not gate on `leader.Ready()`, `Hydrate`, or Raft leadership. Do not publish the leader metrics port to the host; all scrape traffic stays on the container network. Assert HTTP 200 and a non-empty Prometheus body containing `target_info` with the production OTel service identity for `metrics-leader` (or the equivalent production resource label); record the exact matched family/label in evidence. If a Helios operation/reconcile/retention metric is emitted during startup, assert at least one such family as an additional check without requiring a specific counter value. Metrics may serve while hydration/Raft progress is occurring or remains degraded.
 - **Readiness/failure:** readiness for this metrics-only test means containers/processes up plus successful scrape. Distinguish dependency setup (image build/pull, network, Consul server/local-agent startup, leader container start, scrape connection) from product failure (missing listener, empty metrics, wrong/missing metric identity). Setup failures are `ENV_SETUP_FAILURE` with leader/Consul/curl logs; a connected HTTP response missing expected metrics is `PRODUCT_FAILURE`. A live leader that remains unhydrated/not ready is not itself a product failure for this test.
 - **Cleanup:** capture logs, remove the exact curl, leader, and Consul container IDs, remove the exact `helios-metrics-<runID>` network ID/name, and verify it is gone. Record the exact `helios-leader-metrics:<runID>` image ID and either remove it exactly or verify the documented labelled retention/cache policy (label, prune timing). Record and verify retention/removal for the base Consul image and curl image as well. Verify no run-labelled containers, networks, or images remain for the run; do not rely on broad name sweeps or ambient removal. No host leader, helper, or long-lived daemon is used.
 
@@ -387,18 +387,18 @@ Do not reuse the local-dev fixture implicitly, and do not bypass the production 
 - **Branch/base:** same implementation branch
 - **Default model / strongest model:** current / strongest for CI diagnostics
 - **Context brief:** `Makefile`, `.github/workflows/ci.yml`, `.github/workflows/docker-integration.yml`, issue evidence requirements.
-- **Tasks:** wire helper build/run and metrics smoke into Docker-enabled Ubuntu jobs; keep unit/race package set `./pkg/... ./cmd/...`; retain logs/artifacts; document commands and environment; collect post-fix Windows firewall evidence only as allowed.
-- **Commands/environment:** parser commands in WSL for docs; ordinary tests post-fix in CI; Docker integration in workflow; no owner-host leaky reproduction.
-- **Exit criteria:** all matrix rows pass or have an explicit owner-approved deferral; implementation issue has red/green/cleanup evidence; exact-head independent review requested.
+- **Tasks:** wire helper build/run and metrics smoke into Docker-enabled jobs; keep unit/race package set `./pkg/... ./cmd/...`; retain logs/artifacts; document commands and environment; record cross-platform listener/permission evidence.
+- **Commands/environment:** parser commands in WSL for docs; ordinary tests post-fix in CI and on Windows, macOS, and Linux without permission changes; Docker integration in a Docker-enabled CI/container-only job; no leaky pre-fix reproduction on a local development host of any OS.
+- **Exit criteria:** all matrix rows pass or have an explicit owner-approved deferral; implementation issue has red/green/cleanup evidence; exact-head independent code review requested for the implementation PR, not the backlog PR.
 
 ## CI/CD plan
 
-- Ordinary unit/race: post-fix only, with `go test ./pkg/... ./cmd/...` and `go test -race ./pkg/... ./cmd/...`, preserving Makefile/ci.yml package parity. Integration compile remains `go test -run '^$' ./test/integration/...`.
-- Docker-enabled Ubuntu: scheduled/manual `consul-integration` job in `.github/workflows/docker-integration.yml` builds the helper image from current source, runs both named helper tests, and runs the containerized leader metrics smoke test. Artifacts include image ID/digest, helper container ID/logs, network/labels, cleanup checks, and scrape output.
-- Red/pre-fix evidence: disposable CI/container job only. Do not run the current leaky leader tests or helper re-exec on the owner Windows host.
-- Windows: post-fix ordinary leader test only for firewall before/after evidence. Any Windows red reproduction requires a disposable Windows CI/container environment with explicit owner approval. Helper tests never run host-direct on Windows.
+- Ordinary local unit/race: post-fix only, with `go test ./pkg/... ./cmd/...` and `go test -race ./pkg/... ./cmd/...`, preserving Makefile/ci.yml package parity. Integration compile remains `go test -run '^$' ./test/integration/...`. Required evidence is no host listener, elevation, firewall/security exception, or OS permission change on Windows, macOS, and Linux.
+- Docker-enabled CI: scheduled/manual `consul-integration` job in `.github/workflows/docker-integration.yml` (currently Ubuntu) builds the helper image from current source, runs both named helper tests, and runs the containerized leader metrics smoke test. The same Docker-enabled verification must be runnable from a container-only harness on any supported host OS. Artifacts include image ID/digest, helper container ID/logs, network/labels, cleanup checks, and scrape output.
+- Red/pre-fix evidence: disposable CI/container job only on any host OS. Do not run the current leaky leader tests or helper re-exec on a local development host.
+- Optional OS-specific observations: post-fix only, non-gating, and supplementary to the cross-platform listener/permission gate. They may use host firewall/security-control inspection on Windows, macOS, or Linux, but never replace required listener/permission evidence and never run the leaky pre-fix tests locally.
 - Artifacts: retain command output, image/build identity, helper identity, readiness/kill timing, logs, production scrape, and exact cleanup evidence on the implementing issue. Distinguish checks actually run from checks deferred.
-- PR review: independent `helios-review` at the exact final head with GitHub PR comments after coordinator validation; internal review is not a substitute.
+- PR review: the implementation code PR requires independent `helios-review` at the exact final head after coordinator validation. This backlog/planning PR is not routed to the reviewer; planner validation covers these artifacts.
 
 ## Verification Matrix
 
@@ -419,9 +419,9 @@ Do not reuse the local-dev fixture implicitly, and do not bypass the production 
 | No host fallback | Docker unavailable test or guarded path | Docker-enabled CI with negative path | `ENV_SETUP_FAILURE`; no host helper process; no `os.Args[0]` helper invocation. |
 | Exact cleanup | Inspect exact helper ID, labels, network; run-label empty check | Docker-enabled CI | Exact ID gone, no run-labelled helper/network resources, no broad/ambient removal; cleanup failures fail with logs. |
 | Production metrics preserved | `TestContainerizedLeaderServesMetricsWithProductionDefaults` scrape | Docker-enabled CI only | Real leader starts with defaults, listens on container `:2222`, scrape succeeds; no host leader daemon. |
-| Unit/race CI parity | `go test ./pkg/... ./cmd/...`; `go test -race ./pkg/... ./cmd/...` | Post-fix ordinary CI | Both pass listener-free; not used as pre-fix reproduction. |
-| Docker integration CI | `make integration`; `make consul-integration` | Docker-enabled Ubuntu | Both suites pass; helper cleanup evidence retained. |
-| Windows firewall safety | Post-fix targeted ordinary leader test; firewall before/after | Owner Windows host, post-fix only | No new `leader.test.exe` rules; `:2222` not bound; helper env not used; red reproduction only in approved disposable Windows CI/container. |
+| Unit/race CI parity | `go test ./pkg/... ./cmd/...`; `go test -race ./pkg/... ./cmd/...` | Post-fix ordinary local hosts and CI | Both pass listener-free on every supported OS with no elevation, firewall/security exception, or permission change; not used as pre-fix reproduction. |
+| Docker integration CI | `make integration`; `make consul-integration` | Docker-enabled CI or container-only harness | Both suites pass; helper cleanup evidence retained; real networking never uses a host leader/helper. |
+| Optional OS security observations | Host firewall/security-control inspection, post-fix only | Windows, macOS, or Linux; non-gating | Supplementary only; no new rules/exceptions/prompts/elevation/permission changes and no `:2222` bind; cannot replace the cross-platform listener/permission gate. |
 | Allowed self-exec/TestMain preserved | Review/diff check and existing tests | Ordinary CI | `TestCLIExitsNonZeroOnProviderInitializationFailure` and benign core TestMain unchanged/allowed. |
 
 ## Final Artifact Validation
@@ -430,7 +430,7 @@ Do not reuse the local-dev fixture implicitly, and do not bypass the production 
 - WSL: `python3 scripts/backlog/sync_issues.py --list` must emit the same story metadata and must not parse this plan's headings as story headings.
 - `git diff --check` must pass and both docs must end with a newline.
 - PR checks must pass: build, integration-compile, unit, race, and PR milestone sync.
-- Coordinator validates both artifacts at the exact head before requesting independent `helios-review`. The review must be at that exact head and findings must be GitHub PR comments; internal review alone is insufficient.
+- Planner validates both artifacts at the exact head with parser/list, source, and CI checks. This backlog PR is not routed to `helios-review`; independent reviewer time is reserved for implementation code PRs.
 - No implementation is started until the owner separately authorizes it.
 
 ## Risk Register
@@ -447,6 +447,7 @@ Do not reuse the local-dev fixture implicitly, and do not bypass the production 
 | Image build reliability/drift | Pin/build from current source, record target/context/image ID/digest, cache by source hash if needed, fail with build logs. |
 | New non-stub test reintroduces listener | Enforce package-local AST/static audit and require telemetry/no-op override for every non-stub construction. |
 | Plan scope expands into HELIOS-222/231 product fixes | Keep only isolation harness/seam; route demonstrated product defects to the owning issue. |
+| OS-specific security controls are mistaken for the root cause | Treat host listener/process execution as the defect; require cross-platform listener/permission checks, keep OS-specific observations optional/non-gating, and require containerized real networking. |
 
 ## Rollout / Rollback
 
@@ -467,7 +468,7 @@ Only implementation-time details remain open:
 - Exact helper command filename if `cmd/consul-test-helper` is adjusted consistently, and exact Dockerfile/target path.
 - Whether helper image cleanup removes each per-run image or uses an explicitly labelled cache/retention policy.
 - The exact in-network Consul address if another alias/address is preferred over `http://consul-server-1:8500`.
-- Final names of new tests and whether the production smoke test uses container networking or a Docker-published endpoint.
+- Final names of new tests. The production smoke test always scrapes over an isolated container network with no host-published ports, host leader, or host helper.
 
 No owner-blocking scope decision is assumed.
 
@@ -479,11 +480,11 @@ No owner-blocking scope decision is assumed.
 - **Reorder:** Reorder only when dependencies remain valid; Docker-dependent helper work must not move ahead of the no-listener seam that keeps ordinary CI safe.
 - **Abandon:** Stop and return to backlog review when an Abort Plan condition is met, or when repeated red/green cycles show the design cannot satisfy the owner rule without host fallback.
 
-Any mutation must update this plan and the story if scope or verification changes, then rerun parser validation and exact-head review.
+Any mutation must update this plan and the story if scope or verification changes, then rerun parser and planner validation.
 
 ## Review Gate
 
-The coordinator validates the story and this plan at the exact pushed head before requesting independent `helios-review`. Review findings must be posted as GitHub PR comments on PR #155 at that exact head; internal review is not a substitute. The implementation PR likewise requires exact-head independent review and all CI/parser gates before merge consideration. This planning PR remains draft and does not implement code.
+Planner/sol validate the story and this plan at the exact pushed head with parser/list, source checks, and CI. This backlog/planning PR is not routed to `helios-review`; its artifacts are validated by the planner workflow. The implementation code PR alone requires exact-head independent review and all CI/parser gates before merge consideration. This planning PR remains draft and does not implement code.
 
 ## Self-Review
 
@@ -495,14 +496,14 @@ Assumptions and evidence that would change the plan:
 - Existing 45-second/250ms lock timing assertions are valid. If real-Consul evidence shows a product defect, route it to HELIOS-222/231/298 instead of weakening the assertion.
 - A dedicated helper command can share `RunHelperProcess` semantics without importing test-only packages into production binaries. If package boundaries prevent reuse, extract the lock/session logic into an internal package while keeping the same behavior and documenting the new path.
 
-Self-check: the plan covers both acceptance parts, preserves allowed self-exec and `make ui`, avoids owner-host pre-fix commands, names future files without editing them, and leaves only implementation-time choices open.
+Self-check: the plan covers both acceptance parts, preserves allowed self-exec and `make ui`, avoids leaky pre-fix commands on a local development host of any OS, names future files without editing them, and leaves only implementation-time choices open. Cross-platform listener/permission evidence on Windows, macOS, and Linux is the required local gate; OS-specific observations are optional and non-gating.
 
 ## Agent Handoff Contract
 
 The implementing agent receives this plan and the story at an authorized base commit, then:
 
 1. Re-reads the story and this plan, checks that `origin/master` has not invalidated referenced symbols, and updates the plan through the Plan Mutation Protocol if needed.
-2. Starts with Step 1 red evidence in a disposable CI/container job; never runs leaky pre-fix code on the owner Windows host.
+2. Starts with Step 1 red evidence in a disposable CI/container job; never runs leaky pre-fix code on a local development host of any OS.
 3. Implements one step at a time, records exact commands/environments/results, and keeps production defaults and allowed self-exec/TestMain behavior intact.
 4. Stops immediately on any Abort Plan condition or owner-blocking scope decision, reports the blocker through Orca, and does not substitute host fallback.
 5. Requests independent `helios-review` only after coordinator validation of the exact implementation head, addresses GitHub review comments, and leaves merge/approval to the owner.
