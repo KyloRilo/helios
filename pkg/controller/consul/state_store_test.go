@@ -1,6 +1,7 @@
 package consul
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -223,6 +224,10 @@ func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnRes
 			ok = existing != nil && existing.ModifyIndex == op.Index
 		case api.KVCheckNotExists:
 			ok = existing == nil
+		case api.KVCheckSession:
+			ok = existing != nil && existing.Session == op.Session
+		case api.KVSet:
+			ok = true
 		case api.KVDelete, api.KVDeleteCAS:
 			ok = op.Verb == api.KVDelete || (existing != nil && existing.ModifyIndex == op.Index)
 		case api.KVDeleteTree:
@@ -236,7 +241,7 @@ func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnRes
 
 	for _, op := range ops {
 		switch op.Verb {
-		case api.KVCAS:
+		case api.KVCAS, api.KVSet:
 			f.putLocked(&api.KVPair{Key: op.Key, Value: op.Value, Flags: op.Flags})
 			resp.Results = append(resp.Results, cloneKVPair(f.data[op.Key]))
 		case api.KVCheckIndex, api.KVCheckNotExists:
@@ -268,6 +273,289 @@ func (f *fakeKV) setRaw(key string, value []byte) {
 
 func testStateStore(kv kvStore) *StateStore {
 	return &StateStore{kv: kv}
+}
+
+func newFencedTestStateStore(t *testing.T) (*StateStore, *fakeKV) {
+	t.Helper()
+	fake := newFakeKV()
+	fake.mu.Lock()
+	fake.data["helios/bootstrap/prod/lock"] = &api.KVPair{
+		Key:         "helios/bootstrap/prod/lock",
+		Value:       []byte("owner"),
+		Session:     "session-a",
+		CreateIndex: 1,
+		ModifyIndex: 1,
+	}
+	fake.index = 1
+	fake.mu.Unlock()
+	store := testStateStore(fake).withFence(&stateWriteFence{
+		lockKey: "helios/bootstrap/prod/lock",
+		session: "session-a",
+	})
+	return store, fake
+}
+
+func requireFencedMutation(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrBootstrapLockLost) {
+		t.Fatalf("error = %v, want ErrBootstrapLockLost", err)
+	}
+}
+
+func assertFencedTxnHasSessionCheck(t *testing.T, ops api.KVTxnOps) {
+	t.Helper()
+	if len(ops) == 0 || ops[0].Verb != api.KVCheckSession {
+		t.Fatalf("first txn op = %#v, want session check", ops)
+	}
+	if ops[0].Key != "helios/bootstrap/prod/lock" || ops[0].Session != "session-a" {
+		t.Fatalf("session check = %#v", ops[0])
+	}
+}
+
+func TestStateStoreFencedWritesCheckSession(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(*StateStore) error
+	}{
+		{"cluster metadata", func(s *StateStore) error {
+			return s.SaveClusterMetaContext(context.Background(), &ClusterMeta{Cluster: "prod", Network: "changed"})
+		}},
+		{"node state", func(s *StateStore) error {
+			return s.SaveNodeStateContext(context.Background(), "prod", &NodeState{Name: "n1", Status: "UP"})
+		}},
+		{"desired current", func(s *StateStore) error {
+			return s.SaveDesiredState("prod", []byte(`{"revision":"rev2"}`))
+		}},
+		{"desired fallback", func(s *StateStore) error {
+			return s.SaveDesiredState("prod", []byte(`{"cluster_name":"prod"}`))
+		}},
+		{"desired revision", func(s *StateStore) error {
+			return s.SaveDesiredRevision("prod", "rev2", []byte(`{"revision":"rev2"}`))
+		}},
+		{"delete desired", func(s *StateStore) error {
+			return s.DeleteDesiredState("prod")
+		}},
+		{"delete desired revision", func(s *StateStore) error {
+			return s.DeleteDesiredRevision("prod", "rev2")
+		}},
+		{"resource state", func(s *StateStore) error {
+			return s.SaveResourceState("prod", []byte(`{"resources":[]}`))
+		}},
+		{"single resource", func(s *StateStore) error {
+			return s.SaveSingleResource("prod", "web", []byte(`{"id":"web"}`))
+		}},
+		{"delete resource state", func(s *StateStore) error {
+			return s.DeleteResourceState("prod")
+		}},
+		{"delete cluster", func(s *StateStore) error {
+			return s.DeleteCluster("prod")
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store, fake := newFencedTestStateStore(t)
+			var txnOps []api.KVTxnOps
+			fake.beforeTxn = func(ops api.KVTxnOps) {
+				txnOps = append(txnOps, append(api.KVTxnOps(nil), ops...))
+			}
+			if err := tc.run(store); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			if len(txnOps) == 0 {
+				t.Fatal("write did not use a transaction")
+			}
+			for _, ops := range txnOps {
+				assertFencedTxnHasSessionCheck(t, ops)
+			}
+		})
+	}
+}
+
+func TestStateStoreFencedWritesFailWhenSessionLost(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(*StateStore) error
+	}{
+		{"cluster metadata", func(s *StateStore) error {
+			return s.SaveClusterMetaContext(context.Background(), &ClusterMeta{Cluster: "prod", Network: "changed"})
+		}},
+		{"node state", func(s *StateStore) error {
+			return s.SaveNodeStateContext(context.Background(), "prod", &NodeState{Name: "n1", Status: "UP"})
+		}},
+		{"desired current", func(s *StateStore) error {
+			return s.SaveDesiredState("prod", []byte(`{"revision":"rev3"}`))
+		}},
+		{"desired fallback", func(s *StateStore) error {
+			return s.SaveDesiredState("prod", []byte(`{"cluster_name":"prod"}`))
+		}},
+		{"desired revision", func(s *StateStore) error {
+			return s.SaveDesiredRevision("prod", "rev3", []byte(`{"revision":"rev3"}`))
+		}},
+		{"delete desired", func(s *StateStore) error {
+			return s.DeleteDesiredState("prod")
+		}},
+		{"delete desired revision", func(s *StateStore) error {
+			return s.DeleteDesiredRevision("prod", "rev4")
+		}},
+		{"resource state", func(s *StateStore) error {
+			return s.SaveResourceState("prod", []byte(`{"resources":[]}`))
+		}},
+		{"single resource", func(s *StateStore) error {
+			return s.SaveSingleResource("prod", "web", []byte(`{"id":"web"}`))
+		}},
+		{"delete resource state", func(s *StateStore) error {
+			return s.DeleteResourceState("prod")
+		}},
+		{"delete node", func(s *StateStore) error {
+			return s.DeleteNodeState("prod", "n1")
+		}},
+		{"delete cluster", func(s *StateStore) error {
+			return s.DeleteCluster("prod")
+		}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store, fake := newFencedTestStateStore(t)
+			baseline := []byte(`{"baseline":true}`)
+			fake.setRaw("helios/clusters/prod/state", baseline)
+			fake.setRaw("helios/clusters/prod/nodes/n1", baseline)
+			fake.setRaw("helios/clusters/prod/desired/current", baseline)
+			fake.setRaw("helios/clusters/prod/desired/revisions/rev4", baseline)
+			fake.setRaw("helios/clusters/prod/resources/state", baseline)
+			fake.setRaw("helios/clusters/prod/resources/items/web", baseline)
+			fake.data["helios/bootstrap/prod/lock"].Session = "replacement-session"
+
+			before := make(map[string]uint64)
+			for key, pair := range fake.data {
+				before[key] = pair.ModifyIndex
+			}
+
+			requireFencedMutation(t, tc.run(store))
+
+			for key, pair := range fake.data {
+				if before[key] != pair.ModifyIndex {
+					t.Fatalf("key %s changed despite lost session", key)
+				}
+			}
+		})
+	}
+}
+
+func TestStateStoreFencedDesiredSnapshotPreservesImmutability(t *testing.T) {
+	store, _ := newFencedTestStateStore(t)
+	rev1 := []byte(`{"cluster_name":"prod","revision":"rev1"}`)
+	rev2 := []byte(`{"cluster_name":"prod","revision":"rev2"}`)
+	rev1Changed := []byte(`{"cluster_name":"prod","revision":"rev1","changed":true}`)
+
+	if err := store.SaveDesiredSnapshot("prod", "rev1", rev1); err != nil {
+		t.Fatalf("save rev1: %v", err)
+	}
+	if err := store.SaveDesiredSnapshot("prod", "rev2", rev2); err != nil {
+		t.Fatalf("save rev2: %v", err)
+	}
+	if err := store.SaveDesiredSnapshot("prod", "rev1", rev1Changed); err == nil {
+		t.Fatal("expected immutable revision conflict")
+	}
+	current, err := store.LoadDesiredState("prod")
+	if err != nil {
+		t.Fatalf("load current: %v", err)
+	}
+	if string(current) != string(rev2) {
+		t.Fatalf("current = %s, want rev2", current)
+	}
+}
+
+func TestStateStoreFencedResourceCASRetries(t *testing.T) {
+	store, fake := newFencedTestStateStore(t)
+	if err := store.SaveSingleResource("prod", "web", []byte(`{"writer":"first"}`)); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	injected := false
+	fake.beforeTxn = func(ops api.KVTxnOps) {
+		if injected {
+			return
+		}
+		injected = true
+		fake.setRaw(singleResourceKey("prod", "web"), []byte(`{"writer":"other"}`))
+	}
+	if err := store.SaveSingleResource("prod", "web", []byte(`{"writer":"updated"}`)); err != nil {
+		t.Fatalf("update after conflict: %v", err)
+	}
+	got, err := store.LoadSingleResource("prod", "web")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if string(got) != `{"writer":"updated"}` {
+		t.Fatalf("value = %s", got)
+	}
+}
+
+func TestStateStoreFencedPruneChecksSession(t *testing.T) {
+	store, fake := newFencedTestStateStore(t)
+	for _, rev := range []string{"rev1", "rev2", "rev3"} {
+		data := []byte(fmt.Sprintf(`{"cluster_name":"prod","revision":%q}`, rev))
+		if err := store.SaveDesiredSnapshot("prod", rev, data); err != nil {
+			t.Fatalf("save %s: %v", rev, err)
+		}
+	}
+
+	var txnOps []api.KVTxnOps
+	fake.beforeTxn = func(ops api.KVTxnOps) {
+		txnOps = append(txnOps, append(api.KVTxnOps(nil), ops...))
+	}
+	deleted, err := store.PruneDesiredRevisions("prod", 2)
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+	if len(txnOps) == 0 {
+		t.Fatal("prune did not use a transaction")
+	}
+	for _, ops := range txnOps {
+		assertFencedTxnHasSessionCheck(t, ops)
+	}
+}
+
+func TestStateStoreFencedPruneStopsWhenSessionLost(t *testing.T) {
+	store, fake := newFencedTestStateStore(t)
+	for _, rev := range []string{"rev1", "rev2", "rev3"} {
+		data := []byte(fmt.Sprintf(`{"cluster_name":"prod","revision":%q}`, rev))
+		if err := store.SaveDesiredSnapshot("prod", rev, data); err != nil {
+			t.Fatalf("save %s: %v", rev, err)
+		}
+	}
+	fake.data["helios/bootstrap/prod/lock"].Session = "replacement-session"
+	before := make(map[string]uint64)
+	for key, pair := range fake.data {
+		before[key] = pair.ModifyIndex
+	}
+
+	if _, err := store.PruneDesiredRevisions("prod", 2); !errors.Is(err, ErrBootstrapLockLost) {
+		t.Fatalf("error = %v, want ErrBootstrapLockLost", err)
+	}
+	for key, pair := range fake.data {
+		if before[key] != pair.ModifyIndex {
+			t.Fatalf("key %s changed despite lost session", key)
+		}
+	}
+}
+
+func TestStateStoreFencedCancelledContextStopsMutation(t *testing.T) {
+	store, fake := newFencedTestStateStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := store.SaveClusterMetaContext(ctx, &ClusterMeta{Cluster: "prod"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if len(fake.data) != 1 {
+		t.Fatalf("mutation occurred with cancelled context: %d keys", len(fake.data))
+	}
 }
 
 func TestStateStoreLeaderConfigRoundTripAndNotFound(t *testing.T) {

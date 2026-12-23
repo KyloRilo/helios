@@ -3,7 +3,9 @@ package consul
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -365,6 +367,82 @@ func TestBootstrapLeaseLostFromSessionRenewal(t *testing.T) {
 	case <-lease.Lost():
 	case <-time.After(time.Second):
 		t.Fatal("session renewal loss did not propagate to lease")
+	}
+}
+
+func TestMaintainSessionRenewsBeforeTTLAndRecovers(t *testing.T) {
+	done := make(chan struct{})
+	var calls atomic.Int32
+	start := time.Now()
+	err := maintainSession(40*time.Millisecond, done, func(context.Context) error {
+		if calls.Add(1) == 3 {
+			close(done)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("maintainSession: %v", err)
+	}
+	if calls.Load() < 2 {
+		t.Fatalf("renew calls = %d, want >=2", calls.Load())
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("maintainSession did not stop promptly: %s", elapsed)
+	}
+}
+
+func TestMaintainSessionMarksLossAfterTTLWithoutSuccessfulRenewal(t *testing.T) {
+	done := make(chan struct{})
+	defer close(done)
+	start := time.Now()
+	err := maintainSession(40*time.Millisecond, done, func(context.Context) error {
+		return errors.New("consul unavailable")
+	})
+	if err == nil || !strings.Contains(err.Error(), "consul unavailable") {
+		t.Fatalf("error = %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond || elapsed >= 3*time.Second {
+		t.Fatalf("loss detection elapsed = %s", elapsed)
+	}
+}
+
+func TestTransientConsulError(t *testing.T) {
+	cases := []struct {
+		err  error
+		want bool
+	}{
+		{api.StatusError{Code: 503, Body: "no leader"}, true},
+		{api.StatusError{Code: 403, Body: "denied"}, false},
+		{errors.New("Unexpected response code: 503"), true},
+		{errors.New("Unexpected response code: 500"), true},
+		{errors.New("Unexpected response code: 502"), true},
+		{errors.New("Unexpected response code: 403"), false},
+		{errors.New("permission denied"), false},
+		{context.Canceled, false},
+	}
+	for _, tc := range cases {
+		if got := transientConsulError(tc.err); got != tc.want {
+			t.Fatalf("transientConsulError(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestAcquireBootstrapLockUsesSessionContext(t *testing.T) {
+	manager := newBootstrapTestManager(&fakeBootstrapKV{}, nil)
+	manager.newSession = func(string) (bootstrapSession, error) {
+		t.Fatal("legacy newSession should not be used")
+		return nil, nil
+	}
+	manager.newSessionCtx = func(ctx context.Context, _ string) (bootstrapSession, error) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, context.Canceled
+	}
+	manager.sleep = func(context.Context, time.Duration) error { return nil }
+	_, err := manager.acquire(context.Background(), "prod", "owner-a")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
 	}
 }
 

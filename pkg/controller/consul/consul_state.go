@@ -54,6 +54,19 @@ func (c *ConsulController) StateStoreForBootstrapLease(cluster string, lease *Bo
 	return newConsulStateStoreWithFence(c.client, cluster, session), nil
 }
 
+// StateStoreForBootstrapSession returns a store fenced to an existing
+// bootstrap lock session. Writes still fail unless the lock key is currently
+// held by that exact session.
+func (c *ConsulController) StateStoreForBootstrapSession(cluster, session string) (*ConsulStateStore, error) {
+	if c == nil || c.client == nil {
+		return nil, fmt.Errorf("consul client is not initialized")
+	}
+	if session == "" {
+		return nil, fmt.Errorf("bootstrap lock session is required for fenced state writes")
+	}
+	return newConsulStateStoreWithFence(c.client, cluster, session), nil
+}
+
 func (c *ConsulStateStore) Save(state *model.ClusterState) error {
 	return c.saveContext(context.Background(), state)
 }
