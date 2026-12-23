@@ -547,78 +547,29 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 		return err
 	}
 
-	cc := initConsul()
-	store := initStateStore(cc)
-
-	state, err := store.Load(cluster.Name)
+	cc, err := requireConsulForDown()
 	if err != nil {
-		return fmt.Errorf("no state found for cluster %q — nothing to tear down", cluster.Name)
+		return fmt.Errorf("connecting to cluster leader for teardown: %w", err)
 	}
-
-	deps := make(map[string][]string, len(state.Nodes))
-	nodes := make([]*compute.Node, 0, len(state.Nodes))
-	for _, ns := range state.Nodes {
-		deps[ns.Name] = ns.DependsOn
-		nodes = append(nodes, compute.NewNode(
-			compute.WithName(ns.Name),
-			compute.WithId(ns.Id),
-			compute.WithStatus(ns.Status),
-			compute.WithDependsOn(ns.DependsOn),
-		))
-	}
-
-	topo, err := graph.New(deps)
+	client, err := newDownClient(cc, cluster.Name)
 	if err != nil {
-		return fmt.Errorf("rebuilding topology from state: %w", err)
+		return fmt.Errorf("connecting to cluster leader for teardown: %w", err)
 	}
+	defer client.Shutdown()
 
-	cg, err := graph.NewClusterGraph(topo, nodes)
+	resp, err := leaderRequest(client, cluster.Name, &pb.TeardownClusterRequest{})
 	if err != nil {
-		return fmt.Errorf("rebuilding graph from state: %w", err)
+		return fmt.Errorf("requesting teardown: %w", err)
 	}
-
-	cs, err := newCoreService(cluster, cc)
-	if err != nil {
-		return err
+	result, ok := resp.(*pb.OperationResponse)
+	if !ok {
+		return fmt.Errorf("unexpected response type: %T", resp)
 	}
-
-	resourceState := &model.ClusterResourceState{
-		ClusterID:   state.ClusterID,
-		ClusterName: state.Cluster,
-	}
-	for _, node := range cg.Nodes() {
-		resourceState.Resources = append(resourceState.Resources, model.ResourceState{
-			ID: model.ResourceID{
-				Cluster: state.Cluster,
-				Name:    node.Name,
-			},
-			Provider:     "docker",
-			ProviderID:   node.Id,
-			ResourceType: node.EffectiveType(),
-			Status:       model.ResourceStatusFromNodeStatus(node.Status),
-			Managed:      true,
-			DependsOn:    node.DependsOn,
-		})
-	}
-	cs.SetResourceState(resourceState)
-
-	ctx := context.Background()
-
-	fmt.Printf("Stopping cluster %q...\n", cluster.Name)
-	if err := cs.StopCluster(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "warning during stop: %s\n", err)
-	}
-	if err := saveState(store, state, cs.GetNodes()); err != nil {
-		return fmt.Errorf("saving state after stop: %w", err)
-	}
-
-	fmt.Printf("Tearing down cluster %q...\n", cluster.Name)
-	if err := teardownAndPersistClusterState(ctx, cs, store, state); err != nil {
-		return err
-	}
-
-	if err := store.Remove(cluster.Name); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: failed to remove state: %s\n", err)
+	if !result.Success {
+		if result.Error == "" {
+			result.Error = "leader rejected teardown"
+		}
+		return fmt.Errorf("tearing down cluster: %s", result.Error)
 	}
 
 	cleanObjectTmpDir()
@@ -660,6 +611,10 @@ var (
 	newApplyClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
 		return initClusterClient(cc, clusterName)
 	}
+	requireConsulForDown = requireConsul
+	newDownClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
+		return initClusterClient(cc, clusterName)
+	}
 )
 
 func leaderRequest(client requestClient, clusterName string, msg interface{}) (interface{}, error) {
@@ -697,7 +652,7 @@ func runOps(args []string, varFlags []string, varFileFlags []string) error {
 	return runOpsList(client, clstr.Name)
 }
 
-func runOpsList(client *actorCtrl.ActorSysController, clusterName string) error {
+func runOpsList(client requestClient, clusterName string) error {
 	resp, err := leaderRequest(client, clusterName, &pb.ListOperationsRequest{ClusterName: clusterName})
 	if err != nil {
 		return fmt.Errorf("listing operations: %w", err)
@@ -735,7 +690,7 @@ func runOpsList(client *actorCtrl.ActorSysController, clusterName string) error 
 	return nil
 }
 
-func runOpsDetail(client *actorCtrl.ActorSysController, clusterName string, opID string) error {
+func runOpsDetail(client requestClient, clusterName string, opID string) error {
 	resp, err := leaderRequest(client, clusterName, &pb.GetOperationRequest{OperationId: opID})
 	if err != nil {
 		return fmt.Errorf("getting operation: %w", err)

@@ -30,7 +30,20 @@ func NewOperationExecutorWithMetrics(executor *PlanExecutor, m *Metrics) *Operat
 }
 
 func operationForPlan(plan *InfraPlan, clusterState *model.ClusterResourceState, opType model.OpType) *model.Operation {
-	op := model.NewOperation(plan.ClusterName, opType, plan.DesiredRev)
+	key := plan.IdempotencyKey
+	if key == "" && clusterState != nil && clusterState.Incarnation != "" {
+		// An operation belongs to one create/teardown lifetime. Keep the
+		// revision-derived key for in-lifetime dedup, and append the cluster
+		// incarnation so a recreated cluster cannot replay a prior lifetime's
+		// operation when its config revision is unchanged.
+		key = model.IdempotencyKeyFor(plan.ClusterName, opType, plan.DesiredRev) + ":" + clusterState.Incarnation
+	}
+	var op *model.Operation
+	if key != "" {
+		op = model.NewOperationWithKey(plan.ClusterName, opType, plan.DesiredRev, key)
+	} else {
+		op = model.NewOperation(plan.ClusterName, opType, plan.DesiredRev)
+	}
 	for _, action := range plan.Actions {
 		if action.Op == InfraOpNoop || action.Op == InfraOpUnknown {
 			continue
@@ -80,6 +93,51 @@ func (oe *OperationExecutor) completeOperation(op *model.Operation, result *Exec
 	return op.Transition(status)
 }
 
+// persistTaskProgress applies a task result to the in-memory operation and
+// writes the full dispatched/running/terminal transition sequence through the
+// coordinator. It is called while execution is still in progress so a
+// persistence failure can prevent later levels from mutating providers.
+func (oe *OperationExecutor) persistTaskProgress(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	lease OperationLease,
+	op *model.Operation,
+	ar ActionResult,
+) error {
+	task := op.TaskByResource(ar.ResourceName)
+	if task == nil {
+		return nil
+	}
+	if task.Status.IsTerminal() {
+		return nil
+	}
+	if err := oe.recordTaskResult(op, ar); err != nil {
+		return coordinatorError("record task", err)
+	}
+	var err error
+	if ar.Success {
+		err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskDispatched, "", "")
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskRunning, "", "")
+		}
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
+		}
+	} else {
+		err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskDispatched, "", "")
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskRunning, "", "")
+		}
+		if err == nil {
+			err = coordinator.UpdateTask(ctx, lease, task.ID, model.TaskFailed, "", ar.Error)
+		}
+	}
+	if err != nil {
+		return coordinatorError("persist task progress", err)
+	}
+	return nil
+}
+
 func (oe *OperationExecutor) abortBeforeExecution(
 	ctx context.Context,
 	coordinator OperationCoordinator,
@@ -107,6 +165,25 @@ func (oe *OperationExecutor) abortBeforeExecution(
 		)
 	}
 	return result, op, coordinatorError("start operation", cause)
+}
+
+// releaseAfterPersistenceFailure makes a bounded best-effort attempt to drop
+// the active-op lock after a progress or completion write fails. Without this,
+// the coordinator keeps rejecting every future mutation for the cluster even
+// though the executing request has already returned.
+func (oe *OperationExecutor) releaseAfterPersistenceFailure(
+	ctx context.Context,
+	coordinator OperationCoordinator,
+	lease OperationLease,
+	cause error,
+) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+	defer cancel()
+
+	if err := coordinator.Clear(cleanupCtx, lease); err != nil {
+		return errors.Join(cause, coordinatorError("clear operation ownership", err))
+	}
+	return cause
 }
 
 // ExecuteDurable submits the operation to the coordinator before any provider
@@ -153,7 +230,20 @@ func (oe *OperationExecutor) ExecuteDurable(
 		lease:       &submitted.Lease,
 		coordinator: coordinator,
 	}
+	// Each task progress write gets a bounded detached context. Provider work
+	// observes caller cancellation, but a cancellation that races a completed
+	// provider action must still commit that action's terminal task state. The
+	// interrupted operation outcome is committed below with the same bound.
+	persistTask := func(ar ActionResult) error {
+		progressCtx, cancelProgress := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+		defer cancelProgress()
+		return oe.persistTaskProgress(progressCtx, coordinator, submitted.Lease, op, ar)
+	}
+	opCtx.persistResult = persistTask
 	result = oe.executor.execute(ctx, plan, clusterState, opCtx)
+	if err := opCtx.persistenceFailed(); err != nil {
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+	}
 
 	// Provider execution observes the caller's cancellation, but terminal
 	// bookkeeping must still be committed when that cancellation interrupts the
@@ -162,49 +252,50 @@ func (oe *OperationExecutor) ExecuteDurable(
 	completionCtx, cancelCompletion := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
 	defer cancelCompletion()
 
+	persistedTerminal := make(map[string]bool)
 	for _, ar := range result.Results {
 		if ar.FencingError {
 			continue
 		}
-		task := op.TaskByResource(ar.ResourceName)
-		if task == nil {
+		if ar.Success && ar.Error != "" {
 			continue
 		}
-		if err := oe.recordTaskResult(op, ar); err != nil {
-			return result, op, coordinatorError("record task", err)
+		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
+			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
 		}
-		if ar.Success {
-			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
-			}
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskSucceeded, ar.ProviderID, "")
-			}
-		} else {
-			err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskDispatched, "", "")
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskRunning, "", "")
-			}
-			if err == nil {
-				err = coordinator.UpdateTask(completionCtx, submitted.Lease, task.ID, model.TaskFailed, "", ar.Error)
-			}
+		if task := op.TaskByResource(ar.ResourceName); task != nil && task.Status == model.TaskSucceeded {
+			persistedTerminal[ar.ResourceName] = true
 		}
-		if err != nil {
-			return result, op, coordinatorError("persist task progress", err)
+	}
+	if err := opCtx.persistenceFailed(); err != nil {
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+	}
+	for _, ar := range result.Results {
+		if ar.FencingError || !ar.Success || ar.Error != "" {
+			continue
+		}
+		if persistedTerminal[ar.ResourceName] {
+			continue
+		}
+		if err := oe.persistTaskProgress(completionCtx, coordinator, submitted.Lease, op, ar); err != nil {
+			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
 		}
 	}
 
+	if err := opCtx.persistenceFailed(); err != nil {
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, err)
+	}
 	if opCtx.fencingRejected.Load() {
 		return result, op, nil
 	}
 
 	if err := oe.completeOperation(op, result); err != nil {
-		return result, op, coordinatorError("complete operation", err)
+		completeErr := coordinatorError("complete operation", err)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr)
 	}
-	completeErr := coordinator.Complete(completionCtx, submitted.Lease, op.Status, op.Error)
-	if completeErr != nil {
-		return result, op, coordinatorError("complete operation", completeErr)
+	if err := coordinator.Complete(completionCtx, submitted.Lease, op.Status, op.Error); err != nil {
+		completeErr := coordinatorError("complete operation", err)
+		return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease, completeErr)
 	}
 	switch op.Status {
 	case model.OpFailed:

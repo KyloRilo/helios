@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -763,6 +764,12 @@ func (l *LeaderService) handleListOperations(msg *pb.ListOperationsRequest) *pb.
 		return &pb.ListOperationsResponse{}
 	}
 	ops := l.raft.FSM().ListOperations(msg.ClusterName)
+	sort.Slice(ops, func(i, j int) bool {
+		if ops[i].CreatedAt.Equal(ops[j].CreatedAt) {
+			return ops[i].ID < ops[j].ID
+		}
+		return ops[i].CreatedAt.After(ops[j].CreatedAt)
+	})
 	resp := &pb.ListOperationsResponse{
 		Operations: make([]*pb.OperationSummary, len(ops)),
 	}
@@ -1009,6 +1016,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 	normalLeader := !args.Stub && args.Conf != nil && args.Conf.ManifestPath == ""
 	if normalLeader {
 		coreArgs.HydrationRequired = true
+		coreArgs.RequireOperationCoordinator = true
 	}
 	cs := core.NewCoreService(ctx, coreArgs)
 
@@ -1065,6 +1073,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 			return nil, fmt.Errorf("leader: raft init: %w", err)
 		}
 		l.raft = raftSvc
+		l.core.SetOperationCoordinator(heliosRaft.NewOperationCoordinator(raftSvc))
 	}
 
 	// Normal (non-bootstrap) leaders use Consul for durable desired/resource
