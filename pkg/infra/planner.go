@@ -391,6 +391,9 @@ func legacyNonDefaultProviderTransition(dr model.DesiredResource, rs *model.Reso
 	if !strings.HasPrefix(desiredRev, "sha256:") {
 		return false
 	}
+	if rs.DesiredRev == "" || rs.DesiredRev != desiredRev {
+		return false
+	}
 	if dr.Provider != "" && dr.Provider != "docker" {
 		return false
 	}
