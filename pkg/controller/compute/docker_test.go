@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	sdkclient "github.com/docker/go-sdk/client"
 	apiClient "github.com/moby/moby/client"
 )
 
@@ -773,5 +774,84 @@ func TestParsePortsRejectsInvalidSpec(t *testing.T) {
 	_, _, err := parsePorts([]string{"abc"})
 	if err == nil {
 		t.Fatal("expected parse error for invalid port spec")
+	}
+}
+
+func TestCreateNodeComposesVolumeRestartAndResourceHostConfig(t *testing.T) {
+	type createRequest struct {
+		HostConfig struct {
+			Binds         []string `json:"Binds"`
+			RestartPolicy struct {
+				Name string `json:"Name"`
+			} `json:"RestartPolicy"`
+			Memory int64 `json:"Memory"`
+		} `json:"HostConfig"`
+	}
+
+	var got createRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+			_, _ = io.WriteString(w, `{"Id":"sha256:helios-local","RepoTags":["helios:local"]}`)
+		case strings.Contains(r.URL.Path, "/images/create"):
+			_, _ = io.WriteString(w, "{}")
+		case strings.Contains(r.URL.Path, "/networks/"):
+			_, _ = io.WriteString(w, `{"Name":"bridge","Id":"bridge-id"}`)
+		case strings.Contains(r.URL.Path, "/containers/create"):
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("decode create request: %v", err)
+			}
+			_, _ = io.WriteString(w, `{"Id":"0123456789abcdef","Warnings":[]}`)
+		default:
+			t.Errorf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found"}`)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	api, err := apiClient.New(
+		apiClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
+		apiClient.WithHTTPClient(server.Client()),
+		apiClient.WithVersion("1.51"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = api.Close() })
+
+	sdk, err := sdkclient.New(t.Context(),
+		sdkclient.WithDockerAPI(api),
+		sdkclient.WithHealthCheck(func(context.Context) func(sdkclient.SDKClient) error {
+			return func(sdkclient.SDKClient) error { return nil }
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := DockerCtrl{client: sdk}
+	node := compute.NewNode(
+		compute.WithName("helios-worker-1"),
+		compute.WithImage("helios:local"),
+		compute.WithVolumes(map[string]string{
+			t.TempDir(): "/helios/config/config.hcl",
+		}),
+		compute.WithRestart(compute.RestartAlways),
+		compute.WithResources(&compute.Resources{MemoryLimit: "512m"}),
+	)
+	if _, err := ctrl.createNode(t.Context(), node); err != nil {
+		t.Fatalf("createNode: %v", err)
+	}
+
+	if len(got.HostConfig.Binds) != 1 || !strings.HasSuffix(got.HostConfig.Binds[0], ":/helios/config/config.hcl") {
+		t.Fatalf("volume bind missing from create request: %#v", got.HostConfig.Binds)
+	}
+	if got.HostConfig.RestartPolicy.Name != "always" {
+		t.Fatalf("restart policy = %q, want always", got.HostConfig.RestartPolicy.Name)
+	}
+	if got.HostConfig.Memory == 0 {
+		t.Fatal("resource limits missing from create request")
 	}
 }
