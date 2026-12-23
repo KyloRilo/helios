@@ -686,6 +686,23 @@ func TestProviderDockerLifecycle(t *testing.T) {
 	if obs.Status != model.ObsFound || obs.Health != model.HealthHealthy {
 		t.Fatalf("unexpected observation: %#v", obs)
 	}
+	if got := obs.Attrs["image"]; got != "alpine:latest" {
+		t.Fatalf("image attr = %q, want configured image %q", got, "alpine:latest")
+	}
+	if got := obs.Attrs["status"]; got != string(compute.Up) {
+		t.Fatalf("status attr = %q, want %q", got, compute.Up)
+	}
+	if _, ok := obs.Attrs["ports"]; ok {
+		t.Fatalf("ports must not be observed: %#v", obs.Attrs)
+	}
+	if _, ok := obs.Attrs["env"]; ok {
+		t.Fatalf("env must not be observed: %#v", obs.Attrs)
+	}
+	for key := range obs.Attrs {
+		if key != "image" && key != "status" {
+			t.Fatalf("unexpected attr %q must not be observed: %#v", key, obs.Attrs)
+		}
+	}
 	if err := provider.Stop(ctx, node); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
