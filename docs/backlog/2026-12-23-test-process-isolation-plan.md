@@ -5,7 +5,7 @@
 **Story:** [HELIOS-313: Keep test execution listener-free and containerized](2026-12-23-test-process-isolation.md)
 **Pull request:** #155 (draft)
 **Branch:** `backlog/test-process-isolation`
-**Base ref:** `origin/master` at `a1197d1b62ad3b6d4d3a4a8cd84897b5160db0d3`
+**Base ref:** `origin/master` at `fd70143a0bf1d4cf189626fc50ab867b8581fca8`
 **Implementation branch:** create a separate branch only after owner authorization; do not implement on the backlog-proposal branch.
 
 ## Done means
@@ -298,7 +298,7 @@ Each step is intended to be one reviewable PR-sized increment within the single 
 - **Owner:** implementing worker
 - **Done means:** disposable CI/container evidence shows both non-stub sites start a listener; audit classifies all test/production call sites and fails future non-stub additions without the seam.
 - **Depends on:** none
-- **Branch/base:** implementation branch from `origin/master` `a1197d1b62ad3b6d4d3a4a8cd84897b5160db0d3`
+- **Branch/base:** implementation branch from `origin/master` `fd70143a0bf1d4cf189626fc50ab867b8581fca8`
 - **Default model / strongest model:** current model / strongest available reasoning model for concurrency and test-isolation edge cases
 - **Context brief:** `NewLeader` normal path, `newDurableHistoryLeader`, all stub sites, `initOtel`; pre-fix host runs are prohibited.
 - **Tasks:** add package-local construction audit test; add listener observer harness; capture red output for both non-stub sites; classify stubs as inert; include production caller inventory.

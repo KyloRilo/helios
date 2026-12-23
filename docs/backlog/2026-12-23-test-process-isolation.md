@@ -7,7 +7,7 @@
 
 ## Review baseline
 
-Checked against `origin/master` at `a1197d1b62ad3b6d4d3a4a8cd84897b5160db0d3`, existing backlog batches, open and closed GitHub issues, all pull requests, and local/remote branches on 2026-12-23:
+Checked against `origin/master` at `fd70143a0bf1d4cf189626fc50ab867b8581fca8`, existing backlog batches, open and closed GitHub issues, all pull requests, and local/remote branches on 2026-12-23:
 
 - HELIOS-313 is unallocated in `docs/backlog/`, issue titles/bodies, PR titles, and local/remote branches. HELIOS-301 and HELIOS-302 are allocated in merged PR #128; HELIOS-303 through HELIOS-312 are allocated in `2026-12-23-first-class-secret-resources.md`. This batch therefore uses HELIOS-313 and must be renumbered before merge if another branch claims it first.
 - HELIOS-222 (#35, phase 12, open) owns leader-gated reconciliation and the existing requirement that repeated reconciliation of unchanged state creates no duplicate operations or resources.
@@ -56,7 +56,7 @@ GitHub Issues are the source of truth for completion state. This index records s
 
 ### Source evidence
 
-All references below were re-checked against `origin/master` at `a1197d1b62ad3b6d4d3a4a8cd84897b5160db0d3`:
+All references below were re-checked against `origin/master` at `fd70143a0bf1d4cf189626fc50ab867b8581fca8`:
 
 - `pkg/service/leader/leader.go:996-1107`, `NewLeader`, computes `normalLeader := !args.Stub && args.Conf != nil && args.Conf.ManifestPath == ""` at line 1016, skips the manifest/bootstrap early return, and calls `actor.NewActorSysController` at lines 1092-1099. `leader.go:1304` contains a second production `NewActorSysController` call in the bootstrap path.
 - `pkg/controller/actor/actor.go:121-145`, `NewActorSysController`, defaults zero `MetricsPort` to `2222` at lines 130-133, builds `OtelConfig`, and calls `initOtel` at line 140.
