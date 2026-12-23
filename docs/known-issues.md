@@ -5,7 +5,6 @@ Current bugs, dead code, missing functionality, design concerns, and parity gaps
 ## Bugs
 
 - **Health monitor treats observation errors as healthy** — a Consul health-query failure returns healthy, hiding workload failures. Tracked by HELIOS-263 (`pkg/service/core/health_monitor.go`).
-- **CLI plan and apply use different planning paths** — legacy CLI plan compares only a subset of fields while leader apply uses revision-based infrastructure planning. Tracked by HELIOS-269 (`cmd/cli/main.go`, `pkg/service/leader/leader.go`).
 - **`WorkerConfig.ProjectDir` is ignored** — worker build paths are hardcoded to `/helios/project`. Deferred low-priority configuration cleanup; no current story.
 
 ## Dead Code
