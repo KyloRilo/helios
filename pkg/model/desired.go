@@ -363,27 +363,30 @@ func (r DesiredResource) ToNode() *compute.Node {
 	} else if r.Service.Image != "" {
 		opts = append(opts, compute.WithImage(r.Service.Image))
 	}
-	for _, hc := range r.Service.Healthchecks {
-		opts = append(opts, compute.WithHealthcheck(&compute.Healthcheck{
-			Name:                   hc.Name,
-			Test:                   hc.Test,
-			HTTP:                   hc.HTTP,
-			Method:                 hc.Method,
-			TCP:                    hc.TCP,
-			UDP:                    hc.UDP,
-			GRPC:                   hc.GRPC,
-			Args:                   hc.Args,
-			Interval:               hc.Interval,
-			Timeout:                hc.Timeout,
-			Retries:                hc.Retries,
-			StartPeriod:            hc.StartPeriod,
-			TLSSkipVerify:          hc.TLSSkipVerify,
-			GRPCUseTLS:             hc.GRPCUseTLS,
-			SuccessBeforePassing:   hc.SuccessBeforePassing,
-			FailuresBeforeCritical: hc.FailuresBeforeCritical,
-			DeregisterAfter:        hc.DeregisterAfter,
-		}))
-		break
+	if len(r.Service.Healthchecks) > 0 {
+		healthchecks := make([]compute.Healthcheck, len(r.Service.Healthchecks))
+		for i, hc := range r.Service.Healthchecks {
+			healthchecks[i] = compute.Healthcheck{
+				Name:                   hc.Name,
+				Test:                   hc.Test,
+				HTTP:                   hc.HTTP,
+				Method:                 hc.Method,
+				TCP:                    hc.TCP,
+				UDP:                    hc.UDP,
+				GRPC:                   hc.GRPC,
+				Args:                   hc.Args,
+				Interval:               hc.Interval,
+				Timeout:                hc.Timeout,
+				Retries:                hc.Retries,
+				StartPeriod:            hc.StartPeriod,
+				TLSSkipVerify:          hc.TLSSkipVerify,
+				GRPCUseTLS:             hc.GRPCUseTLS,
+				SuccessBeforePassing:   hc.SuccessBeforePassing,
+				FailuresBeforeCritical: hc.FailuresBeforeCritical,
+				DeregisterAfter:        hc.DeregisterAfter,
+			}
+		}
+		opts = append(opts, compute.WithHealthchecks(healthchecks))
 	}
 	if r.Service.Resources != nil {
 		opts = append(opts, compute.WithResources(&compute.Resources{

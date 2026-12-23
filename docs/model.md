@@ -39,7 +39,7 @@ Each config type has `Parse*()` (from string) and `Read*File()` (from disk) cons
 
 > `pkg/model/compute/node.go`
 
-The `Node` struct is the universal resource representation for all infrastructure resource types (containers, networks, VPCs, instances, volumes, etc.). It carries resource identity (`Name`, `Id`, `Scope`), lifecycle state (`Status`), resource type (`ResourceType`), container-specific configuration (image, ports, env, volumes, healthcheck, resources), provider-specific properties (`Properties map[string]any`), and execution outputs (`Outputs map[string]string`).
+The `Node` struct is the universal resource representation for all infrastructure resource types (containers, networks, VPCs, instances, volumes, etc.). It carries resource identity (`Name`, `Id`, `Scope`), lifecycle state (`Status`), resource type (`ResourceType`), container-specific configuration (image, ports, env, volumes, healthchecks, resources), provider-specific properties (`Properties map[string]any`), and execution outputs (`Outputs map[string]string`). `Healthchecks` retains the full HCL-derived collection; the legacy singular `Healthcheck` points at the `test`-type entry selected for the Docker runtime (or the first entry when no `test` check exists).
 
 `ResourceType` identifies the kind of infrastructure resource. Zero value defaults to `container` (via `EffectiveType()`). `IsStartable()` returns true for types with Start/Stop semantics (container, ec2_instance); false for create/destroy-only types (vpc, subnet, security_group, etc.).
 
@@ -49,7 +49,7 @@ The `Node` struct is the universal resource representation for all infrastructur
 
 `Scope` records the hierarchical position in a construct tree (e.g., `prod/network/public`).
 
-**Serialization:** All `Node` fields carry JSON tags (`json:"field_name,omitempty"`). Nested types (`Context`, `Healthcheck`, `Resources`) also have JSON tags. Full JSON round-trip is supported, including `Properties map[string]any` containing `ResourceRef` values (which serialize with a `_ref` marker and can be recognized post-deserialization via `infra.IsResourceRef()`). Typed `ResourceRef` unmarshalling restores the `_ref` marker even when it is omitted in the source JSON.
+**Serialization:** All `Node` fields carry JSON tags (`json:"field_name,omitempty"`). Nested types (`Context`, `Healthcheck`, `Resources`) also have JSON tags. Full JSON round-trip is supported for both the legacy singular `healthcheck` field and the plural `healthchecks` collection; legacy singular JSON is migrated into the plural collection on decode. `Healthchecks`, `SetHealthchecks`, `ToCompute`/`FromCompute`, construct flattening, desired-resource cloning, and revision normalization deep-copy healthcheck argument slices so callers cannot mutate shared state. Full JSON round-trip also covers `Properties map[string]any` containing `ResourceRef` values (which serialize with a `_ref` marker and can be recognized post-deserialization via `infra.IsResourceRef()`). Typed `ResourceRef` unmarshalling restores the `_ref` marker even when it is omitted in the source JSON.
 
 **Construction** uses the functional options pattern: `NewNode(opts ...NodeOption)` where each `With*` function sets a field. `NewNode` starts with `Status = Ready`; an explicit `WithStatus(Init)` is preserved rather than being rewritten to `Ready`.
 

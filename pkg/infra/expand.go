@@ -203,26 +203,8 @@ func desiredResourceFromNode(clusterID string, node *compute.Node) model.Desired
 			Target:     node.Context.Target,
 		}
 	}
-	if node.Healthcheck != nil {
-		r.Service.Healthchecks = []model.HealthcheckSpec{{
-			Name:                   node.Healthcheck.Name,
-			Test:                   node.Healthcheck.Test,
-			HTTP:                   node.Healthcheck.HTTP,
-			Method:                 node.Healthcheck.Method,
-			TCP:                    node.Healthcheck.TCP,
-			UDP:                    node.Healthcheck.UDP,
-			GRPC:                   node.Healthcheck.GRPC,
-			Args:                   node.Healthcheck.Args,
-			Interval:               node.Healthcheck.Interval,
-			Timeout:                node.Healthcheck.Timeout,
-			Retries:                node.Healthcheck.Retries,
-			StartPeriod:            node.Healthcheck.StartPeriod,
-			TLSSkipVerify:          node.Healthcheck.TLSSkipVerify,
-			GRPCUseTLS:             node.Healthcheck.GRPCUseTLS,
-			SuccessBeforePassing:   node.Healthcheck.SuccessBeforePassing,
-			FailuresBeforeCritical: node.Healthcheck.FailuresBeforeCritical,
-			DeregisterAfter:        node.Healthcheck.DeregisterAfter,
-		}}
+	if healthchecks := node.AllHealthchecks(); len(healthchecks) > 0 {
+		r.Service.Healthchecks = model.HealthcheckSpecsFromCompute(healthchecks)
 	}
 	if node.Resources != nil {
 		r.Service.Resources = &model.ResourcesSpec{
@@ -534,26 +516,7 @@ func (e *DockerExpander) Expand(clusterName string, resource model.DesiredResour
 	}
 
 	if len(svc.Healthchecks) > 0 {
-		hc := svc.Healthchecks[0]
-		container.Healthcheck = &compute.Healthcheck{
-			Name:                   hc.Name,
-			Test:                   hc.Test,
-			HTTP:                   hc.HTTP,
-			Method:                 hc.Method,
-			TCP:                    hc.TCP,
-			UDP:                    hc.UDP,
-			GRPC:                   hc.GRPC,
-			Args:                   hc.Args,
-			Interval:               hc.Interval,
-			Timeout:                hc.Timeout,
-			Retries:                hc.Retries,
-			StartPeriod:            hc.StartPeriod,
-			TLSSkipVerify:          hc.TLSSkipVerify,
-			GRPCUseTLS:             hc.GRPCUseTLS,
-			SuccessBeforePassing:   hc.SuccessBeforePassing,
-			FailuresBeforeCritical: hc.FailuresBeforeCritical,
-			DeregisterAfter:        hc.DeregisterAfter,
-		}
+		container.SetHealthchecks(model.HealthcheckSpecsToCompute(svc.Healthchecks))
 	}
 
 	if svc.Resources != nil {

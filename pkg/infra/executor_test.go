@@ -875,9 +875,11 @@ func TestExpandPlanExecute_DockerServiceFieldsAndOutputs(t *testing.T) {
 			Labels:      map[string]string{"tier": "web"},
 			Expose:      []string{"9090"},
 			Networks:    []string{"frontend"},
-			Healthchecks: []model.HealthcheckSpec{{
-				Name: "http", Test: "curl localhost", Interval: "10s",
-			}},
+			Healthchecks: []model.HealthcheckSpec{
+				{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+				{Name: "cmd", Test: "curl localhost", Interval: "10s"},
+				{Name: "tcp", TCP: "localhost:9090", Interval: "10s"},
+			},
 			Resources: &model.ResourcesSpec{CPULimit: "1.0", MemoryLimit: "512m"},
 		},
 	})
@@ -949,12 +951,70 @@ func TestExpandPlanExecute_DockerServiceFieldsAndOutputs(t *testing.T) {
 	if !foundNetwork {
 		t.Fatalf("network missing: %v", node.Networks)
 	}
-	if node.Healthcheck == nil || node.Healthcheck.Name != "http" ||
+	if node.Healthcheck == nil || node.Healthcheck.Name != "cmd" ||
 		node.Resources == nil || node.Resources.CPULimit != "1.0" {
 		t.Fatalf("healthcheck/resources lost: %#v %#v", node.Healthcheck, node.Resources)
 	}
+	if len(node.Healthchecks) != 3 {
+		t.Fatalf("executor node lost healthchecks: %#v", node.Healthchecks)
+	}
 	if state.ResourceByName("api").ProviderID == "" || state.ResourceByName("api").Status != model.ResStatusActive {
 		t.Fatalf("state not updated: %#v", state.ResourceByName("api"))
+	}
+}
+
+func TestExpandedHealthcheckOrderDoesNotChangeResourceRevision(t *testing.T) {
+	reg := NewExpanderRegistry()
+	if err := reg.Register(NewDockerExpander()); err != nil {
+		t.Fatal(err)
+	}
+	newResource := func(healthchecks []model.HealthcheckSpec) model.DesiredResource {
+		return model.DesiredResource{
+			ID:       model.ResourceID{Cluster: "prod", Name: "api"},
+			Provider: "docker",
+			Service: model.ServiceSpec{
+				Image:        "myapp:v1",
+				Healthchecks: healthchecks,
+			},
+		}
+	}
+	http := model.HealthcheckSpec{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"}
+	cmd := model.HealthcheckSpec{Name: "cmd", Test: "curl -f localhost", Interval: "5s"}
+	first := newResource([]model.HealthcheckSpec{http, cmd})
+	second := newResource([]model.HealthcheckSpec{cmd, http})
+
+	expand := func(resource model.DesiredResource) model.DesiredResource {
+		expanded, err := ExpandServices(expandDesiredState("prod", resource), reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(expanded.Resources) != 1 {
+			t.Fatalf("expanded resources = %d, want 1", len(expanded.Resources))
+		}
+		if len(expanded.Resources[0].Service.Healthchecks) != 2 {
+			t.Fatalf("expanded healthchecks = %#v, want 2", expanded.Resources[0].Service.Healthchecks)
+		}
+		return expanded.Resources[0]
+	}
+
+	firstExpanded := expand(first)
+	secondExpanded := expand(second)
+	if model.ResourceRevisionForDesired(firstExpanded) != model.ResourceRevisionForDesired(secondExpanded) {
+		t.Fatal("reordering healthchecks must not change the expanded resource revision")
+	}
+
+	desired := expandDesiredState("prod", firstExpanded)
+	desired.Revision = model.ConfigRevision(model.HCluster{Name: "prod", Services: []model.HService{{
+		Name:  "api",
+		Image: first.Service.Image,
+		Healthchecks: []model.Healthcheck{
+			{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"},
+			{Name: "cmd", Test: "curl -f localhost", Interval: "5s"},
+		},
+	}}})
+	plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+	if len(plan.Actions) != 1 || plan.Actions[0].DesiredRev != model.ResourceRevisionForDesired(firstExpanded) {
+		t.Fatalf("plan revision does not match the expanded resource revision: %#v", plan.Actions)
 	}
 }
 
