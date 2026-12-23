@@ -286,7 +286,10 @@ Define and implement create, update, delete, import/adopt, missing-value, Vault-
 - [ ] When a config value exists and Vault is absent, the value is written to Vault through the selected path, and the resulting reference/version metadata contains no plaintext.
 - [ ] When config and Vault values match, synchronization is a no-op and does not create an unnecessary Vault version.
 - [ ] When config and Vault values differ, drift is reported with safe metadata only and overwrite requires explicit user confirmation; the prompt never displays either secret value.
+- [ ] The Vault write derives its canonical path from the authorized identity before any backend call; caller-supplied raw paths, traversal, absolute paths, cross-tenant/cluster targets, and writes to Helios-managed paths such as the Consul-management secret are rejected.
 - [ ] Non-interactive plan/apply never silently overwrites drift: it fails closed unless an explicit pre-approved change/confirmation mechanism defined by the design is supplied.
+- [ ] A durable, leader-failover-safe idempotency record is created before any Vault mutation and used for recovery after an uncertain commit; duplicate retries produce one logical version, and key reuse with a different request hash fails.
+- [ ] `helios plan` performs no Vault writes, uploads, rotations, or sync mutations; plan-side tests assert no mutation, and apply re-validates/re-confirms when the bound secret version changes.
 - [ ] Vault KV v2 version/CAS semantics are used for writes, including correct `data`/`metadata` path handling, version checks, and race handling; unsupported CAS/Vault versions fail safely.
 - [ ] Concurrent sync attempts cannot silently overwrite a newer value; CAS conflicts are retried only when safe or surfaced as drift.
 - [ ] Failed multi-secret synchronization compensates already-written secrets to their prior versions or records a precise manual recovery path; partial success is never reported as success.
@@ -362,7 +365,9 @@ Define how the CLI obtains and validates the leader identity, how users are auth
 - [ ] The CLI can upload a secret to Helios without direct Vault credentials or network access to Vault; the leader/Helios side performs the Vault write.
 - [ ] Transport is encrypted and authenticated, with explicit identity and authorization for secret write/read/rotation/delete operations; unauthenticated or unauthorized requests fail closed.
 - [ ] The selected API is versioned and defines request/response fields for reference identity, optional value payload, operation ID/idempotency key, expected version, and secret-safe errors.
+- [ ] The envelope public key is authenticated independently of the TLS terminator, with a trust root, leader identity/key-version binding, private-key custody, rotation/revocation, and unknown/stale-key rejection; a malicious TLS terminator substituting the key is tested.
 - [ ] Replay protection, request size limits, timeouts, idempotency, and retry behavior are defined and tested; duplicate uploads do not create duplicate secrets or versions.
+- [ ] A durable idempotency record is created before the Vault write and reconciled after an uncertain commit/leader failover; retrying on another leader produces exactly one logical version, and key reuse with a different request hash fails.
 - [ ] Secret values never appear in protobuf debug output, logs, metrics, traces, operation history, CLI output, error strings, or persisted transport state.
 - [ ] The leader/Helios side clears or bounds sensitive buffers where practical and never writes the uploaded value to desired state, plans, snapshots, or operation records.
 - [ ] The existing actor transport is either upgraded to the selected secure channel or explicitly bypassed/tunneled with a documented secure deployment model; no plaintext fallback is allowed for secret operations.
