@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/controller/consul"
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
@@ -757,6 +758,8 @@ type recordingStateStore struct {
 	resources        []*model.ClusterResourceState
 	deletedDesired   []string
 	deletedResource  []string
+	deletedConfig    []string
+	config           *model.LeaderConfigSnapshot
 	retentionCalls   []retentionCall
 	desiredErr       error
 	resourceErr      error
@@ -846,6 +849,29 @@ func (s *recordingStateStore) DeleteResourceState(clusterName string) error {
 		return s.deleteErr
 	}
 	s.deletedResource = append(s.deletedResource, clusterName)
+	return nil
+}
+
+func (s *recordingStateStore) SaveLeaderConfigSnapshot(config *model.LeaderConfigSnapshot) error {
+	if s.resourceErr != nil {
+		return s.resourceErr
+	}
+	s.config = config
+	return nil
+}
+
+func (s *recordingStateStore) LoadLeaderConfigSnapshot(string) (*model.LeaderConfigSnapshot, error) {
+	if s.config == nil {
+		return nil, &consul.KeyNotFoundError{Key: "config"}
+	}
+	return s.config, nil
+}
+
+func (s *recordingStateStore) DeleteLeaderConfigSnapshot(clusterName string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	s.deletedConfig = append(s.deletedConfig, clusterName)
 	return nil
 }
 
@@ -1007,6 +1033,9 @@ func TestCoreTeardownPersistsAndDeletesDurableState(t *testing.T) {
 	}
 	if len(store.deletedDesired) != 1 || store.deletedDesired[0] != "test-cluster" {
 		t.Fatalf("deleted desired states = %v", store.deletedDesired)
+	}
+	if len(store.deletedConfig) != 1 || store.deletedConfig[0] != "test-cluster" {
+		t.Fatalf("deleted leader config states = %v", store.deletedConfig)
 	}
 }
 
