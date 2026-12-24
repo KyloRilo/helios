@@ -318,6 +318,9 @@ func TestObserver_ObserveAndUpdate(t *testing.T) {
 	if updated.ProviderID != "new-id-123" {
 		t.Errorf("provider ID should be updated: got %s", updated.ProviderID)
 	}
+	if updated.LastObservation.Attrs["image"] != "nginx:latest" {
+		t.Errorf("observation image should be persisted: got %v", updated.LastObservation.Attrs)
+	}
 }
 
 func TestObserver_RefreshCluster_CorrelatesDesired(t *testing.T) {

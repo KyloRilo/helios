@@ -557,6 +557,262 @@ func TestResourceRevisionForDesired_CompleteAndDeterministic(t *testing.T) {
 	}
 }
 
+// preHELIOS301DefaultConfigRevision and preHELIOS301DefaultResourceRevision
+// were produced by the base revision implementation at commit fd70143 for
+// preHELIOS301UpgradeCluster and preHELIOS301UpgradeResource. They pin the
+// legacy hashes so unchanged ""/"docker" state cannot silently churn on
+// upgrade.
+const (
+	preHELIOS301DefaultConfigRevision   = "sha256:41e952333cbb4ffab2976dcaf6605983c1dce9827e3ace8904036bab36b60a12"
+	preHELIOS301DefaultResourceRevision = "sha256:24117d9ee4e193bce71dd7a13797a45f8c5971cdbda0651d0afcacf11ff25c70"
+)
+
+func preHELIOS301UpgradeCluster() HCluster {
+	return HCluster{
+		Name: "prod",
+		Services: []HService{
+			{
+				Name:        "web",
+				Image:       "nginx:1.27",
+				Provider:    "",
+				Environment: map[string]string{"B": "2", "A": "1"},
+				Ports:       map[string]string{"8080": "80"},
+				DependsOn:   []string{"db"},
+			},
+			{
+				Name:     "db",
+				Image:    "postgres:16",
+				Provider: "docker",
+			},
+		},
+	}
+}
+
+func preHELIOS301UpgradeResource() DesiredResource {
+	return DesiredResource{
+		ID:       ResourceID{Cluster: "prod", Scope: "app", Name: "api"},
+		Provider: "docker",
+		Service: ServiceSpec{
+			Image:        "myapp:v1",
+			Command:      "serve",
+			Entrypoint:   "/entrypoint",
+			WorkingDir:   "/app",
+			User:         "app",
+			Hostname:     "api",
+			Restart:      "always",
+			Replicas:     2,
+			EnvFile:      ".env",
+			Ports:        map[string]string{"8080": "80"},
+			Volumes:      map[string]string{"/data": "/data"},
+			Environment:  map[string]string{"A": "1", "B": "2"},
+			Labels:       map[string]string{"tier": "backend"},
+			Expose:       []string{"8080"},
+			Networks:     []string{"helios-prod"},
+			Healthchecks: []HealthcheckSpec{{Name: "http", HTTP: "http://localhost:8080/health", Interval: "10s"}},
+			Resources:    &ResourcesSpec{CPULimit: "1.0", MemoryLimit: "512m"},
+		},
+		Properties: map[string]any{"tier": "backend", "replicas": float64(2)},
+		DependsOn:  []string{"db"},
+	}
+}
+
+func TestHashProvider_LegacyDefaultCompatibility(t *testing.T) {
+	tests := []struct {
+		provider string
+		want     string
+	}{
+		{provider: "", want: ""},
+		{provider: "docker", want: ""},
+		{provider: "aws", want: "aws"},
+		{provider: "gcp", want: "gcp"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.provider, func(t *testing.T) {
+			if got := hashProvider(tt.provider); got != tt.want {
+				t.Fatalf("hashProvider(%q) = %q, want %q", tt.provider, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestConfigRevision_PreHELIOS301DefaultProviderCompatibility(t *testing.T) {
+	cluster := preHELIOS301UpgradeCluster()
+	explicit := cluster
+	explicit.Services = append([]HService(nil), cluster.Services...)
+	explicit.Services[0].Provider = "docker"
+
+	if got := ConfigRevision(cluster); got != preHELIOS301DefaultConfigRevision {
+		t.Fatalf("empty-provider ConfigRevision changed across upgrade:\n got %s\nwant %s", got, preHELIOS301DefaultConfigRevision)
+	}
+	if got := ConfigRevision(explicit); got != preHELIOS301DefaultConfigRevision {
+		t.Fatalf("explicit-docker ConfigRevision changed across upgrade:\n got %s\nwant %s", got, preHELIOS301DefaultConfigRevision)
+	}
+}
+
+func TestConfigRevision_NonDefaultProviderOneTimeRevisionChange(t *testing.T) {
+	cluster := preHELIOS301UpgradeCluster()
+	cluster.Services[0].Provider = "aws"
+
+	// The base revision ignored provider entirely, so this fixture's pre-change
+	// hash was preHELIOS301DefaultConfigRevision. A one-time change is expected
+	// for non-default providers because their identity was previously omitted.
+	if got := ConfigRevision(cluster); got == preHELIOS301DefaultConfigRevision {
+		t.Fatal("non-default provider must add identity to the config revision")
+	}
+
+	other := cluster
+	other.Services = append([]HService(nil), cluster.Services...)
+	other.Services[0].Provider = "gcp"
+	if ConfigRevision(cluster) == ConfigRevision(other) {
+		t.Fatal("different non-default providers must produce different config revisions")
+	}
+}
+
+func TestResourceRevisionForDesired_PreHELIOS301DefaultProviderCompatibility(t *testing.T) {
+	resource := preHELIOS301UpgradeResource()
+	empty := resource.Clone()
+	empty.Provider = ""
+
+	if got := ResourceRevisionForDesired(resource); got != preHELIOS301DefaultResourceRevision {
+		t.Fatalf("explicit-docker resource revision changed across upgrade:\n got %s\nwant %s", got, preHELIOS301DefaultResourceRevision)
+	}
+	if got := ResourceRevisionForDesired(empty); got != preHELIOS301DefaultResourceRevision {
+		t.Fatalf("empty-provider resource revision changed across upgrade:\n got %s\nwant %s", got, preHELIOS301DefaultResourceRevision)
+	}
+	if got := ResourceRevision(resource.CanonicalNode()); got != preHELIOS301DefaultResourceRevision {
+		t.Fatalf("ResourceRevision must retain the legacy canonical node hash:\n got %s\nwant %s", got, preHELIOS301DefaultResourceRevision)
+	}
+}
+
+func TestResourceRevisionForDesired_NonDefaultProviderOneTimeRevisionChange(t *testing.T) {
+	resource := preHELIOS301UpgradeResource()
+	resource.Provider = "aws"
+
+	// Pre-PR-157 desired revisions ignored provider, so non-default state that
+	// persisted the legacy hash plans one update when provider identity first
+	// appears in the revision. This is intentional and limited to non-default
+	// providers; default-provider state retains its legacy hash above.
+	if got := ResourceRevisionForDesired(resource); got == preHELIOS301DefaultResourceRevision {
+		t.Fatal("non-default provider must add identity to the desired resource revision")
+	}
+
+	other := resource.Clone()
+	other.Provider = "gcp"
+	if ResourceRevisionForDesired(resource) == ResourceRevisionForDesired(other) {
+		t.Fatal("different non-default providers must produce different resource revisions")
+	}
+}
+
+func TestConfigRevision_ProviderOnlyChangeDiffers(t *testing.T) {
+	base := HCluster{
+		Name:     "prod",
+		Services: []HService{{Name: "web", Image: "nginx:1.27", Provider: "docker"}},
+	}
+	changed := base
+	changed.Services = append([]HService(nil), base.Services...)
+	changed.Services[0].Provider = "aws"
+
+	if ConfigRevision(base) == ConfigRevision(changed) {
+		t.Fatal("provider-only change must change the config revision")
+	}
+}
+
+func TestConfigRevision_DefaultProviderEquivalentToDocker(t *testing.T) {
+	base := HCluster{
+		Name:     "prod",
+		Services: []HService{{Name: "web", Image: "nginx:1.27"}},
+	}
+	explicit := base
+	explicit.Services = append([]HService(nil), base.Services...)
+	explicit.Services[0].Provider = "docker"
+
+	if ConfigRevision(base) != ConfigRevision(explicit) {
+		t.Fatal("empty provider and explicit docker must produce the same config revision")
+	}
+}
+
+func TestConfigRevision_ExplicitProviderDeterministic(t *testing.T) {
+	cluster := HCluster{
+		Name:     "prod",
+		Services: []HService{{Name: "web", Image: "nginx:1.27", Provider: "aws"}},
+	}
+	if ConfigRevision(cluster) != ConfigRevision(cluster) {
+		t.Fatal("same explicit provider must produce a deterministic config revision")
+	}
+}
+
+func TestResourceRevisionForDesired_ProviderOnlyChangeDiffers(t *testing.T) {
+	resource := DesiredResource{
+		ID:       ResourceID{Cluster: "prod", Scope: "app", Name: "api"},
+		Provider: "docker",
+		Service: ServiceSpec{
+			Image:       "myapp:v1",
+			Environment: map[string]string{"A": "1"},
+		},
+	}
+	changed := resource.Clone()
+	changed.Provider = "aws"
+
+	if ResourceRevisionForDesired(resource) == ResourceRevisionForDesired(changed) {
+		t.Fatal("provider-only change must change the desired resource revision")
+	}
+}
+
+func TestResourceRevisionForDesired_DefaultProviderEquivalentToDocker(t *testing.T) {
+	resource := DesiredResource{
+		ID:      ResourceID{Cluster: "prod", Name: "api"},
+		Service: ServiceSpec{Image: "nginx:1.27"},
+	}
+	explicit := resource.Clone()
+	explicit.Provider = "docker"
+
+	if ResourceRevisionForDesired(resource) != ResourceRevisionForDesired(explicit) {
+		t.Fatal("empty provider and explicit docker must produce the same desired resource revision")
+	}
+	if resource.Provider != "" {
+		t.Fatalf("revision calculation mutated empty provider to %q", resource.Provider)
+	}
+	if explicit.Provider != "docker" {
+		t.Fatalf("revision calculation mutated explicit provider to %q", explicit.Provider)
+	}
+}
+
+func TestResourceRevisionForDesired_SameProviderAndInputsStable(t *testing.T) {
+	resource := DesiredResource{
+		ID:       ResourceID{Cluster: "prod", Name: "api"},
+		Provider: "aws",
+		Service: ServiceSpec{
+			Image:       "myapp:v1",
+			Environment: map[string]string{"A": "1"},
+			Ports:       map[string]string{"8080": "80"},
+		},
+		Properties: map[string]any{"tier": "backend"},
+	}
+	original := resource.Clone()
+
+	if ResourceRevisionForDesired(resource) != ResourceRevisionForDesired(original) {
+		t.Fatal("same provider and inputs must produce the same desired resource revision")
+	}
+	if resource.Provider != original.Provider {
+		t.Fatalf("revision calculation mutated provider: got %q, want %q", resource.Provider, original.Provider)
+	}
+}
+
+func TestResourceRevision_NodeShapeUnchangedByProviderWork(t *testing.T) {
+	node := compute.NewNode(
+		compute.WithName("api"),
+		compute.WithImage("nginx:1.27"),
+		compute.WithEnv(map[string]string{"A": "1"}),
+	)
+	before := ResourceRevision(node)
+	after := ResourceRevision(node)
+
+	if before != after {
+		t.Fatal("resource revision must remain deterministic for equivalent compute nodes")
+	}
+}
+
 func TestResourceRevision_PropertyNumericTypesCanonicalize(t *testing.T) {
 	intNode := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", int(2)))
 	int64Node := compute.NewNode(compute.WithName("vpc"), compute.WithProperty("replicas", int64(2)))

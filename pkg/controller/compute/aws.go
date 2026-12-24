@@ -67,6 +67,10 @@ func (a AwsCtrl) nodeStatus(_ context.Context, _ *compute.Node) (compute.Status,
 	return compute.Status(""), legacyAWSUnsupported("nodeStatus")
 }
 
+func (a AwsCtrl) inspectNode(_ context.Context, _ *compute.Node) (*compute.Node, error) {
+	return nil, legacyAWSUnsupported("inspectNode")
+}
+
 func (a AwsCtrl) waitForExit(_ context.Context, _ *compute.Node) (int64, error) {
 	return 0, legacyAWSUnsupported("waitForExit")
 }

@@ -6,6 +6,7 @@ Current bugs, dead code, missing functionality, design concerns, and parity gaps
 
 - **Health monitor treats observation errors as healthy** — a Consul health-query failure returns healthy, hiding workload failures. Tracked by HELIOS-263 (`pkg/service/core/health_monitor.go`).
 - **`WorkerConfig.ProjectDir` is ignored** — worker build paths are hardcoded to `/helios/project`. Deferred low-priority configuration cleanup; no current story.
+- **Provider identity omitted from revisions** — until HELIOS-301/#140, `ConfigRevision` and `ResourceRevisionForDesired` dropped the effective provider, so provider-only changes could be silent noops. Fixed in this branch by including non-default provider identity in both revisions while preserving pre-HELIOS-301 hashes for unchanged `""`/`"docker"` state, so upgrades do not recreate default-provider resources. Because the old hash omitted every provider, the planner also compares recorded `ResourceState.Provider` to catch old non-default state changing to `""`/`"docker"` despite an unchanged legacy hash. Non-default provider state may plan one update when the provider first changes, including toward the default; this entry is retained until merge. Multi-healthcheck coverage remains HELIOS-265, and broad known-issues consolidation remains HELIOS-294.
 
 ## Dead Code
 
@@ -31,6 +32,7 @@ No active story is assigned to these items; they are deferred cleanup unless the
 - **TUI live integration** — deferred to a separate product track; the TUI remains mock-driven.
 - **Read-only AI diagnostics workflow** — deferred to a separate product track, consistent with `docs/requirements.md` and the current backlog's out-of-scope list.
 - **AWS default registration** — deferred; the AWS SDK provider is implemented but `NewDefaultRegistry` remains Docker-only. AWS must be explicitly configured and is not the production default.
+- **Docker ports/env drift observation** — HELIOS-302 / [#141](https://github.com/KyloRilo/helios/issues/141) now emits `status` and the configured image, but intentionally leaves `ports` and `env` out of Docker observations. Ports need a normalized desired/runtime comparison contract; env can contain resolved secrets. See the [Docker key contract](compute-controller.md#generalized-provider-system). This does not change multi-healthcheck coverage, which was separately handled under [HELIOS-265 / PR #127](https://github.com/KyloRilo/helios/pull/127); final indexing belongs to HELIOS-294 / [#110](https://github.com/KyloRilo/helios/issues/110).
 - **Compose/Kubernetes parity expansions** — deferred unless explicitly represented by a backlog story; the lists below are a roadmap, not unowned active bug work.
 
 ## Docker Compose Parity Gaps

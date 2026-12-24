@@ -777,6 +777,176 @@ func TestParsePortsRejectsInvalidSpec(t *testing.T) {
 	}
 }
 
+func newInspectTestDockerCtrl(t *testing.T, handler http.Handler) DockerCtrl {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+
+	api, err := apiClient.New(
+		apiClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
+		apiClient.WithHTTPClient(server.Client()),
+		apiClient.WithVersion("1.51"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = api.Close() })
+
+	sdk, err := sdkclient.New(t.Context(),
+		sdkclient.WithDockerAPI(api),
+		sdkclient.WithHealthCheck(func(context.Context) func(sdkclient.SDKClient) error {
+			return func(sdkclient.SDKClient) error { return nil }
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return DockerCtrl{client: sdk}
+}
+
+func TestDockerCtrlInspectNodeUsesConfiguredImage(t *testing.T) {
+	const secret = "test-secret-do-not-leak"
+	ctrl := newInspectTestDockerCtrl(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/containers/abc/json") {
+			t.Errorf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, `{"message":"not found"}`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"Id":"abc",
+			"Image":"sha256:must-not-be-used",
+			"State":{"Status":"running","Health":{"Status":"healthy"}},
+			"Config":{"Image":"nginx:1.25","Env":["PUBLIC=value","API_TOKEN=`+secret+`"]},
+			"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"}]}}
+		}`)
+	}))
+	node := compute.NewNode(
+		compute.WithId("abc"),
+		compute.WithName("api"),
+		compute.WithScope("app"),
+		compute.WithResourceType(compute.ResContainer),
+		compute.WithStatus(compute.Error),
+	)
+
+	inspected, err := ctrl.inspectNode(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inspected.Name != node.Name || inspected.Id != node.Id || inspected.Scope != node.Scope || inspected.ResourceType != node.ResourceType {
+		t.Fatalf("identity not preserved: %#v", inspected)
+	}
+	if inspected.Status != compute.Up {
+		t.Fatalf("status = %q, want %q", inspected.Status, compute.Up)
+	}
+	if inspected.Image != "nginx:1.25" {
+		t.Fatalf("image = %q, want configured image nginx:1.25", inspected.Image)
+	}
+	if inspected.Image == "sha256:must-not-be-used" {
+		t.Fatal("used top-level image ID instead of configured image")
+	}
+	if len(inspected.Env) != 0 {
+		t.Fatalf("env must not be copied from inspect response: %#v", inspected.Env)
+	}
+	if len(inspected.Ports) != 0 {
+		t.Fatalf("ports must not be copied from inspect response: %#v", inspected.Ports)
+	}
+	if formatted := fmt.Sprintf("%#v", inspected); strings.Contains(formatted, secret) {
+		t.Fatalf("secret leaked in inspected node: %s", formatted)
+	}
+}
+
+func TestDockerCtrlInspectNodeAndNodeStatusParity(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		wantStatus compute.Status
+		wantErr    string
+	}{
+		{
+			name:       "running healthy",
+			body:       `{"State":{"Status":"running","Health":{"Status":"healthy"}},"Config":{"Image":"nginx:1.25"}}`,
+			wantStatus: compute.Up,
+		},
+		{
+			name:       "running unhealthy",
+			body:       `{"State":{"Status":"running","Health":{"Status":"unhealthy"}},"Config":{"Image":"nginx:1.25"}}`,
+			wantStatus: compute.Error,
+		},
+		{
+			name:       "created",
+			body:       `{"State":{"Status":"created"},"Config":{"Image":"nginx:1.25"}}`,
+			wantStatus: compute.Created,
+		},
+		{
+			name:       "exited",
+			body:       `{"State":{"Status":"exited"},"Config":{"Image":"nginx:1.25"}}`,
+			wantStatus: compute.Down,
+		},
+		{
+			name:       "dead",
+			body:       `{"State":{"Status":"dead"},"Config":{"Image":"nginx:1.25"}}`,
+			wantStatus: compute.Down,
+		},
+		{
+			name:    "nil state",
+			body:    `{"State":null,"Config":{"Image":"nginx:1.25"}}`,
+			wantErr: "no state for api",
+		},
+		{
+			name:    "api error",
+			body:    `{"message":"daemon unavailable"}`,
+			wantErr: "inspect api:",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status := http.StatusOK
+			if tc.name == "api error" {
+				status = http.StatusInternalServerError
+			}
+			ctrl := newInspectTestDockerCtrl(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			node := compute.NewNode(compute.WithId("abc"), compute.WithName("api"))
+
+			inspected, inspectErr := ctrl.inspectNode(t.Context(), node)
+			gotStatus, statusErr := ctrl.nodeStatus(t.Context(), node)
+			if tc.wantErr != "" {
+				if inspectErr == nil || !strings.Contains(inspectErr.Error(), tc.wantErr) {
+					t.Fatalf("InspectNode error = %v, want containing %q", inspectErr, tc.wantErr)
+				}
+				if statusErr == nil || !strings.Contains(statusErr.Error(), tc.wantErr) {
+					t.Fatalf("NodeStatus error = %v, want containing %q", statusErr, tc.wantErr)
+				}
+				if inspected != nil {
+					t.Fatalf("InspectNode on error = %#v, want nil", inspected)
+				}
+				if gotStatus != compute.Error {
+					t.Fatalf("NodeStatus status = %q, want %q", gotStatus, compute.Error)
+				}
+				return
+			}
+			if inspectErr != nil {
+				t.Fatalf("InspectNode: %v", inspectErr)
+			}
+			if statusErr != nil {
+				t.Fatalf("NodeStatus: %v", statusErr)
+			}
+			if inspected.Status != tc.wantStatus || gotStatus != tc.wantStatus {
+				t.Fatalf("status parity: InspectNode=%q NodeStatus=%q, want %q", inspected.Status, gotStatus, tc.wantStatus)
+			}
+			if inspected.Status != gotStatus {
+				t.Fatalf("status mismatch: InspectNode=%q NodeStatus=%q", inspected.Status, gotStatus)
+			}
+		})
+	}
+}
+
 func TestCreateNodeComposesVolumeRestartAndResourceHostConfig(t *testing.T) {
 	type createRequest struct {
 		HostConfig struct {

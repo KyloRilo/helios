@@ -103,6 +103,16 @@ func TestAwsCtrlAllShimOperationsReturnUnsupportedErrors(t *testing.T) {
 			},
 		},
 		{
+			name: "inspectNode",
+			call: func(a AwsCtrl) error {
+				node, err := a.inspectNode(t.Context(), testAWSNode(computemodel.Up))
+				if node != nil {
+					return fmt.Errorf("node = %#v, want nil", node)
+				}
+				return err
+			},
+		},
+		{
 			name: "waitForExit",
 			call: func(a AwsCtrl) error {
 				code, err := a.waitForExit(t.Context(), testAWSNode(computemodel.Up))
@@ -213,6 +223,16 @@ func TestAwsCtrlPublicLifecycleOperationsDoNotPanic(t *testing.T) {
 				status, err := c.NodeStatus(t.Context(), testAWSNode(computemodel.Up))
 				if status != computemodel.Status("") {
 					return fmt.Errorf("status = %q, want empty", status)
+				}
+				return err
+			},
+		},
+		{
+			name: "InspectNode",
+			call: func(c ComputeController) error {
+				node, err := c.InspectNode(t.Context(), testAWSNode(computemodel.Up))
+				if node != nil {
+					return fmt.Errorf("node = %#v, want nil", node)
 				}
 				return err
 			},
