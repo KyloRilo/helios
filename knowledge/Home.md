@@ -13,7 +13,7 @@ tags:
 
 # Helios Knowledge Base
 
-> **Migration in progress:** the legacy [`docs/`](../docs/) tree remains the authoritative repository guidance until HELIOS-296 completes cutover. This vault currently contains its foundation only, not the completed subject documentation.
+> **Migration in progress:** the legacy [`docs/`](../docs/) tree remains the authoritative repository guidance until HELIOS-296 completes cutover. This vault currently contains its foundation and a growing set of subject notes, not the completed subject documentation.
 
 Helios is a Go proof-of-concept for orchestrating container and compute workloads from HCL manifests. This vault is being built as a source-verified, maintainable map of the implementation. It is designed to work as plain Markdown in GitHub or an ordinary editor; Obsidian graph, backlink, and property views are optional conveniences.
 
@@ -42,7 +42,7 @@ The vault root holds the navigation, architecture, and consolidated issue index.
 
 Implementation-oriented notes for the major subsystems.
 
-- **Domain Model** — desired, observed, resource, convergence, revision, compute, and error types.
+- [Domain Model](modules/Domain%20Model.md) — desired, observed, resource, convergence, revision, compute, and error types.
 - **Configuration and HCL Evaluation** — evaluation order, variables, locals, functions, dynamic blocks, and configuration loading.
 - **Graph and Planning** — graph topology, dependency ordering, serialization, inspection, and legacy plan diffs.
 - **Infrastructure Runtime** — provider contracts, registries, controllers, builders, construction, expansion, and translation.
