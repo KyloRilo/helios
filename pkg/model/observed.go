@@ -39,7 +39,7 @@ type ObservedResource struct {
 	Health     ResourceHealth    `json:"health"`
 
 	// Attrs contains provider-reported configuration relevant to drift detection.
-	// For a Docker container: image, ports, env, status string, etc.
+	// Keys are provider-defined; see provider-specific observation contracts.
 	Attrs map[string]string `json:"attrs,omitempty"`
 
 	// Declared is true when the resource appears in desired state.

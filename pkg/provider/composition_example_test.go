@@ -132,6 +132,9 @@ func (noopDockerController) RemoveNode(context.Context, *compute.Node) error { r
 func (noopDockerController) NodeStatus(context.Context, *compute.Node) (compute.Status, error) {
 	return compute.Ready, nil
 }
+func (noopDockerController) InspectNode(context.Context, *compute.Node) (*compute.Node, error) {
+	return &compute.Node{Status: compute.Ready}, nil
+}
 func (noopDockerController) WaitForExit(context.Context, *compute.Node) (int64, error) {
 	return 0, nil
 }

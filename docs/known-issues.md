@@ -32,6 +32,7 @@ No active story is assigned to these items; they are deferred cleanup unless the
 - **TUI live integration** — deferred to a separate product track; the TUI remains mock-driven.
 - **Read-only AI diagnostics workflow** — deferred to a separate product track, consistent with `docs/requirements.md` and the current backlog's out-of-scope list.
 - **AWS default registration** — deferred; the AWS SDK provider is implemented but `NewDefaultRegistry` remains Docker-only. AWS must be explicitly configured and is not the production default.
+- **Docker ports/env drift observation** — HELIOS-302 / [#141](https://github.com/KyloRilo/helios/issues/141) now emits `status` and the configured image, but intentionally leaves `ports` and `env` out of Docker observations. Ports need a normalized desired/runtime comparison contract; env can contain resolved secrets. See the [Docker key contract](compute-controller.md#generalized-provider-system). This does not change multi-healthcheck coverage, which was separately handled under [HELIOS-265 / PR #127](https://github.com/KyloRilo/helios/pull/127); final indexing belongs to HELIOS-294 / [#110](https://github.com/KyloRilo/helios/issues/110).
 - **Compose/Kubernetes parity expansions** — deferred unless explicitly represented by a backlog story; the lists below are a roadmap, not unowned active bug work.
 
 ## Docker Compose Parity Gaps
