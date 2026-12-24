@@ -1,4 +1,4 @@
-.PHONY: default build unit race integration-compile integration consul-integration-compile consul-integration fmt-check tidy-check check test-makefile cli up down validate ui
+.PHONY: default build unit race integration-compile integration consul-integration-compile consul-integration metrics-smoke-compile metrics-smoke fmt-check tidy-check check test-makefile cli up down validate ui
 
 CLI_BIN := bin/helios/helios
 
@@ -38,7 +38,13 @@ consul-integration-compile: build
 	go test -run '^$$' ./test/integration/...
 
 consul-integration: build consul-integration-compile
-	HELIOS_CONSUL_FAULT_TESTS=1 go test -v -count=1 -timeout 900s ./test/integration/... -run '^TestBootstrapConsul'
+	HELIOS_CONSUL_FAULT_TESTS=1 go test -v -count=1 -timeout 900s ./test/integration/... -run '^(TestBootstrapConsul|TestConsulTestHelper|TestHelper)'
+
+metrics-smoke-compile: build
+	go test -run '^$$' ./test/integration/...
+
+metrics-smoke: build metrics-smoke-compile
+	go test -v -count=1 -timeout 300s ./test/integration/... -run '^TestContainerizedLeaderServesMetricsWithProductionDefaults$'
 
 test-makefile:
 	./scripts/test-makefile.sh
