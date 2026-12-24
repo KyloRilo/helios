@@ -32,6 +32,7 @@ type Controller interface {
 	StopNode(ctx context.Context, node *compute.Node) error
 	RemoveNode(ctx context.Context, node *compute.Node) error
 	NodeStatus(ctx context.Context, node *compute.Node) (compute.Status, error)
+	InspectNode(ctx context.Context, node *compute.Node) (*compute.Node, error)
 	WaitForExit(ctx context.Context, node *compute.Node) (int64, error)
 }
 
@@ -112,7 +113,7 @@ func (p *Provider) Inspect(ctx context.Context, node *compute.Node) (*model.Obse
 		return &obs, nil
 	}
 
-	status, err := p.controller.NodeStatus(ctx, node)
+	inspected, err := p.controller.InspectNode(ctx, node)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			obs := model.NewNotFoundResource("", node.Name, p.Name(), "inspect")
@@ -121,9 +122,13 @@ func (p *Provider) Inspect(ctx context.Context, node *compute.Node) (*model.Obse
 		return nil, err
 	}
 
+	status := inspected.Status
 	obs := model.NewFoundResource("", node.Name, p.Name(), node.Id, "inspect")
 	obs.ObservedAt = time.Now().UTC()
 	obs.Attrs = map[string]string{"status": string(status)}
+	if inspected.Image != "" {
+		obs.Attrs["image"] = inspected.Image
+	}
 	switch status {
 	case compute.Up:
 		obs.Health = model.HealthHealthy

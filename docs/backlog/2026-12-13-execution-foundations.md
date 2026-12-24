@@ -320,6 +320,8 @@ go vet ./...               PASS
 - [x] Planner revision comparison uses the corrected resource revision rather than a cluster-wide revision as a proxy.
 - [x] Tests cover typed properties, `ResourceRef`, every field class, and marshal/unmarshal stability.
 
+> **Qualification (2026-12-23, HELIOS-301/#140):** the completed claim above did not include provider identity: both `ConfigRevision` and `ResourceRevisionForDesired` dropped it, so provider-only changes could be invisible. HELIOS-301 adds provider identity to both revision inputs only when it changes the effective hash: `""` and `"docker"` remain equivalent and preserve their pre-HELIOS-301 hashes, while non-default providers are distinguishable and provider-only changes alter the revision. Unchanged empty/explicit-docker state therefore stays noop across upgrade. Because the pre-change hash omitted provider for every provider, old non-default state can have the same legacy `ResourceState.DesiredRev` as old default state; the planner additionally uses the recorded `ResourceState.Provider` so old non-default state changing to `""`/`"docker"` still updates instead of silently nooping. Non-default provider state may plan one update when its provider first changes, including toward the default; genuinely unchanged default-provider state remains noop. The synthetic/non-SHA revision compatibility path stays provider-independent. Multi-healthcheck coverage remains owned by HELIOS-265; the historical criteria above are qualified, not rewritten.
+
 ### Verification
 
 ```text

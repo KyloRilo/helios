@@ -2,23 +2,29 @@ package docker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/containerd/errdefs"
 )
 
 type fakeController struct {
-	created  map[string]*compute.Node
-	started  map[string]bool
-	stopped  map[string]bool
-	removed  map[string]bool
-	networks map[string]bool
-	built    []*compute.Node
+	created    map[string]*compute.Node
+	started    map[string]bool
+	stopped    map[string]bool
+	removed    map[string]bool
+	networks   map[string]bool
+	built      []*compute.Node
+	inspected  *compute.Node
+	inspectErr error
 }
 
 func newFakeController() *fakeController {
@@ -93,6 +99,22 @@ func (f *fakeController) NodeStatus(_ context.Context, node *compute.Node) (comp
 	return compute.Up, nil
 }
 
+func (f *fakeController) InspectNode(_ context.Context, node *compute.Node) (*compute.Node, error) {
+	if f.inspectErr != nil {
+		return nil, f.inspectErr
+	}
+	if f.inspected != nil {
+		inspected := *f.inspected
+		return &inspected, nil
+	}
+	if created := f.created[node.Name]; created != nil {
+		inspected := *created
+		inspected.Status = compute.Up
+		return &inspected, nil
+	}
+	return &compute.Node{Name: node.Name, Id: node.Id, Scope: node.Scope, ResourceType: node.ResourceType, Status: compute.Up}, nil
+}
+
 func (f *fakeController) WaitForExit(_ context.Context, _ *compute.Node) (int64, error) {
 	return 0, nil
 }
@@ -155,6 +177,169 @@ func TestProviderLifecycle(t *testing.T) {
 	}
 	if !fake.removed["api"] {
 		t.Fatal("expected remove call")
+	}
+}
+
+func TestProviderInspectPopulatesDockerAttrs(t *testing.T) {
+	fake := newFakeController()
+	fake.inspected = &compute.Node{
+		Name:         "api",
+		Id:           "container-123",
+		Scope:        "app",
+		ResourceType: compute.ResContainer,
+		Status:       compute.Up,
+		Image:        "nginx:1.25",
+		Ports:        compute.Ports{"8080": "80"},
+		Env:          map[string]string{"API_TOKEN": "test-secret-do-not-leak"},
+	}
+	provider, _ := NewWithController(fake)
+	node := compute.NewNode(compute.WithName("api"))
+	node.Id = "container-123"
+
+	obs, err := provider.Inspect(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs.Status != model.ObsFound || obs.Health != model.HealthHealthy {
+		t.Fatalf("unexpected observation: %#v", obs)
+	}
+	if obs.Attrs["status"] != string(compute.Up) {
+		t.Fatalf("status attr = %q, want %q", obs.Attrs["status"], compute.Up)
+	}
+	if obs.Attrs["image"] != "nginx:1.25" {
+		t.Fatalf("image attr = %q, want nginx:1.25", obs.Attrs["image"])
+	}
+}
+
+func TestProviderInspectOmitsEmptyImage(t *testing.T) {
+	fake := newFakeController()
+	fake.inspected = &compute.Node{Name: "api", Id: "container-123", Status: compute.Created}
+	provider, _ := NewWithController(fake)
+	node := compute.NewNode(compute.WithName("api"))
+	node.Id = "container-123"
+
+	obs, err := provider.Inspect(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := obs.Attrs["image"]; ok {
+		t.Fatalf("image attr must be omitted when configured image is empty: %#v", obs.Attrs)
+	}
+	if obs.Attrs["status"] != string(compute.Created) {
+		t.Fatalf("status attr = %q, want %q", obs.Attrs["status"], compute.Created)
+	}
+}
+
+func TestProviderInspectNotFoundSemantics(t *testing.T) {
+	fake := newFakeController()
+	fake.inspectErr = fmt.Errorf("inspect missing: %w", errdefs.ErrNotFound)
+	provider, _ := NewWithController(fake)
+	node := compute.NewNode(compute.WithName("api"))
+	node.Id = "missing"
+
+	obs, err := provider.Inspect(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obs.Status != model.ObsNotFound {
+		t.Fatalf("status = %q, want %q", obs.Status, model.ObsNotFound)
+	}
+	if obs.ID.Name != "api" {
+		t.Fatalf("name = %q, want api", obs.ID.Name)
+	}
+}
+
+func TestProviderInspectImageDriftDefaultComparator(t *testing.T) {
+	fake := newFakeController()
+	fake.inspected = &compute.Node{Name: "api", Id: "container-123", Status: compute.Up, Image: "nginx:1.24"}
+	provider, _ := NewWithController(fake)
+	node := compute.NewNode(compute.WithName("api"))
+	node.Id = "container-123"
+
+	obs, err := provider.Inspect(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desired := &model.DesiredState{
+		ClusterName: "prod",
+		Resources: []model.DesiredResource{{
+			ID:       model.ResourceID{Cluster: "prod", Name: "api"},
+			Provider: "docker",
+			Service:  model.ServiceSpec{Image: "nginx:1.25"},
+		}},
+	}
+	want := []infra.DriftField{{Field: "image", Expected: "nginx:1.25", Actual: "nginx:1.24"}}
+	if got := (infra.DefaultComparator{}).Compare(&desired.Resources[0], obs); !reflect.DeepEqual(got, want) {
+		t.Fatalf("DefaultComparator fields = %#v, want %#v", got, want)
+	}
+
+	observed := model.NewObservedState("prod", "test")
+	observed.AddResource(*obs)
+	report := infra.NewDriftDetector().Detect(desired, observed)
+	if len(report.Drifted) != 1 {
+		t.Fatalf("drifted = %d, want 1 (%#v)", len(report.Drifted), report)
+	}
+	if !reflect.DeepEqual(report.Drifted[0].Fields, want) {
+		t.Fatalf("drift fields = %#v, want %#v", report.Drifted[0].Fields, want)
+	}
+}
+
+func TestProviderInspectPortsAndEnvAreIntentionallyAbsent(t *testing.T) {
+	const secret = "test-secret-do-not-leak"
+	fake := newFakeController()
+	fake.inspected = &compute.Node{
+		Name:   "api",
+		Id:     "container-123",
+		Status: compute.Up,
+		Image:  "nginx:1.25",
+		Ports:  compute.Ports{"8080": "80"},
+		Env:    map[string]string{"API_TOKEN": secret},
+	}
+	provider, _ := NewWithController(fake)
+	node := compute.NewNode(compute.WithName("api"))
+	node.Id = "container-123"
+
+	obs, err := provider.Inspect(t.Context(), node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := obs.Attrs["ports"]; ok {
+		t.Fatalf("ports must not be observed: %#v", obs.Attrs)
+	}
+	if _, ok := obs.Attrs["env"]; ok {
+		t.Fatalf("env must not be observed: %#v", obs.Attrs)
+	}
+	if formatted := fmt.Sprintf("%v", obs.Attrs); strings.Contains(formatted, secret) {
+		t.Fatalf("secret leaked in attrs: %s", formatted)
+	}
+	attrsJSON, err := json.Marshal(obs.Attrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(attrsJSON), secret) {
+		t.Fatalf("secret leaked in marshaled attrs: %s", attrsJSON)
+	}
+
+	desired := &model.DesiredState{
+		ClusterName: "prod",
+		Resources: []model.DesiredResource{{
+			ID:       model.ResourceID{Cluster: "prod", Name: "api"},
+			Provider: "docker",
+			Service: model.ServiceSpec{
+				Image:       "nginx:1.25",
+				Ports:       map[string]string{"9090": "90"},
+				Environment: map[string]string{"API_TOKEN": secret},
+			},
+		}},
+	}
+	observed := model.NewObservedState("prod", "test")
+	observed.AddResource(*obs)
+	report := infra.NewDriftDetector().Detect(desired, observed)
+	if report.HasDrift() {
+		t.Fatalf("ports/env-only differences must not be drift: %#v", report.Drifted)
+	}
+	if len(report.Clean) != 1 {
+		t.Fatalf("clean = %d, want 1 (%#v)", len(report.Clean), report)
 	}
 }
 
@@ -500,6 +685,23 @@ func TestProviderDockerLifecycle(t *testing.T) {
 	}
 	if obs.Status != model.ObsFound || obs.Health != model.HealthHealthy {
 		t.Fatalf("unexpected observation: %#v", obs)
+	}
+	if got := obs.Attrs["image"]; got != "alpine:latest" {
+		t.Fatalf("image attr = %q, want configured image %q", got, "alpine:latest")
+	}
+	if got := obs.Attrs["status"]; got != string(compute.Up) {
+		t.Fatalf("status attr = %q, want %q", got, compute.Up)
+	}
+	if _, ok := obs.Attrs["ports"]; ok {
+		t.Fatalf("ports must not be observed: %#v", obs.Attrs)
+	}
+	if _, ok := obs.Attrs["env"]; ok {
+		t.Fatalf("env must not be observed: %#v", obs.Attrs)
+	}
+	for key := range obs.Attrs {
+		if key != "image" && key != "status" {
+			t.Fatalf("unexpected attr %q must not be observed: %#v", key, obs.Attrs)
+		}
 	}
 	if err := provider.Stop(ctx, node); err != nil {
 		t.Fatalf("stop: %v", err)
