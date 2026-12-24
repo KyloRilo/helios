@@ -19,20 +19,6 @@ import (
 
 const consulFaultGate = "HELIOS_CONSUL_FAULT_TESTS"
 
-func TestMain(m *testing.M) {
-	if os.Getenv(consul.HelperGate) == "1" {
-		os.Exit(consul.RunHelperProcess())
-	}
-	os.Exit(m.Run())
-}
-
-func TestHelperProcessBootstrapLock(t *testing.T) {
-	if os.Getenv(consul.HelperGate) != "1" {
-		return
-	}
-	os.Exit(consul.RunHelperProcess())
-}
-
 func faultConsulTest(t *testing.T, nodes int) (*consul.TestCluster, string, map[string]*api.Client, func()) {
 	t.Helper()
 	if testing.Short() {
@@ -378,19 +364,13 @@ func TestBootstrapConsulCrashExpiryAndLockDelayRecovery(t *testing.T) {
 	defer cleanup()
 	lockCluster := uniqueCluster(runID, "crash")
 	addr := cluster.Addrs[cluster.Nodes[0]]
-	cmd, helper, err := consul.StartHelperProcess(addr, lockCluster, 15*time.Second)
-	if err != nil {
-		t.Fatalf("ENV_SETUP_FAILURE: %v", err)
-	}
+	helper := startCrashHelper(t, cluster, runID, lockCluster)
 	killAt := time.Now()
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatalf("kill helper: %v", err)
-	}
-	_, _ = cmd.Process.Wait()
+	killCrashHelper(t, helper)
 	client := clients[cluster.Nodes[0]]
 	deadline := time.Now().Add(45 * time.Second)
 	for {
-		entry, _, err := client.Session().Info(helper.Session, nil)
+		entry, _, err := client.Session().Info(helper.helper.Session, nil)
 		if err != nil {
 			t.Fatalf("ENV_SETUP_FAILURE: session info: %v", err)
 		}
@@ -498,13 +478,9 @@ func TestBootstrapConsulWaiterRecoversAfterExpiry(t *testing.T) {
 	defer cleanup()
 	lockCluster := uniqueCluster(runID, "waiter")
 	addr := cluster.Addrs[cluster.Nodes[0]]
-	cmd, _, err := consul.StartHelperProcess(addr, lockCluster, 15*time.Second)
-	if err != nil {
-		t.Fatalf("ENV_SETUP_FAILURE: %v", err)
-	}
+	helper := startCrashHelper(t, cluster, runID, lockCluster)
 	start := time.Now()
-	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
+	killCrashHelper(t, helper)
 	ctrl, err := consul.Controller(addr)
 	if err != nil {
 		t.Fatalf("ENV_SETUP_FAILURE: %v", err)

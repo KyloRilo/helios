@@ -40,7 +40,10 @@ make gen-proto
 depends on both checks, so `make`, `make unit`, `make race`, and the
 integration targets all inherit the same prerequisites. `test-makefile` uses
 `make -n` to verify target ordering and confirms hygiene checks do not alter
-`go.mod` or `go.sum`. `gen-proto` is the only Make target that intentionally
+`go.mod` or `go.sum`. Make consumes one `$` in recipe text, so the
+`metrics-smoke` regex end anchor is written as `$$` in the Makefile to pass a
+literal `$` to the shell; the dry-run assertion fails if only the make-expanded
+form is present. `gen-proto` is the only Make target that intentionally
 mutates generated source; keep it out of read-only CI paths.
 
 Parallel `make -j` is safe for independent targets that do not share output
@@ -65,6 +68,12 @@ go test -v -run TestCreateNodeSuccess ./pkg/controller/compute/
 
 # Run Docker integration tests (requires Docker, 10min timeout)
 make integration
+
+# Run real-Consul fault tests and Docker-only helper lifecycle tests
+make consul-integration
+
+# Run the production-default leader metrics smoke test (requires Docker)
+make metrics-smoke
 
 # Equivalent to `make unit`, bypassing Make prerequisites
 go test ./pkg/... ./cmd/...
@@ -119,7 +128,7 @@ GitHub Actions (`.github/workflows/ci.yml`):
 - **Triggers:** push/PR to `master` and manual `workflow_dispatch`
 - **Environment:** Go version from `go.mod` (`1.26.0`), installed through the repository-local `.github/actions/setup-go` composite action with module/build caching enabled.
 - **Jobs:** `build` → `make build` (hygiene checks + `go build ./...`); `unit` → `go test ./pkg/... ./cmd/...`; `race` → `go test -race ./pkg/... ./cmd/...`; `integration-compile` → compile-only for `./test/integration/...`
-- **Docker integration:** the separate `.github/workflows/docker-integration.yml` runs `make integration` on a cron schedule (`0 6 * * *`, 06:00 UTC daily) against the default branch, and on manual `workflow_dispatch`. It is the only job in that workflow, so nightly runs do not repeat the build/unit/race jobs. It has no `pull_request` trigger, so untrusted fork code does not receive repository secrets, and a 15-minute timeout. To rerun a failed integration pass, open the Docker integration workflow in GitHub Actions and choose **Run workflow**, or use `gh workflow run "Docker integration" --ref master`.
+- **Docker integration:** the separate `.github/workflows/docker-integration.yml` runs on a cron schedule (`0 6 * * *`, 06:00 UTC daily) against the default branch and on manual `workflow_dispatch`. Its `docker-integration` job runs `make integration`; its `consul-integration` job runs `make consul-integration` and then `make metrics-smoke`, covering real-Consul fault tests, Docker-only helper lifecycle tests, and the production-default leader metrics scrape. These jobs do not repeat the build/unit/race jobs, do not run on pull requests, and have a 15-minute timeout. To rerun a failed integration pass, open the Docker integration workflow in GitHub Actions and choose **Run workflow**, or use `gh workflow run "Docker integration" --ref master`.
 - **Go toolchain updates:** change `go.mod`; the composite action uses `go-version-file`, so all CI jobs follow without editing each workflow.
 - **Not in CI:** proto generation, linting
 

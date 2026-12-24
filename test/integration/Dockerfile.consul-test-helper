@@ -1,0 +1,18 @@
+FROM golang:1.26.0 AS builder
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY pkg/ pkg/
+COPY internal/ internal/
+COPY cmd/consul-test-helper/ cmd/consul-test-helper/
+
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -a -tags netgo -o /out/consul-test-helper ./cmd/consul-test-helper
+
+FROM scratch
+
+COPY --from=builder /out/consul-test-helper /usr/local/bin/consul-test-helper
+
+ENTRYPOINT ["/usr/local/bin/consul-test-helper"]
