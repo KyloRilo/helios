@@ -1,7 +1,7 @@
 package actor
 
 import (
-	"errors"
+	"fmt"
 	"net"
 	"testing"
 )
@@ -63,17 +63,28 @@ func TestInitOtelNoopDoesNotStartListener(t *testing.T) {
 }
 
 func TestInitOtelReportsAndFailsOnOccupiedMetricsPort(t *testing.T) {
-	bindErr := errors.New("address already in use")
+	preexisting, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("bind injected metrics port: %v", err)
+	}
+	t.Cleanup(func() { _ = preexisting.Close() })
+	port := preexisting.Addr().(*net.TCPAddr).Port
+	addr := fmt.Sprintf(":%d", port)
+
+	listener, err := net.Listen("tcp", addr)
+	if err == nil {
+		_ = listener.Close()
+		t.Fatalf("pre-existing bind on %s was not detected", addr)
+	}
+
 	var observed ListenerState
-	_, err := initOtel(t.Context(), OtelConfig{
+	telemetry := &TelemetryConfig{
+		ListenerObserver: func(state ListenerState) { observed = state },
+	}
+	_, err = initOtel(t.Context(), OtelConfig{
 		ServiceName: "test",
-		MetricsPort: 2222,
-		Telemetry: &TelemetryConfig{
-			Listen: func(network, addr string) (net.Listener, error) {
-				return nil, bindErr
-			},
-			ListenerObserver: func(state ListenerState) { observed = state },
-		},
+		MetricsPort: port,
+		Telemetry:   telemetry,
 	})
 	if err == nil {
 		t.Fatal("expected occupied metrics port to fail")
@@ -81,11 +92,24 @@ func TestInitOtelReportsAndFailsOnOccupiedMetricsPort(t *testing.T) {
 	if observed.Started {
 		t.Fatal("listener unexpectedly started")
 	}
-	if !errors.Is(observed.Err, bindErr) {
-		t.Fatalf("listener error = %v, want %v", observed.Err, bindErr)
+	if observed.Err == nil {
+		t.Fatal("listener error was discarded")
 	}
-	if observed.Addr != ":2222" {
-		t.Fatalf("listener address = %q, want :2222", observed.Addr)
+	if observed.Addr != addr {
+		t.Fatalf("listener address = %q, want %q", observed.Addr, addr)
+	}
+	if telemetry.Gatherer == nil {
+		t.Fatal("telemetry did not expose its isolated gatherer")
+	}
+	if err := preexisting.Close(); err != nil {
+		t.Fatalf("release pre-existing %s listener: %v", addr, err)
+	}
+	listener, err = net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatalf("new listener/bind state remains on %s after failed initialization: %v", addr, err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatalf("release %s bind probe: %v", addr, err)
 	}
 }
 

@@ -44,7 +44,7 @@ metrics-smoke-compile: build
 	go test -run '^$$' ./test/integration/...
 
 metrics-smoke: build metrics-smoke-compile
-	go test -v -count=1 -timeout 300s ./test/integration/... -run '^TestContainerizedLeaderServesMetricsWithProductionDefaults$'
+	go test -v -count=1 -timeout 300s ./test/integration/... -run '^TestContainerizedLeaderServesMetricsWithProductionDefaults$$'
 
 test-makefile:
 	./scripts/test-makefile.sh

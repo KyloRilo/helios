@@ -40,7 +40,10 @@ make gen-proto
 depends on both checks, so `make`, `make unit`, `make race`, and the
 integration targets all inherit the same prerequisites. `test-makefile` uses
 `make -n` to verify target ordering and confirms hygiene checks do not alter
-`go.mod` or `go.sum`. `gen-proto` is the only Make target that intentionally
+`go.mod` or `go.sum`. Make consumes one `$` in recipe text, so the
+`metrics-smoke` regex end anchor is written as `$$` in the Makefile to pass a
+literal `$` to the shell; the dry-run assertion fails if only the make-expanded
+form is present. `gen-proto` is the only Make target that intentionally
 mutates generated source; keep it out of read-only CI paths.
 
 Parallel `make -j` is safe for independent targets that do not share output
