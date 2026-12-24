@@ -162,14 +162,17 @@ func NewDesiredState(cluster HCluster) *DesiredState {
 	return ds
 }
 
-func desiredResourceFromService(clusterName string, svc HService) DesiredResource {
-	provider := svc.Provider
+func effectiveProvider(provider string) string {
 	if provider == "" {
-		provider = "docker"
+		return "docker"
 	}
+	return provider
+}
+
+func desiredResourceFromService(clusterName string, svc HService) DesiredResource {
 	r := DesiredResource{
 		ID:        ResourceID{Cluster: clusterName, Name: svc.Name},
-		Provider:  provider,
+		Provider:  effectiveProvider(svc.Provider),
 		DependsOn: svc.DependsOn,
 		Service: ServiceSpec{
 			Image:       svc.Image,
