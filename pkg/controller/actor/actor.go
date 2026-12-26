@@ -83,9 +83,11 @@ func (cc *ActorSysController) shutdownClient() {
 	if cc.cluster == nil {
 		return
 	}
-	if cc.cluster.Config.ClusterProvider != nil {
-		_ = cc.cluster.Config.ClusterProvider.Shutdown(true)
-	}
+	// Do not call cluster.Shutdown: it touches the Gossiper that StartClient
+	// never starts. Do not call ClusterProvider.Shutdown either: its Consul
+	// monitor goroutine races with the provider's shutdown flag, and client
+	// callers exit immediately after this method. Member shutdown keeps the
+	// full graceful cluster shutdown path.
 	if cc.cluster.IdentityLookup != nil {
 		cc.cluster.IdentityLookup.Shutdown()
 	}
