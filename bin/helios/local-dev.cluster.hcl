@@ -140,9 +140,9 @@ service:
 object "worker_cfg" {
   for_each = range(var.worker_count)
   body = <<-EOT
-  name         = ${local.worker_names[each.value]}
+  name         = "${local.worker_names[each.value]}"
   cluster_name = "helios"
-  host         = ${local.worker_names[each.value]}
+  host         = "${local.worker_names[each.value]}"
   port         = 6331
   project_dir  = "/helios/project"
   EOT
@@ -157,8 +157,8 @@ cluster "local-dev" {
     ports = {
       "8200" = "8200"
     }
+    env_file = "test/integration/testdata/local-dev-vault.env"
     environment = {
-      "VAULT_DEV_ROOT_TOKEN_ID"  = var.vault_token
       "VAULT_DEV_LISTEN_ADDRESS" = "0.0.0.0:8200"
       "SKIP_SETCAP"              = "true"
     }
@@ -237,12 +237,11 @@ cluster "local-dev" {
         object.leader_cfg[each.value].path = "/helios/config/config.hcl"
         "/var/run/docker.sock"             = "/var/run/docker.sock"
       }
+      env_file = "test/integration/testdata/local-dev-leader.env"
       environment = {
         "CONSUL_RETRY_JOIN" = local.consul_join
         "CONSUL_NODE_NAME"  = local.leader_names[each.value]
-        "CONSUL_HTTP_TOKEN" = var.consul_token
         "VAULT_ADDR"        = "http://vault:8200"
-        "VAULT_TOKEN"       = var.vault_token
       }
 
       healthcheck "leader-metrics" {
@@ -272,10 +271,10 @@ cluster "local-dev" {
         object.worker_cfg[each.value].path = "/helios/config/config.hcl"
         "/var/run/docker.sock"             = "/var/run/docker.sock"
       }
+      env_file = "test/integration/testdata/local-dev-worker.env"
       environment = {
         "CONSUL_RETRY_JOIN" = local.consul_join
         "CONSUL_NODE_NAME"  = local.worker_names[each.value]
-        "CONSUL_HTTP_TOKEN" = var.consul_token
       }
 
       depends_on = concat(local.leader_names, local.consul_names, [service.otel-collector, service.vault])

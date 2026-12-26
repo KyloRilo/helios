@@ -382,6 +382,33 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	if services[0].Name != "vault" {
 		t.Errorf("service[0]: expected %q but got %q", "vault", services[0].Name)
 	}
+	if _, err := conf.Clusters[0].IsValid(); err != nil {
+		t.Fatalf("local-dev cluster must be valid: %v", err)
+	}
+
+	envFixtures := map[string][]string{
+		"test/integration/testdata/local-dev-vault.env":  {"VAULT_DEV_ROOT_TOKEN_ID"},
+		"test/integration/testdata/local-dev-leader.env": {"CONSUL_HTTP_TOKEN", "VAULT_TOKEN"},
+		"test/integration/testdata/local-dev-worker.env": {"CONSUL_HTTP_TOKEN"},
+	}
+	for name, keys := range envFixtures {
+		content, err := os.ReadFile(filepath.Join(cwd, "../..", name))
+		if err != nil {
+			t.Fatalf("read env fixture %s: %v", name, err)
+		}
+		for _, key := range keys {
+			if !strings.Contains(string(content), key+"=") {
+				t.Errorf("env fixture %s missing %s", name, key)
+			}
+		}
+	}
+	for _, svc := range services {
+		for _, key := range []string{"VAULT_DEV_ROOT_TOKEN_ID", "CONSUL_HTTP_TOKEN", "VAULT_TOKEN"} {
+			if _, ok := svc.Environment[key]; ok {
+				t.Errorf("service %s must not inline sensitive environment key %s", svc.Name, key)
+			}
+		}
+	}
 
 	if services[1].Name != "otel-collector" {
 		t.Errorf("service[1]: expected %q but got %q", "otel-collector", services[1].Name)

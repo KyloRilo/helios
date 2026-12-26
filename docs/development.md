@@ -185,16 +185,18 @@ This tests that the dependency graph correctly orders operations (level 0: redis
 
 `test/integration/local_dev_cluster_test.go` (`TestLocalDevClusterLifecycle`) performs a full end-to-end test of the local-dev cluster bootstrap:
 
-1. Builds the CLI binary
-2. Runs `helios up` against the local-dev manifest (builds bootstrap leader image, starts it)
-3. Waits up to 5 minutes for all 9 containers to come up (vault, otel, 3 consul, 3 leaders, 1 worker)
+1. Builds the CLI binary and removes local `.helios` state from the project root, manifest, and integration-test working directories so repeated runs cannot reuse durable operations
+2. Runs the bootstrap manifest with `host_dir` and `cluster_manifest` pointing at the local-dev fixture. Synthetic test-only Vault/Consul tokens live in `test/integration/testdata/*.env` and are attached with `env_file`; do not replace them with real credentials or inline sensitive literals
+3. Waits up to 5 minutes for all 10 containers to come up (vault, otel, 3 consul, 3 leaders, 2 workers)
 4. Runs post-startup validators:
-   - **AllContainersRunning** — all 9 containers in `running` state
+   - **AllContainersRunning** — all 10 containers in `running` state
    - **ConsulHasLeader** — consul cluster has an elected leader
-   - **ConsulServicesRegistered** — helios-leader-1 registered in consul catalog
+   - **ConsulServicesRegistered** — the `helios` leader service is registered in the consul catalog
    - **VaultHealthy** — vault responds 200 on health endpoint
-   - **BootstrapLeaderAlive** — helios-leader-1 is running without excessive restarts
+   - **BootstrapLeaderAlive** — helios-1 is running without excessive restarts
    - **StateFileExists** — cluster state exists in file or consul KV
 5. Runs `helios down` and verifies all containers are removed
+
+The `env_file` paths resolve relative to the invoking project root and must remain mounted at `/helios/project` inside the bootstrap leader; running the manifest from an unrelated working directory requires equivalent path remapping. The lifecycle currently reaches all startup validators; teardown is blocked by the pre-existing Proto.Actor `Gossiper.SetState` nil-pointer panic after `helios down` starts an actor client (`pkg/controller/actor/actor.go:65`).
 
 Skipped in `-short` mode. Requires Docker daemon access. Run via `make integration`.

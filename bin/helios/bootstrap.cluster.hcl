@@ -30,13 +30,12 @@ cluster "helios-bootstrap" {
     }
 
     hostname = "helios-bootstrap"
+    env_file = "test/integration/testdata/local-dev-bootstrap.env"
 
     environment = {
       "HELIOS_BOOTSTRAP" = "true"
       "HELIOS_HOST_DIR"  = var.host_dir
-      "CONSUL_HTTP_TOKEN" = var.consul_token
-      "VAULT_ADDR"        = "http://vault:8200"
-      "VAULT_TOKEN"       = var.vault_token
+      "VAULT_ADDR"       = "http://vault:8200"
     }
 
     volumes = {
