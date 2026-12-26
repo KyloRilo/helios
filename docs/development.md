@@ -76,6 +76,15 @@ make metrics-smoke
 go test ./pkg/... ./cmd/...
 ```
 
+Ordinary tests must not open host TCP listeners. They exercise telemetry through
+`TelemetryConfig.Listen`, including injected bind failures and the production
+`:2222` default, without calling `net.Listen` or `http.ListenAndServe`. The
+repo-scoped audit in `pkg/service/leader/ordinary_test_listener_audit_test.go`
+rejects direct listener calls outside `test/integration`, with narrow allowlist
+entries for the production telemetry listener and the integration-only Consul
+fault proxy. Container-scoped tests that need real networking stay under
+`test/integration` and run through the Docker-enabled targets.
+
 ## Composition-root failure tests
 
 CLI and leader startup depend on `provider.RegistryFactory` rather than calling `NewDefaultRegistry` directly. Tests replace the factory to prove that provider initialization failure is wrapped with the `provider registry initialization` phase and prevents `CoreService`/`LeaderService` construction in both leader modes. A subprocess test also verifies that `helios up` exits non-zero on registry failure. Provider initialization errors preserve `Unwrap` for `errors.Is`/`errors.As`. Before text reaches the CLI or logs, the display string replaces values for common secret keys (including `secret`, `token`, `password`, `passwd`, `api_key`, `apikey`, `access_key`, `access_key_id`, `session_token`, `secret_access_key`, `client_secret`, and provider-prefixed variants such as `aws_secret_access_key`/`gcp_api_key`) in `key=value`, `key: value`, and quoted JSON key/value forms with `[REDACTED]` (quoted values are supported), and replaces AWS `AKIA...`/`ASIA...` access-key IDs with `[REDACTED]`. This is a best-effort filter, not a guarantee against arbitrary secret formats.

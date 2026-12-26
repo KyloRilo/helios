@@ -1,6 +1,7 @@
 package actor
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -62,54 +63,51 @@ func TestInitOtelNoopDoesNotStartListener(t *testing.T) {
 	}
 }
 
-func TestInitOtelReportsAndFailsOnOccupiedMetricsPort(t *testing.T) {
-	preexisting, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatalf("bind injected metrics port: %v", err)
-	}
-	t.Cleanup(func() { _ = preexisting.Close() })
-	port := preexisting.Addr().(*net.TCPAddr).Port
-	addr := fmt.Sprintf(":%d", port)
-
-	listener, err := net.Listen("tcp", addr)
-	if err == nil {
-		_ = listener.Close()
-		t.Fatalf("pre-existing bind on %s was not detected", addr)
-	}
+func TestInitOtelReportsInjectedBindFailure(t *testing.T) {
+	const port = 23456
+	wantAddr := fmt.Sprintf(":%d", port)
+	bindErr := errors.New("injected metrics bind failure")
+	listenCalls := 0
 
 	var observed ListenerState
 	telemetry := &TelemetryConfig{
+		Listen: func(network, addr string) (net.Listener, error) {
+			listenCalls++
+			if network != "tcp" {
+				t.Fatalf("listener network = %q, want tcp", network)
+			}
+			if addr != wantAddr {
+				t.Fatalf("listener address = %q, want %q", addr, wantAddr)
+			}
+			return nil, bindErr
+		},
 		ListenerObserver: func(state ListenerState) { observed = state },
 	}
-	_, err = initOtel(t.Context(), OtelConfig{
+	providers, err := initOtel(t.Context(), OtelConfig{
 		ServiceName: "test",
 		MetricsPort: port,
 		Telemetry:   telemetry,
 	})
 	if err == nil {
-		t.Fatal("expected occupied metrics port to fail")
+		t.Fatal("expected injected metrics bind failure")
+	}
+	if providers != nil {
+		t.Fatalf("failed initialization returned providers: %+v", providers)
+	}
+	if listenCalls != 1 {
+		t.Fatalf("listener bind attempts = %d, want 1", listenCalls)
 	}
 	if observed.Started {
-		t.Fatal("listener unexpectedly started")
+		t.Fatal("bind failure started a listener")
 	}
-	if observed.Err == nil {
-		t.Fatal("listener error was discarded")
+	if !errors.Is(observed.Err, bindErr) {
+		t.Fatalf("listener error = %v, want injected bind failure", observed.Err)
 	}
-	if observed.Addr != addr {
-		t.Fatalf("listener address = %q, want %q", observed.Addr, addr)
+	if observed.Addr != wantAddr {
+		t.Fatalf("listener address = %q, want %q", observed.Addr, wantAddr)
 	}
 	if telemetry.Gatherer == nil {
 		t.Fatal("telemetry did not expose its isolated gatherer")
-	}
-	if err := preexisting.Close(); err != nil {
-		t.Fatalf("release pre-existing %s listener: %v", addr, err)
-	}
-	listener, err = net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("new listener/bind state remains on %s after failed initialization: %v", addr, err)
-	}
-	if err := listener.Close(); err != nil {
-		t.Fatalf("release %s bind probe: %v", addr, err)
 	}
 }
 
@@ -119,6 +117,9 @@ func TestInitOtelDefaultStartsListener(t *testing.T) {
 	var observed ListenerState
 	telemetry := &TelemetryConfig{
 		Listen: func(network, addr string) (net.Listener, error) {
+			if network != "tcp" {
+				t.Fatalf("listener network = %q, want tcp", network)
+			}
 			if addr != ":2222" {
 				t.Fatalf("listener address = %q, want :2222", addr)
 			}
