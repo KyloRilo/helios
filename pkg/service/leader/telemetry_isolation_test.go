@@ -11,12 +11,22 @@ import (
 	"github.com/KyloRilo/helios/pkg/service/core"
 )
 
-const defaultMetricsAddr = ":2222"
-
 func TestNonStubLeaderDetectsPreexistingMetricsBind(t *testing.T) {
-	preexisting := holdMetricsPort(t)
+	preexisting, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("hold injected metrics port: %v", err)
+	}
 	t.Cleanup(func() { _ = preexisting.Close() })
-	requireMetricsPortBound(t)
+	addr := preexisting.Addr().String()
+	requireBound := func() {
+		t.Helper()
+		listener, err := net.Listen("tcp", addr)
+		if err == nil {
+			_ = listener.Close()
+			t.Fatalf("pre-existing listener on configured metrics address %s was not detected", addr)
+		}
+	}
+	requireBound()
 
 	var observed []actor.ListenerState
 	telemetry := &actor.TelemetryConfig{
@@ -47,50 +57,28 @@ func TestNonStubLeaderDetectsPreexistingMetricsBind(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("NewLeader with pre-existing %s bind: %v", defaultMetricsAddr, err)
+		t.Fatalf("NewLeader with pre-existing configured metrics address %s: %v", addr, err)
 	}
 	if leader == nil {
 		t.Fatal("expected leader")
 	}
 	if len(observed) != 0 {
-		t.Fatalf("no-op telemetry attempted listener setup with pre-existing %s bind: %+v", defaultMetricsAddr, observed)
+		t.Fatalf("no-op telemetry attempted listener setup with pre-existing configured metrics address %s: %+v", addr, observed)
 	}
 	if state := leader.clusterCtrl.MetricsListenerState(); state.Started || state.Addr != "" || state.Err != nil {
-		t.Fatalf("no-op telemetry reached listener setup with pre-existing %s bind: %+v", defaultMetricsAddr, state)
+		t.Fatalf("no-op telemetry reached listener setup with pre-existing configured metrics address %s: %+v", addr, state)
 	}
+	requireBound()
 
 	if err := preexisting.Close(); err != nil {
-		t.Fatalf("release pre-existing %s listener: %v", defaultMetricsAddr, err)
+		t.Fatalf("release pre-existing configured metrics address %s: %v", addr, err)
 	}
-	requireMetricsPortAvailable(t)
-}
-
-func holdMetricsPort(t *testing.T) net.Listener {
-	t.Helper()
-	listener, err := net.Listen("tcp", defaultMetricsAddr)
+	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		t.Fatalf("pre-existing %s bind detected before normal-leader construction: %v", defaultMetricsAddr, err)
-	}
-	return listener
-}
-
-func requireMetricsPortBound(t *testing.T) {
-	t.Helper()
-	listener, err := net.Listen("tcp", defaultMetricsAddr)
-	if err == nil {
-		_ = listener.Close()
-		t.Fatalf("pre-existing %s listener was not detected", defaultMetricsAddr)
-	}
-}
-
-func requireMetricsPortAvailable(t *testing.T) {
-	t.Helper()
-	listener, err := net.Listen("tcp", defaultMetricsAddr)
-	if err != nil {
-		t.Fatalf("new listener/bind state remains on %s after releasing the pre-existing listener: %v", defaultMetricsAddr, err)
+		t.Fatalf("new listener/bind state remains on configured metrics address %s after releasing the pre-existing listener: %v", addr, err)
 	}
 	if err := listener.Close(); err != nil {
-		t.Fatalf("release %s bind probe: %v", defaultMetricsAddr, err)
+		t.Fatalf("release configured metrics address %s bind probe: %v", addr, err)
 	}
 }
 
