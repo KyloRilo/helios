@@ -53,12 +53,6 @@ func (f *OperationFSM) applyEstablishRecovery(data json.RawMessage) interface{} 
 	if p.ClusterName == "" {
 		return fmt.Errorf("establish_recovery_generation: cluster name is required")
 	}
-	if p.OwnerOperation != "" {
-		if err := validateActiveOp(p.ClusterName, p.OwnerOperation); err != nil {
-			return fmt.Errorf("establish_recovery_generation: %w", err)
-		}
-	}
-
 	previous := f.activeOps[p.ClusterName]
 	if p.ExpectNoActive {
 		if previous != nil {
@@ -72,6 +66,23 @@ func (f *OperationFSM) applyEstablishRecovery(data json.RawMessage) interface{} 
 			return fmt.Errorf("%w: expected %s/%d, got %s/%d", ErrActiveOpMismatch, p.ExpectedOperation, p.ExpectedToken, previous.OperationID, previous.FencingToken)
 		}
 	}
+
+	// Validate the owner before any state mutation so a rejected owner cannot
+	// advance the durable generation.
+	var owner *model.Operation
+	if p.OwnerOperation != "" {
+		if err := validateActiveOp(p.ClusterName, p.OwnerOperation); err != nil {
+			return fmt.Errorf("establish_recovery_generation: %w", err)
+		}
+		owner = f.operations[p.OwnerOperation]
+		if owner == nil {
+			return fmt.Errorf("%w: %s", ErrOperationNotFound, p.OwnerOperation)
+		}
+		if owner.ClusterName != p.ClusterName {
+			return fmt.Errorf("%w: operation %s belongs to cluster %s", ErrInvalidOperationLease, owner.ID, owner.ClusterName)
+		}
+	}
+
 	maxToken := f.activeLeases[p.ClusterName].FencingToken
 	if previous != nil && previous.FencingToken > maxToken {
 		maxToken = previous.FencingToken
@@ -86,19 +97,12 @@ func (f *OperationFSM) applyEstablishRecovery(data json.RawMessage) interface{} 
 		FencingToken: newToken,
 	}
 	f.activeLeases[p.ClusterName] = lease
-	if p.OwnerOperation != "" {
-		op := f.operations[p.OwnerOperation]
-		if op == nil {
-			return fmt.Errorf("%w: %s", ErrOperationNotFound, p.OwnerOperation)
+	if owner != nil {
+		owner.FencingToken = newToken
+		for i := range owner.Tasks {
+			owner.Tasks[i].FencingToken = newToken
 		}
-		if op.ClusterName != p.ClusterName {
-			return fmt.Errorf("%w: operation %s belongs to cluster %s", ErrInvalidOperationLease, op.ID, op.ClusterName)
-		}
-		op.FencingToken = newToken
-		for i := range op.Tasks {
-			op.Tasks[i].FencingToken = newToken
-		}
-		f.activeOps[p.ClusterName] = &ActiveOp{OperationID: p.OwnerOperation, FencingToken: newToken}
+		f.activeOps[p.ClusterName] = &ActiveOp{OperationID: owner.ID, FencingToken: newToken}
 	}
 
 	result := RecoveryGenerationResult{

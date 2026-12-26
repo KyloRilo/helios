@@ -244,25 +244,54 @@ func (r *OperationRecovery) recoverCluster(ctx context.Context, work *recoveryCl
 	activeDecision := r.decisionFor(activeOp, decisions)
 
 	// Clear a terminal/missing/unrecoverable owner before allocating a new
-	// generation. The exact ID/token check prevents deleting a newer owner.
+	// generation. Re-read the owner immediately before clearing so a newer
+	// owner that appeared after the recovery snapshot is never removed.
 	generationAllowed := true
 	expectNoActive := activeOp == nil
 	if activeOp != nil && r.shouldClearActive(work, activeOp, activeDecision) {
-		if err := r.clearActiveLock(work.name, activeOp); err != nil {
-			errs = append(errs, err.Error())
-			generationAllowed = false
-			expectNoActive = false
-		} else {
+		current := r.store.GetActiveOp(work.name)
+		switch {
+		case current == nil:
 			activeOp = nil
 			activeDecision = nil
 			expectNoActive = true
+		case current.OperationID != activeOp.OperationID || current.FencingToken != activeOp.FencingToken:
+			// A newer owner appeared; leave it untouched and do not let this
+			// recovery pass replace or clear it.
+			activeOp = current
+			activeDecision = r.decisionFor(current, decisions)
+			generationAllowed = false
+			expectNoActive = false
+		default:
+			if err := r.clearActiveLock(work.name, current); err != nil {
+				errs = append(errs, err.Error())
+				generationAllowed = false
+				expectNoActive = false
+			} else {
+				activeOp = nil
+				activeDecision = nil
+				expectNoActive = true
+			}
 		}
 	}
 
 	generation := RecoveryGeneration{ClusterName: work.name, FencingToken: r.store.CurrentFencingToken(work.name)}
+	generationAttempted := false
+	generationEstablished := true
 	if generationAllowed {
+		generationAttempted = true
 		owner := r.generationOwner(work, activeOp, decisions)
-		generation = r.establishGeneration(ctx, work.name, owner, activeOp, expectNoActive, &errs)
+		generation, generationEstablished = r.establishGeneration(ctx, work.name, owner, activeOp, expectNoActive, &errs)
+		if !generationEstablished {
+			generationAllowed = false
+		}
+	}
+
+	// A failed generation establishment is a blocker for the rest of this
+	// recovery pass: no operation reconciliation and no lock clearing.
+	if generationAttempted && !generationEstablished {
+		r.recordRecovery(ctx, work, activeOp, generation, decisions, errs)
+		return decisions, errs
 	}
 
 	for i := range work.ops {
@@ -343,7 +372,7 @@ func (r *OperationRecovery) establishGeneration(
 	expected *ActiveOp,
 	expectNoActive bool,
 	errs *[]string,
-) RecoveryGeneration {
+) (RecoveryGeneration, bool) {
 	generation := RecoveryGeneration{
 		ClusterName:  clusterName,
 		FencingToken: r.store.CurrentFencingToken(clusterName),
@@ -352,19 +381,19 @@ func (r *OperationRecovery) establishGeneration(
 		established, err := guarded.EstablishRecoveryGenerationGuarded(ctx, clusterName, owner, expected, expectNoActive)
 		if err != nil {
 			*errs = append(*errs, fmt.Sprintf("establishing recovery generation for %s: %v", clusterName, err))
-			return generation
+			return generation, false
 		}
-		return established
+		return established, true
 	}
 	if writer, ok := r.writer.(RecoveryGenerationWriter); ok {
 		established, err := writer.EstablishRecoveryGeneration(ctx, clusterName, owner)
 		if err != nil {
 			*errs = append(*errs, fmt.Sprintf("establishing recovery generation for %s: %v", clusterName, err))
-			return generation
+			return generation, false
 		}
-		return established
+		return established, true
 	}
-	return generation
+	return generation, true
 }
 
 func (r *OperationRecovery) clearActiveLock(clusterName string, active *ActiveOp) error {
@@ -409,7 +438,7 @@ func (r *OperationRecovery) recordRecovery(
 		record.RecoveredOperations = append(record.RecoveredOperations, model.RecoveryOperationRecord{
 			OperationID:  decision.OperationID,
 			Action:       string(decision.Action),
-			Status:       r.operationStatus(work, decision.OperationID),
+			Status:       string(r.operationStatus(work, decision.OperationID)),
 			Reason:       decision.Reason,
 			FencingToken: generation.FencingToken,
 		})
@@ -431,9 +460,20 @@ func (r *OperationRecovery) operation(work *recoveryClusterWork, operationID str
 	return nil
 }
 
-func (r *OperationRecovery) operationStatus(work *recoveryClusterWork, operationID string) string {
-	if op := r.operation(work, operationID); op != nil {
-		return string(op.Status)
+// operationStatus reads the durable post-transition status first so recovery
+// history reflects the operation as stored after this pass, not the snapshot
+// captured before decisions were applied. The work copy is the fallback for
+// stores that do not implement OperationGetter.
+func (r *OperationRecovery) operationStatus(work *recoveryClusterWork, operationID string) model.OpStatus {
+	if getter, ok := r.store.(OperationGetter); ok {
+		if op := getter.GetOperation(operationID); op != nil {
+			return op.Status
+		}
+	}
+	for i := range work.ops {
+		if work.ops[i].ID == operationID {
+			return work.ops[i].Status
+		}
 	}
 	return ""
 }

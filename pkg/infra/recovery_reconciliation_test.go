@@ -12,11 +12,12 @@ import (
 )
 
 type recordingRecoveryStore struct {
-	ops      []model.Operation
-	all      map[string]model.Operation
-	active   map[string]*ActiveOp
-	tokens   map[string]uint64
-	clusters []string
+	ops             []model.Operation
+	all             map[string]model.Operation
+	active          map[string]*ActiveOp
+	tokens          map[string]uint64
+	clusters        []string
+	getActiveOpFunc func(cluster string) *ActiveOp
 }
 
 func newRecordingRecoveryStore(ops ...model.Operation) *recordingRecoveryStore {
@@ -38,6 +39,9 @@ func (s *recordingRecoveryStore) NonTerminalOperations() []model.Operation {
 }
 
 func (s *recordingRecoveryStore) GetActiveOp(clusterName string) *ActiveOp {
+	if s.getActiveOpFunc != nil {
+		return s.getActiveOpFunc(clusterName)
+	}
 	active := s.active[clusterName]
 	if active == nil {
 		return nil
@@ -86,6 +90,7 @@ type recordedRecoveryUpdate struct {
 type recordingRecoveryWriter struct {
 	statuses map[string]model.OpStatus
 	active   map[string]*ActiveOp
+	store    *recordingRecoveryStore
 
 	updates          []recordedRecoveryUpdate
 	cleared          []opClear
@@ -110,6 +115,12 @@ func newRecordingRecoveryWriter(ops ...model.Operation) *recordingRecoveryWriter
 	return w
 }
 
+func newLinkedRecordingRecoveryWriter(store *recordingRecoveryStore, ops ...model.Operation) *recordingRecoveryWriter {
+	w := newRecordingRecoveryWriter(ops...)
+	w.store = store
+	return w
+}
+
 func (w *recordingRecoveryWriter) UpdateOperationStatus(opID string, status model.OpStatus, errMsg string) error {
 	from := w.statuses[opID]
 	if w.beforeUpdate != nil {
@@ -123,6 +134,11 @@ func (w *recordingRecoveryWriter) UpdateOperationStatus(opID string, status mode
 	}
 	w.updates = append(w.updates, recordedRecoveryUpdate{opID: opID, from: from, to: status, errMsg: errMsg})
 	w.statuses[opID] = status
+	if w.store != nil {
+		op := w.store.all[opID]
+		op.Status = status
+		w.store.all[opID] = op
+	}
 	return nil
 }
 
@@ -146,15 +162,15 @@ func (w *recordingRecoveryWriter) SetActiveOp(cluster, opID string, token uint64
 	return nil
 }
 
-func (w *recordingRecoveryWriter) EstablishRecoveryGeneration(_ context.Context, cluster, owner string) (uint64, error) {
+func (w *recordingRecoveryWriter) EstablishRecoveryGeneration(_ context.Context, cluster, owner string) (RecoveryGeneration, error) {
 	w.generationSeen = append(w.generationSeen, cluster)
 	if w.beforeGeneration != nil {
 		w.beforeGeneration()
 	}
 	if w.failGeneration != nil {
-		return 0, w.failGeneration
+		return RecoveryGeneration{}, w.failGeneration
 	}
-	return w.nextGeneration(cluster), nil
+	return RecoveryGeneration{ClusterName: cluster, OperationID: owner, FencingToken: w.nextGeneration(cluster)}, nil
 }
 
 func (w *recordingRecoveryWriter) nextGeneration(cluster string) uint64 {
@@ -297,6 +313,44 @@ func TestRecovery_StaleActiveLockDoesNotClearNewerOwner(t *testing.T) {
 	}
 }
 
+func TestRecovery_ReReadsOwnerBeforeClear(t *testing.T) {
+	oldOp := runningRecoveryOperation("prod", "rev1", 0)
+	_ = oldOp.Transition(model.OpSucceeded)
+	store := newRecordingRecoveryStore()
+	store.all[oldOp.ID] = oldOp
+	store.active["prod"] = &ActiveOp{OperationID: oldOp.ID, FencingToken: 5}
+	store.tokens["prod"] = 5
+	writer := newRecordingRecoveryWriter()
+	writer.active["prod"] = &ActiveOp{OperationID: oldOp.ID, FencingToken: 5}
+	writer.enforceActive = true
+
+	reads := 0
+	store.getActiveOpFunc = func(cluster string) *ActiveOp {
+		reads++
+		if reads == 1 {
+			return &ActiveOp{OperationID: oldOp.ID, FencingToken: 5}
+		}
+		return &ActiveOp{OperationID: "new-owner", FencingToken: 6}
+	}
+	recovery := NewOperationRecovery(store, writer, nil)
+
+	result := recovery.Recover(context.Background())
+
+	if result.HasErrors() {
+		t.Fatalf("unexpected errors: %v", result.Errors)
+	}
+	if len(writer.cleared) != 0 {
+		t.Fatalf("newer owner was cleared: %#v", writer.cleared)
+	}
+	active := writer.active["prod"]
+	if active == nil || active.OperationID != oldOp.ID {
+		t.Fatalf("unexpected local active owner: %#v", active)
+	}
+	if len(writer.generationSeen) != 0 {
+		t.Fatalf("generation should be blocked after newer owner appears: %#v", writer.generationSeen)
+	}
+}
+
 func TestRecovery_FailedGenerationEstablishmentDoesNotClearNewerOwner(t *testing.T) {
 	oldOp := runningRecoveryOperation("prod", "rev1", -time.Minute)
 	newer := runningRecoveryOperation("prod", "rev2", 0)
@@ -308,9 +362,16 @@ func TestRecovery_FailedGenerationEstablishmentDoesNotClearNewerOwner(t *testing
 	writer.enforceActive = true
 	writer.failGeneration = fmt.Errorf("establish generation failed")
 	writer.beforeGeneration = func() {
-		// A newer owner appears at the token the failed establishment would have used.
-		store.active["prod"] = &ActiveOp{OperationID: "new-owner", FencingToken: 6}
+		// A newer owner is installed while generation establishment fails.
 		writer.active["prod"] = &ActiveOp{OperationID: "new-owner", FencingToken: 6}
+	}
+	// The recovery snapshot sees the old owner; after the failed generation
+	// attempt, the newer owner must be re-read and left untouched.
+	store.getActiveOpFunc = func(cluster string) *ActiveOp {
+		if writer.generationSeen != nil {
+			return &ActiveOp{OperationID: "new-owner", FencingToken: 6}
+		}
+		return &ActiveOp{OperationID: oldOp.ID, FencingToken: 5}
 	}
 	recovery := NewOperationRecovery(store, writer, nil)
 
@@ -323,8 +384,13 @@ func TestRecovery_FailedGenerationEstablishmentDoesNotClearNewerOwner(t *testing
 	if active == nil || active.OperationID != "new-owner" || active.FencingToken != 6 {
 		t.Fatalf("newer owner was cleared after generation establishment error: %#v", active)
 	}
-	if len(writer.cleared) != 0 {
-		t.Fatalf("unexpected lock clears after generation establishment error: %#v", writer.cleared)
+	for _, clear := range writer.cleared {
+		if clear.opID == "new-owner" {
+			t.Fatalf("newer owner clear was attempted after generation establishment error: %#v", writer.cleared)
+		}
+	}
+	if len(writer.updates) != 0 {
+		t.Fatalf("operation reconciliation ran after generation establishment error: %#v", writer.updates)
 	}
 }
 
@@ -340,7 +406,7 @@ func TestRecovery_HistoryRecordsPostRecoveryTerminalStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			newer := runningRecoveryOperation("prod", "rev2", 0)
 			store := newRecordingRecoveryStore(tt.op, newer)
-			writer := newRecordingRecoveryWriter(tt.op, newer)
+			writer := newLinkedRecordingRecoveryWriter(store, tt.op, newer)
 			recovery := NewOperationRecovery(store, writer, nil)
 
 			result := recovery.Recover(context.Background())
