@@ -149,7 +149,7 @@ raft_peers = {}
     }
   }
 }`, metricsMgmtToken)
-	if err := os.WriteFile(filepath.Join(m.baseDir, metricsServerConfig), []byte(consulConfig), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(m.baseDir, metricsServerConfig), []byte(consulConfig), 0o644); err != nil {
 		m.t.Fatalf("ENV_SETUP_FAILURE: write Consul config: %v", err)
 	}
 }
