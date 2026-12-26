@@ -402,11 +402,32 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 			}
 		}
 	}
+
+	expectedEnvFiles := map[string]string{
+		"vault":           "test/integration/testdata/local-dev-vault.env",
+		"helios-1":        "test/integration/testdata/local-dev-leader.env",
+		"helios-2":        "test/integration/testdata/local-dev-leader.env",
+		"helios-3":        "test/integration/testdata/local-dev-leader.env",
+		"helios-worker-1": "test/integration/testdata/local-dev-worker.env",
+		"helios-worker-2": "test/integration/testdata/local-dev-worker.env",
+	}
+	seenEnvFiles := make(map[string]bool, len(expectedEnvFiles))
 	for _, svc := range services {
+		if expected, ok := expectedEnvFiles[svc.Name]; ok {
+			seenEnvFiles[svc.Name] = true
+			if svc.EnvFile != expected {
+				t.Errorf("service %s env_file: expected %q but got %q", svc.Name, expected, svc.EnvFile)
+			}
+		}
 		for _, key := range []string{"VAULT_DEV_ROOT_TOKEN_ID", "CONSUL_HTTP_TOKEN", "VAULT_TOKEN"} {
 			if _, ok := svc.Environment[key]; ok {
 				t.Errorf("service %s must not inline sensitive environment key %s", svc.Name, key)
 			}
+		}
+	}
+	for name := range expectedEnvFiles {
+		if !seenEnvFiles[name] {
+			t.Errorf("local-dev service %s not found", name)
 		}
 	}
 
