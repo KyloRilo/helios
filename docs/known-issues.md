@@ -26,7 +26,7 @@ No active story is assigned to these items; they are deferred cleanup unless the
 
 - **Rolling updates and one-command rollback** — deferred; `ApplyPlan` uses replacement/recreate only.
 - **Multiple runtime instances for `replicas`** — deferred; the field is modeled and diffed but execution creates one resource instance per desired resource.
-- **Actor-controller abstraction and tests** — deferred until the actor ownership model is settled. `ActorSysController` remains concrete and `pkg/controller/actor` has no tests. `CoreService.Receive` uses a value receiver but currently only logs startup and is not registered as an actor kind, so no mutation is presently lost.
+- **Actor-controller abstraction and tests** — deferred until the actor ownership model is settled. `ActorSysController` remains concrete; `pkg/controller/actor` has a client-shutdown regression test, but the controller remains unabstracted. `CoreService.Receive` uses a value receiver but currently only logs startup and is not registered as an actor kind, so no mutation is presently lost.
 - **GCP compute implementation** — deferred; `pkg/controller/compute/gcp.go` is empty.
 - **Storage controller** — deferred; `pkg/controller/storage/` is fully commented out.
 - **TUI live integration** — deferred to a separate product track; the TUI remains mock-driven.
