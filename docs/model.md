@@ -97,7 +97,7 @@ Two entry points: `BuildEvalContext(src, filename)` returns an eval context + bo
 1. **Parse** HCL source
 2. **Variables** (`extractVariables`) — `variable` blocks resolved from their `default` attribute (no external injection). Populates `var.*` namespace.
 3. **Locals** (`extractLocals`) — topologically sorted by inter-local dependencies, then evaluated incrementally. Populates `local.*` namespace.
-4. **Objects** (`extractObjects`) — `object` blocks define file artifacts inline. Each object uses `objectBlock`/`objectDef` structs and resolves to a path: `source` references an existing file (resolved relative to manifest dir via `resolveObjectPath`), `body` writes content to `.helios/tmp/` via `writeObjectTempFile`. Supports `for_each` iteration (produces a `cty.TupleVal` of path objects). Populates `object.*` namespace.
+4. **Objects** (`extractObjects`) — `object` blocks define file artifacts inline. Each object uses `objectBlock`/`objectDef` structs and resolves to a path: `source` references an existing file (resolved relative to manifest dir via `resolveObjectPath`), `body` writes content to `.helios/tmp/` via `writeObjectTempFile`, which replaces an existing target via same-directory temp file + atomic rename and leaves the file mode `0644`. Supports `for_each` iteration (produces a `cty.TupleVal` of path objects). Populates `object.*` namespace.
 5. **Dynamic blocks** (`expandDynamicBlocks`) — `dynamic "type" { for_each = ... content { ... } }` expanded in-place. Supports list, map, and number iteration with `each.key`/`each.value`.
 6. **Resource refs** (`extractResourceRefs`) — `service` and `cluster` block labels registered as string values (e.g., `service.db` → `"db"`).
 

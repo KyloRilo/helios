@@ -194,7 +194,7 @@ object "name" {
 **Rules:**
 - Exactly one of `source` or `body` must be set (mutually exclusive).
 - `source` paths are resolved relative to the manifest directory.
-- `body` content is written to `.helios/tmp/<name>` (or `.helios/tmp/<name>-<index>` with `for_each`). Temp files are cleaned on `helios up` (before eval) and `helios down` (after teardown).
+- `body` content is written to `.helios/tmp/<name>` (or `.helios/tmp/<name>-<index>` with `for_each`). Replacement is atomic (same-directory temp file + rename) and preserves mode `0644`, so a host-writable directory can replace a file created by another UID. Temp files are cleaned on `helios up` (before eval) and `helios down` (after teardown).
 - Without `for_each`: reference as `object.<name>.path`
 - With `for_each`: reference as `object.<name>[index].path`
 
