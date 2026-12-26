@@ -29,6 +29,14 @@ type ClusterConfig struct {
 	SrvcGens     func() []model.ActorService
 }
 
+type runMode int
+
+const (
+	runModeUnstarted runMode = iota
+	runModeMember
+	runModeClient
+)
+
 type ActorSysController struct {
 	id             cluster.IdentityLookup
 	ctx            *actor.RootContext
@@ -36,6 +44,7 @@ type ActorSysController struct {
 	tracerProvider *sdktrace.TracerProvider
 	meterProvider  metric.MeterProvider
 	listener       ListenerState
+	mode           runMode
 }
 
 // MetricsListenerState reports whether actor construction started the
@@ -58,19 +67,42 @@ func (cc *ActorSysController) MeterProvider() metric.MeterProvider {
 	return cc.meterProvider
 }
 
-func (cc ActorSysController) Shutdown() {
+func (cc *ActorSysController) Shutdown() {
 	if cc.tracerProvider != nil {
 		_ = cc.tracerProvider.Shutdown(context.Background())
+	}
+
+	if cc.mode == runModeClient {
+		cc.shutdownClient()
+		return
 	}
 	cc.cluster.Shutdown(true)
 }
 
-func (cc ActorSysController) Start() {
-	cc.cluster.StartMember()
+func (cc *ActorSysController) shutdownClient() {
+	if cc.cluster == nil {
+		return
+	}
+	if cc.cluster.Config.ClusterProvider != nil {
+		_ = cc.cluster.Config.ClusterProvider.Shutdown(true)
+	}
+	if cc.cluster.IdentityLookup != nil {
+		cc.cluster.IdentityLookup.Shutdown()
+	}
+	if cc.cluster.Remote != nil {
+		cc.cluster.Remote.Shutdown(true)
+	}
+	cc.cluster.ActorSystem.Shutdown()
 }
 
-func (cc ActorSysController) StartClient() {
+func (cc *ActorSysController) Start() {
+	cc.cluster.StartMember()
+	cc.mode = runModeMember
+}
+
+func (cc *ActorSysController) StartClient() {
 	cc.cluster.StartClient()
+	cc.mode = runModeClient
 }
 
 func (cc ActorSysController) Request(identity, kind string, msg interface{}, opts ...cluster.GrainCallOption) (interface{}, error) {
