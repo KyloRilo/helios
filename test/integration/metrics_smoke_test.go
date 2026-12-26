@@ -149,8 +149,24 @@ raft_peers = {}
     }
   }
 }`, metricsMgmtToken)
-	if err := os.WriteFile(filepath.Join(m.baseDir, metricsServerConfig), []byte(consulConfig), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(m.baseDir, metricsServerConfig), []byte(consulConfig), 0o644); err != nil {
 		m.t.Fatalf("ENV_SETUP_FAILURE: write Consul config: %v", err)
+	}
+}
+
+func TestMetricsSmokeConsulConfigIsReadableByNonRoot(t *testing.T) {
+	m := &metricsSmoke{
+		t:       t,
+		baseDir: t.TempDir(),
+	}
+	m.writeConfigs()
+
+	info, err := os.Stat(filepath.Join(m.baseDir, metricsServerConfig))
+	if err != nil {
+		t.Fatalf("stat Consul config: %v", err)
+	}
+	if info.Mode().Perm()&0o004 == 0 {
+		t.Fatalf("Consul config mode = %04o; non-root container user needs read access", info.Mode().Perm())
 	}
 }
 
