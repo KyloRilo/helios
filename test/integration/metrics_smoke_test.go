@@ -154,6 +154,22 @@ raft_peers = {}
 	}
 }
 
+func TestMetricsSmokeConsulConfigIsReadableByNonRoot(t *testing.T) {
+	m := &metricsSmoke{
+		t:       t,
+		baseDir: t.TempDir(),
+	}
+	m.writeConfigs()
+
+	info, err := os.Stat(filepath.Join(m.baseDir, metricsServerConfig))
+	if err != nil {
+		t.Fatalf("stat Consul config: %v", err)
+	}
+	if info.Mode().Perm()&0o004 == 0 {
+		t.Fatalf("Consul config mode = %04o; non-root container user needs read access", info.Mode().Perm())
+	}
+}
+
 func (m *metricsSmoke) createNetwork() {
 	m.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
