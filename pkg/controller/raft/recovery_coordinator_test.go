@@ -130,6 +130,39 @@ func TestRecoveryGeneration_WithoutOwnerAdvancesDurableGenerationOnly(t *testing
 	}
 }
 
+func TestRecoveryGeneration_GuardedAgainstNewerOwner(t *testing.T) {
+	coord, svc := newTestOperationCoordinator(t)
+	submitted := submittedRecoveryOperation(t, coord, "prod", "rev1")
+	expected := &infra.ActiveOp{OperationID: submitted.Operation.ID, FencingToken: submitted.Lease.FencingToken}
+
+	newer := model.NewOperation("prod", model.OpTypeApply, "rev2")
+	createCmd, err := MakeCommand(CmdCreateOperation, CreateOperationPayload{Operation: *newer})
+	if err != nil {
+		t.Fatalf("MakeCommand: %v", err)
+	}
+	if err := svc.ApplyCommand(createCmd, coordinatorApplyTimeout); err != nil {
+		t.Fatalf("Create newer operation: %v", err)
+	}
+	setActiveCmd, err := MakeCommand(CmdSetActiveOp, SetActiveOpPayload{
+		ClusterName: "prod", OperationID: newer.ID, FencingToken: submitted.Lease.FencingToken + 1,
+	})
+	if err != nil {
+		t.Fatalf("MakeCommand: %v", err)
+	}
+	if err := svc.ApplyCommand(setActiveCmd, coordinatorApplyTimeout); err != nil {
+		t.Fatalf("install newer owner: %v", err)
+	}
+
+	_, err = coord.EstablishRecoveryGenerationGuarded(context.Background(), "prod", submitted.Operation.ID, expected, false)
+	if !errors.Is(err, infra.ErrActiveOpMismatch) {
+		t.Fatalf("guarded generation error = %v, want ErrActiveOpMismatch", err)
+	}
+	active := svc.FSM().GetActiveOp("prod")
+	if active == nil || active.OperationID != newer.ID || active.FencingToken != submitted.Lease.FencingToken+1 {
+		t.Fatalf("newer owner was overwritten: %#v", active)
+	}
+}
+
 func TestRecoveryStatusUpdate_DoesNotRequireOldActiveLease(t *testing.T) {
 	coord, svc := newTestOperationCoordinator(t)
 	submitted := submittedRecoveryOperation(t, coord, "prod", "rev1")

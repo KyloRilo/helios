@@ -72,11 +72,11 @@ func TestRecoveryBarrier_Idempotent(t *testing.T) {
 		return nil
 	}
 
-	if err := leader.RecoverAndSpinUp(t.Context()); err != nil {
-		t.Fatalf("first RecoverAndSpinUp: %v", err)
+	if err := leader.RecoverOperationOwnership(t.Context()); err != nil {
+		t.Fatalf("first RecoverOperationOwnership: %v", err)
 	}
-	if err := leader.RecoverAndSpinUp(t.Context()); err != nil {
-		t.Fatalf("second RecoverAndSpinUp: %v", err)
+	if err := leader.RecoverOperationOwnership(t.Context()); err != nil {
+		t.Fatalf("second RecoverOperationOwnership: %v", err)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("recovery calls = %d, want exactly 1", calls.Load())

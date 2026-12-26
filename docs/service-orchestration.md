@@ -143,6 +143,8 @@ After `Bootstrap()` returns, the ephemeral leader process exits. The real leader
 4. Winner calls `BootstrapRaft(servers)` — becomes candidate, wins election, contacts other nodes
 5. Losers skip — their Raft transport is already listening and accepts the join from the winner
 
+**Operation ownership barrier (HELIOS-212):** Real leader startup is `WaitAndOrganize` → `Hydrate` → `RecoverAndSpinUp` → `SpinUp`. `RecoverOperationOwnership` runs only when `IsLeader()` is true, uses `sync.Once` for process-lifetime idempotence, and returns recovery errors before `SpinUp` so health recovery and provider mutation cannot resume after a failed barrier. The recovery coordinator uses the Raft FSM store/writer; `RecoveryResume` remains a decision only (execution belongs to HELIOS-256). For each cluster, recovery reconciles all active locks independently of the non-terminal operation list, establishes a new ownership generation, applies only state-machine-valid transitions, and records the recovery result in durable operation history. `ops` list output exposes the recovery action/generation summary, and `ops <manifest> <operation-id>` exposes the full recovery detail including previous owner/token and recovery timestamp.
+
 **Proto.Actor message handlers:** The leader's `Receive` method dispatches:
 - `ClusterStatusRequest` → node list from in-memory graph
 - `PlanUpdateRequest`/`ApplyPlanRequest` → explicit error/revision/digest/cluster-identity-bound plan computation and apply via CoreService; `OperationResponse` echoes the applied revision and digest

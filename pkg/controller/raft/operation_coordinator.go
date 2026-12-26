@@ -159,6 +159,8 @@ func mapCoordinatorError(err error) error {
 		return infra.ErrActiveOpMismatch
 	case errors.Is(err, ErrInvalidOperationLease):
 		return infra.ErrInvalidOperationLease
+	case errors.Is(err, ErrInvalidOperationRecovery):
+		return infra.ErrInvalidOperationLease
 	case errors.Is(err, ErrNotLeader):
 		return infra.ErrCoordinatorNotLeader
 	default:
@@ -183,20 +185,22 @@ func (c *OperationCoordinator) CurrentFencingToken(clusterName string) uint64 {
 	return c.raft.FSM().CurrentFencingToken(clusterName)
 }
 
+// UpdateOperationStatus applies a recovery transition through the Raft log.
+// It deliberately does not require the old active lease: after leader death
+// that lease may be stale or absent. The FSM still validates the operation
+// state transition before mutating the record.
 func (c *OperationCoordinator) UpdateOperationStatus(operationID string, status model.OpStatus, errMsg string) error {
 	op := c.raft.FSM().GetOperation(operationID)
 	if op == nil {
 		return infra.ErrOperationNotFound
 	}
-	if op.FencingToken == 0 {
-		return infra.ErrStaleFencingToken
-	}
-	lease := infra.OperationLease{
-		ClusterName:  op.ClusterName,
-		OperationID:  op.ID,
-		FencingToken: op.FencingToken,
-	}
-	return c.Complete(context.Background(), lease, status, errMsg)
+	_, err := c.apply(context.Background(), CmdRecoverOperation, RecoverOperationStatusPayload{
+		OperationID: operationID,
+		Status:      status,
+		Error:       errMsg,
+		Reason:      errMsg,
+	})
+	return err
 }
 
 func (c *OperationCoordinator) SetActiveOp(clusterName, operationID string, fencingToken uint64) error {

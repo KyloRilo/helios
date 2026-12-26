@@ -28,6 +28,9 @@ const (
 	CmdCompleteOperation CmdType = "complete_operation"
 	CmdSetActiveOp       CmdType = "set_active_op"
 	CmdClearActiveOp     CmdType = "clear_active_op"
+	CmdRecoverOperation  CmdType = "recover_operation"
+	CmdEstablishRecovery CmdType = "establish_recovery_generation"
+	CmdRecordRecovery    CmdType = "record_recovery"
 )
 
 // Command is the envelope written to the Raft log.
@@ -95,8 +98,44 @@ type ClearActiveOpPayload struct {
 	FencingToken uint64 `json:"fencing_token"`
 }
 
-// ActiveOp tracks which operation owns a cluster and the current fencing generation.
+// RecoverOperationStatusPayload is a recovery-only status update. It uses the
+// normal operation transition validation but deliberately does not require a
+// live active lease or fencing token.
+type RecoverOperationStatusPayload struct {
+	OperationID  string         `json:"operation_id"`
+	Status       model.OpStatus `json:"status"`
+	Error        string         `json:"error,omitempty"`
+	Action       string         `json:"action,omitempty"`
+	Reason       string         `json:"reason,omitempty"`
+	FencingToken uint64         `json:"fencing_token,omitempty"`
+}
+
+type EstablishRecoveryPayload struct {
+	ClusterName       string `json:"cluster_name"`
+	OwnerOperation    string `json:"owner_operation_id,omitempty"`
+	ExpectedOperation string `json:"expected_operation_id,omitempty"`
+	ExpectedToken     uint64 `json:"expected_fencing_token,omitempty"`
+	ExpectNoActive    bool   `json:"expect_no_active,omitempty"`
+}
+
+// RecoveryGenerationResult is returned after an atomic post-election
+// generation allocation.
+type RecoveryGenerationResult struct {
+	ClusterName          string `json:"cluster_name"`
+	OperationID          string `json:"operation_id,omitempty"`
+	FencingToken         uint64 `json:"fencing_token"`
+	PreviousOperationID  string `json:"previous_operation_id,omitempty"`
+	PreviousFencingToken uint64 `json:"previous_fencing_token,omitempty"`
+}
+
+type RecordRecoveryPayload struct {
+	Record model.RecoveryRecord `json:"record"`
+}
+
+// ActiveOp tracks which operation owns a cluster and the current fencing
+// generation. ClusterName is populated only by enumeration responses.
 type ActiveOp struct {
+	ClusterName  string `json:"cluster_name,omitempty"`
 	OperationID  string `json:"operation_id"`
 	FencingToken uint64 `json:"fencing_token"`
 }
@@ -124,31 +163,36 @@ type SubmitOperationResult struct {
 }
 
 var (
-	ErrOperationNotFound     = errors.New("operation not found")
-	ErrIdempotencyConflict   = errors.New("idempotency conflict")
-	ErrClusterBusy           = errors.New("cluster has an active operation")
-	ErrStaleFencingToken     = errors.New("stale fencing token")
-	ErrActiveOpMismatch      = errors.New("active operation mismatch")
-	ErrInvalidOperationLease = errors.New("invalid operation lease")
+	ErrOperationNotFound        = errors.New("operation not found")
+	ErrIdempotencyConflict      = errors.New("idempotency conflict")
+	ErrClusterBusy              = errors.New("cluster has an active operation")
+	ErrStaleFencingToken        = errors.New("stale fencing token")
+	ErrActiveOpMismatch         = errors.New("active operation mismatch")
+	ErrInvalidOperationLease    = errors.New("invalid operation lease")
+	ErrInvalidOperationRecovery = errors.New("invalid recovery operation transition")
 )
 
 // fsmSnapshot is the serializable state of the FSM. ActiveLeases is keyed by
 // cluster name and retains the last allocated fencing generation even after
-// the active operation completes.
+// the active operation completes. RecoveryHistory is optional so snapshots
+// written before recovery reconciliation remain valid at the same schema
+// version.
 type fsmSnapshot struct {
-	SchemaVersion int                             `json:"schema_version"`
-	Operations    map[string]model.Operation      `json:"operations"`
-	ActiveOps     map[string]ActiveOp             `json:"active_ops"`
-	ActiveLeases  map[string]OperationLeaseResult `json:"active_leases,omitempty"`
+	SchemaVersion   int                               `json:"schema_version"`
+	Operations      map[string]model.Operation        `json:"operations"`
+	ActiveOps       map[string]ActiveOp               `json:"active_ops"`
+	ActiveLeases    map[string]OperationLeaseResult   `json:"active_leases,omitempty"`
+	RecoveryHistory map[string][]model.RecoveryRecord `json:"recovery_history,omitempty"`
 }
 
 // OperationFSM stores operation records replicated through Raft.
 type OperationFSM struct {
-	mtx            sync.RWMutex
-	operations     map[string]*model.Operation     // keyed by operation ID
-	activeOps      map[string]*ActiveOp            // keyed by cluster name
-	activeLeases   map[string]OperationLeaseResult // keyed by cluster name
-	idempotencyIdx map[string]string               // cluster + "\x00" + idempotency key → operation ID
+	mtx             sync.RWMutex
+	operations      map[string]*model.Operation       // keyed by operation ID
+	activeOps       map[string]*ActiveOp              // keyed by cluster name
+	activeLeases    map[string]OperationLeaseResult   // keyed by cluster name
+	recoveryHistory map[string][]model.RecoveryRecord // keyed by cluster name
+	idempotencyIdx  map[string]string                 // cluster + "\x00" + idempotency key → operation ID
 }
 
 func idempotencyIndexKey(clusterName, key string) string {
@@ -157,10 +201,11 @@ func idempotencyIndexKey(clusterName, key string) string {
 
 func NewOperationFSM() *OperationFSM {
 	return &OperationFSM{
-		operations:     make(map[string]*model.Operation),
-		activeOps:      make(map[string]*ActiveOp),
-		activeLeases:   make(map[string]OperationLeaseResult),
-		idempotencyIdx: make(map[string]string),
+		operations:      make(map[string]*model.Operation),
+		activeOps:       make(map[string]*ActiveOp),
+		activeLeases:    make(map[string]OperationLeaseResult),
+		recoveryHistory: make(map[string][]model.RecoveryRecord),
+		idempotencyIdx:  make(map[string]string),
 	}
 }
 
@@ -193,6 +238,12 @@ func (f *OperationFSM) Apply(rlog *raft.Log) interface{} {
 		return f.applySetActiveOp(cmd.Payload)
 	case CmdClearActiveOp:
 		return f.applyClearActiveOp(cmd.Payload)
+	case CmdRecoverOperation:
+		return f.applyRecoverOperation(cmd.Payload)
+	case CmdEstablishRecovery:
+		return f.applyEstablishRecovery(cmd.Payload)
+	case CmdRecordRecovery:
+		return f.applyRecordRecovery(cmd.Payload)
 	default:
 		return fmt.Errorf("unknown command type: %s", cmd.Type)
 	}
@@ -555,10 +606,11 @@ func (f *OperationFSM) Snapshot() (raft.FSMSnapshot, error) {
 	defer f.mtx.RUnlock()
 
 	snap := &fsmSnapshot{
-		SchemaVersion: fsmSchemaVersion,
-		Operations:    make(map[string]model.Operation, len(f.operations)),
-		ActiveOps:     make(map[string]ActiveOp, len(f.activeOps)),
-		ActiveLeases:  make(map[string]OperationLeaseResult, len(f.activeLeases)),
+		SchemaVersion:   fsmSchemaVersion,
+		Operations:      make(map[string]model.Operation, len(f.operations)),
+		ActiveOps:       make(map[string]ActiveOp, len(f.activeOps)),
+		ActiveLeases:    make(map[string]OperationLeaseResult, len(f.activeLeases)),
+		RecoveryHistory: make(map[string][]model.RecoveryRecord, len(f.recoveryHistory)),
 	}
 	for k, v := range f.operations {
 		snap.Operations[k] = *v.Clone()
@@ -568,6 +620,9 @@ func (f *OperationFSM) Snapshot() (raft.FSMSnapshot, error) {
 	}
 	for k, v := range f.activeLeases {
 		snap.ActiveLeases[k] = v
+	}
+	for k, v := range f.recoveryHistory {
+		snap.RecoveryHistory[k] = cloneRecoveryRecords(v)
 	}
 	return snap, nil
 }
@@ -651,6 +706,20 @@ func (f *OperationFSM) Restore(r io.ReadCloser) error {
 	f.idempotencyIdx = idempotencyIdx
 	f.activeOps = activeOps
 	f.activeLeases = activeLeases
+	f.recoveryHistory = make(map[string][]model.RecoveryRecord, len(snap.RecoveryHistory))
+	for clusterName, history := range snap.RecoveryHistory {
+		validated := make([]model.RecoveryRecord, 0, len(history))
+		for _, record := range history {
+			if record.ClusterName == "" {
+				record.ClusterName = clusterName
+			}
+			if record.ClusterName != clusterName {
+				return fmt.Errorf("OperationFSM.Restore: recovery record cluster %q does not match key %q", record.ClusterName, clusterName)
+			}
+			validated = append(validated, cloneRecoveryRecord(record))
+		}
+		f.recoveryHistory[clusterName] = validated
+	}
 	return nil
 }
 

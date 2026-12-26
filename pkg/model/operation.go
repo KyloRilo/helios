@@ -69,18 +69,89 @@ func ValidOpTransition(from, to OpStatus) bool {
 	return targets[to]
 }
 
+// OpTransitionPath returns the shortest valid state-machine path from one
+// operation status to another, excluding the source status.
+func OpTransitionPath(from, to OpStatus) []OpStatus {
+	if from == to {
+		return nil
+	}
+	type pathNode struct {
+		status OpStatus
+		path   []OpStatus
+	}
+	queue := []pathNode{{status: from}}
+	visited := map[OpStatus]bool{from: true}
+	for len(queue) > 0 {
+		node := queue[0]
+		queue = queue[1:]
+		targets := make([]string, 0, len(validOpTransitions[node.status]))
+		for target := range validOpTransitions[node.status] {
+			targets = append(targets, string(target))
+		}
+		sort.Strings(targets)
+		for _, raw := range targets {
+			target := OpStatus(raw)
+			if visited[target] {
+				continue
+			}
+			nextPath := append(append([]OpStatus(nil), node.path...), target)
+			if target == to {
+				return nextPath
+			}
+			visited[target] = true
+			queue = append(queue, pathNode{status: target, path: nextPath})
+		}
+	}
+	return nil
+}
+
+// RecoveryOperationRecord describes the recovery decision applied to one
+// operation during leadership reconciliation.
+type RecoveryOperationRecord struct {
+	OperationID  string `json:"operation_id"`
+	Action       string `json:"action"`
+	Status       string `json:"status,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	Error        string `json:"error,omitempty"`
+	FencingToken uint64 `json:"fencing_token,omitempty"`
+}
+
+// RecoveryRecord is the durable cluster-level result of one recovery pass.
+type RecoveryRecord struct {
+	ClusterName          string                    `json:"cluster_name"`
+	PreviousOperationID  string                    `json:"previous_operation_id,omitempty"`
+	PreviousFencingToken uint64                    `json:"previous_fencing_token,omitempty"`
+	NewGeneration        uint64                    `json:"new_generation"`
+	RecoveredOperations  []RecoveryOperationRecord `json:"recovered_operations,omitempty"`
+	Errors               []string                  `json:"errors,omitempty"`
+	Timestamp            time.Time                 `json:"timestamp"`
+}
+
+// OperationRecovery is the per-operation marker left by leadership recovery.
+type OperationRecovery struct {
+	ClusterName          string    `json:"cluster_name"`
+	Generation           uint64    `json:"generation"`
+	PreviousOperationID  string    `json:"previous_operation_id,omitempty"`
+	PreviousFencingToken uint64    `json:"previous_fencing_token,omitempty"`
+	Action               string    `json:"action,omitempty"`
+	Reason               string    `json:"reason,omitempty"`
+	Error                string    `json:"error,omitempty"`
+	RecoveredAt          time.Time `json:"recovered_at"`
+}
+
 // Operation represents a durable, identifiable mutating request against a cluster.
 type Operation struct {
-	ID             string   `json:"id"`
-	ClusterID      string   `json:"cluster_id"`
-	ClusterName    string   `json:"cluster_name"`
-	Type           OpType   `json:"type"`
-	Revision       string   `json:"revision,omitempty"`
-	IdempotencyKey string   `json:"idempotency_key,omitempty"`
-	FencingToken   uint64   `json:"fencing_token,omitempty"`
-	Status         OpStatus `json:"status"`
-	Error          string   `json:"error,omitempty"`
-	Tasks          []Task   `json:"tasks,omitempty"`
+	ID             string             `json:"id"`
+	ClusterID      string             `json:"cluster_id"`
+	ClusterName    string             `json:"cluster_name"`
+	Type           OpType             `json:"type"`
+	Revision       string             `json:"revision,omitempty"`
+	IdempotencyKey string             `json:"idempotency_key,omitempty"`
+	FencingToken   uint64             `json:"fencing_token,omitempty"`
+	Status         OpStatus           `json:"status"`
+	Error          string             `json:"error,omitempty"`
+	Tasks          []Task             `json:"tasks,omitempty"`
+	Recovery       *OperationRecovery `json:"recovery,omitempty"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	AcceptedAt *time.Time `json:"accepted_at,omitempty"`

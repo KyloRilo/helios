@@ -847,6 +847,16 @@ func (cs *CoreService) Controller() *infra.ResourceController {
 	return cs.controller
 }
 
+func (cs *CoreService) Observer() *infra.ClusterObserver {
+	return cs.observer
+}
+
+func (cs *CoreService) ResourceStateStore() model.ResourceStateStore {
+	cs.mutex().RLock()
+	defer cs.mutex().RUnlock()
+	return cs.resourceStore
+}
+
 // ActiveResources returns the non-terminal resources in the cluster state.
 func (cs *CoreService) ActiveResources() []*model.ResourceState {
 	if cs.state == nil {
