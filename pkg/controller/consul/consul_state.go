@@ -200,6 +200,21 @@ func (c *ConsulStateStore) SaveDesiredState(state *model.DesiredState) error {
 	return nil
 }
 
+func (c *ConsulStateStore) SaveDesiredStateWithLeaderConfig(state *model.DesiredState, snapshot *model.LeaderConfigSnapshot) error {
+	desiredData, err := state.Marshal()
+	if err != nil {
+		return fmt.Errorf("marshaling desired state: %w", err)
+	}
+	configData, err := snapshot.Marshal()
+	if err != nil {
+		return fmt.Errorf("marshaling leader config snapshot: %w", err)
+	}
+	if err := c.store.SaveDesiredSnapshotWithLeaderConfig(state.ClusterName, state.Revision, desiredData, configData); err != nil {
+		return fmt.Errorf("saving desired revision and leader config snapshot: %w", err)
+	}
+	return nil
+}
+
 func (c *ConsulStateStore) LoadDesiredState(clusterName string) (*model.DesiredState, error) {
 	data, err := c.store.LoadDesiredState(clusterName)
 	if err != nil {

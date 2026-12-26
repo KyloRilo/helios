@@ -121,6 +121,14 @@ type LeaderConfigStore interface {
 	LoadLeaderConfigSnapshot(clusterName string) (*LeaderConfigSnapshot, error)
 }
 
+// LeaderConfigHandoffStore is implemented by stores that can persist a new
+// desired-state revision and its matching leader config snapshot atomically.
+// Callers use it when a crash between separate writes would leave hydration
+// with mismatched revisions.
+type LeaderConfigHandoffStore interface {
+	SaveDesiredStateWithLeaderConfig(state *DesiredState, snapshot *LeaderConfigSnapshot) error
+}
+
 // LeaderConfigDeleter is implemented by config stores that can remove the
 // effective config artifact when a cluster is torn down.
 type LeaderConfigDeleter interface {
