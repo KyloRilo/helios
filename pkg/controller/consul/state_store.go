@@ -343,6 +343,49 @@ func (s *StateStore) SaveDesiredStateContext(ctx context.Context, cluster string
 	return s.putBytesContext(ctx, desiredKey(cluster), data)
 }
 
+func (s *StateStore) desiredSnapshotTxnOps(ctx context.Context, cluster, revision string, data []byte) (*api.KVTxnOp, *api.KVTxnOp, error) {
+	revKey := desiredRevisionKey(cluster, revision)
+	currentKey := desiredKey(cluster)
+
+	revisionPair, _, err := s.kv.Get(revKey, (&api.QueryOptions{}).WithContext(ctx))
+	if err != nil {
+		return nil, nil, fmt.Errorf("consul kv get desired revision %q: %w", revKey, err)
+	}
+	if revisionPair != nil && !bytes.Equal(revisionPair.Value, data) {
+		return nil, nil, fmt.Errorf("desired revision %q already exists with different content", revision)
+	}
+
+	currentPair, _, err := s.kv.Get(currentKey, (&api.QueryOptions{}).WithContext(ctx))
+	if err != nil {
+		return nil, nil, fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
+	}
+
+	revisionOp := &api.KVTxnOp{
+		Verb:  api.KVCAS,
+		Key:   revKey,
+		Value: data,
+		Index: 0,
+	}
+	if revisionPair != nil {
+		// The snapshot already exists and was verified above. Check its
+		// index without rewriting it; only the current pointer moves.
+		revisionOp.Verb = api.KVCheckIndex
+		revisionOp.Index = revisionPair.ModifyIndex
+		revisionOp.Value = nil
+	}
+
+	currentOp := &api.KVTxnOp{
+		Verb:  api.KVCAS,
+		Key:   currentKey,
+		Value: data,
+		Index: 0,
+	}
+	if currentPair != nil {
+		currentOp.Index = currentPair.ModifyIndex
+	}
+	return revisionOp, currentOp, nil
+}
+
 // SaveDesiredSnapshot writes the immutable revision and the current pointer
 // in one transaction. The revision is created with CAS and an existing
 // revision must already contain identical content.
@@ -351,45 +394,10 @@ func (s *StateStore) SaveDesiredSnapshot(cluster, revision string, data []byte) 
 }
 
 func (s *StateStore) saveDesiredSnapshot(ctx context.Context, cluster, revision string, data []byte) error {
-	revKey := desiredRevisionKey(cluster, revision)
-	currentKey := desiredKey(cluster)
-
 	for attempt := 0; attempt < maxCASRetries; attempt++ {
-		revisionPair, _, err := s.kv.Get(revKey, (&api.QueryOptions{}).WithContext(ctx))
+		revisionOp, currentOp, err := s.desiredSnapshotTxnOps(ctx, cluster, revision, data)
 		if err != nil {
-			return fmt.Errorf("consul kv get desired revision %q: %w", revKey, err)
-		}
-		if revisionPair != nil && !bytes.Equal(revisionPair.Value, data) {
-			return fmt.Errorf("desired revision %q already exists with different content", revision)
-		}
-
-		currentPair, _, err := s.kv.Get(currentKey, (&api.QueryOptions{}).WithContext(ctx))
-		if err != nil {
-			return fmt.Errorf("consul kv get desired state for %q: %w", cluster, err)
-		}
-
-		revisionOp := &api.KVTxnOp{
-			Verb:  api.KVCAS,
-			Key:   revKey,
-			Value: data,
-			Index: 0,
-		}
-		if revisionPair != nil {
-			// The snapshot already exists and was verified above. Check
-			// its index without rewriting it; only the current pointer moves.
-			revisionOp.Verb = api.KVCheckIndex
-			revisionOp.Index = revisionPair.ModifyIndex
-			revisionOp.Value = nil
-		}
-
-		currentOp := &api.KVTxnOp{
-			Verb:  api.KVCAS,
-			Key:   currentKey,
-			Value: data,
-			Index: 0,
-		}
-		if currentPair != nil {
-			currentOp.Index = currentPair.ModifyIndex
+			return err
 		}
 
 		ok, err := s.txnWithFence(ctx, revisionOp, currentOp)
@@ -404,6 +412,50 @@ func (s *StateStore) saveDesiredSnapshot(ctx context.Context, cluster, revision 
 		}
 	}
 	return fmt.Errorf("consul kv transaction for desired state %q: concurrent modification after %d attempts", cluster, maxCASRetries)
+}
+
+// SaveDesiredSnapshotWithLeaderConfig atomically advances the desired
+// revision, current desired pointer, and leader config snapshot. A transaction
+// failure leaves all three keys unchanged.
+func (s *StateStore) SaveDesiredSnapshotWithLeaderConfig(cluster, revision string, desiredData, configData []byte) error {
+	return s.saveDesiredSnapshotWithLeaderConfig(context.Background(), cluster, revision, desiredData, configData)
+}
+
+func (s *StateStore) saveDesiredSnapshotWithLeaderConfig(ctx context.Context, cluster, revision string, desiredData, configData []byte) error {
+	configKey := leaderConfigKey(cluster)
+
+	for attempt := 0; attempt < maxCASRetries; attempt++ {
+		revisionOp, currentOp, err := s.desiredSnapshotTxnOps(ctx, cluster, revision, desiredData)
+		if err != nil {
+			return err
+		}
+
+		configPair, _, err := s.kv.Get(configKey, (&api.QueryOptions{}).WithContext(ctx))
+		if err != nil {
+			return fmt.Errorf("consul kv get leader config for %q: %w", cluster, err)
+		}
+		configOp := &api.KVTxnOp{
+			Verb:  api.KVCAS,
+			Key:   configKey,
+			Value: configData,
+			Index: 0,
+		}
+		if configPair != nil {
+			configOp.Index = configPair.ModifyIndex
+		}
+
+		ok, err := s.txnWithFence(ctx, revisionOp, currentOp, configOp)
+		if err != nil {
+			return fmt.Errorf("consul kv transaction for desired state and leader config %q: %w", cluster, err)
+		}
+		if ok {
+			return nil
+		}
+		if err := casBackoffContext(ctx, attempt); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("consul kv transaction for desired state and leader config %q: concurrent modification after %d attempts", cluster, maxCASRetries)
 }
 
 func (s *StateStore) LoadDesiredState(cluster string) ([]byte, error) {

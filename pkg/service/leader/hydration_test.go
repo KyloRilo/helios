@@ -14,20 +14,29 @@ import (
 )
 
 type leaderHydrationStore struct {
-	desired       *model.DesiredState
-	desiredErr    error
-	resources     *model.ClusterResourceState
-	resourceErr   error
-	config        *model.LeaderConfigSnapshot
-	configErr     error
-	savedConfig   *model.LeaderConfigSnapshot
-	saveConfigErr error
-	onSaveConfig  func()
-	configSaves   int
+	desired        *model.DesiredState
+	desiredErr     error
+	resources      *model.ClusterResourceState
+	resourceErr    error
+	config         *model.LeaderConfigSnapshot
+	configErr      error
+	savedConfig    *model.LeaderConfigSnapshot
+	saveDesiredErr error
+	saveConfigErr  error
+	persistOnErr   bool
+	onSaveConfig   func()
+	configSaves    int
 }
 
 func (s *leaderHydrationStore) SaveDesiredState(state *model.DesiredState) error {
 	s.desired = state
+	if s.saveDesiredErr != nil {
+		if s.persistOnErr {
+			return s.saveDesiredErr
+		}
+		s.desired = nil
+		return s.saveDesiredErr
+	}
 	return nil
 }
 func (s *leaderHydrationStore) LoadDesiredState(string) (*model.DesiredState, error) {
@@ -60,6 +69,10 @@ func (s *leaderHydrationStore) SaveLeaderConfigSnapshot(config *model.LeaderConf
 		s.onSaveConfig()
 	}
 	if s.saveConfigErr != nil {
+		if s.persistOnErr {
+			s.savedConfig = config
+			s.config = config
+		}
 		return s.saveConfigErr
 	}
 	s.savedConfig = config

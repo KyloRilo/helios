@@ -100,6 +100,7 @@ type fakeKV struct {
 	beforeTxn  func(api.KVTxnOps)
 	failCAS    func(string) bool
 	failCASErr func(string) error
+	failTxnErr error
 	beforeGet  func(string)
 	failGet    bool
 	failList   bool
@@ -222,6 +223,10 @@ func (f *fakeKV) Txn(ops api.KVTxnOps, _ *api.QueryOptions) (bool, *api.KVTxnRes
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.failTxnErr != nil {
+		return false, nil, nil, f.failTxnErr
+	}
 
 	resp := &api.KVTxnResponse{}
 	for i, op := range ops {

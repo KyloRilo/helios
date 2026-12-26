@@ -761,11 +761,8 @@ func (l *LeaderService) handleApplyPlan(msg *pb.ApplyPlanRequest) *pb.OperationR
 	appliedRevision := desired.Revision
 	appliedDigest := snapshotDigestForResponse(msg.DesiredState)
 	if !plan.HasChanges() {
-		if err := l.persistDesiredStateWithRetention(desired); err != nil {
-			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting desired state: %v", err)}
-		}
-		if err := l.core.PersistLeaderConfigSnapshotForDesired(desired); err != nil {
-			return &pb.OperationResponse{Success: false, Error: fmt.Sprintf("persisting leader config snapshot: %v", err)}
+		if err := l.core.PersistLeaderConfigHandoff(desired, l.desiredStateStore()); err != nil {
+			return &pb.OperationResponse{Success: false, Error: err.Error()}
 		}
 		return &pb.OperationResponse{
 			Success:         true,
