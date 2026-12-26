@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/KyloRilo/helios/internal/testutil/httpfake"
 	"github.com/KyloRilo/helios/pkg/secret"
 )
 
@@ -24,9 +24,9 @@ func assertVaultNoSecret(t *testing.T, text string, secrets ...string) {
 	}
 }
 
-func vaultTestServer(t *testing.T, status int, payload any) *httptest.Server {
+func vaultTestClient(t *testing.T, status int, payload any) *http.Client {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return httpfake.Client(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Vault-Token") != vaultTokenSentinel {
 			t.Error("vault token was not sent")
 		}
@@ -34,20 +34,23 @@ func vaultTestServer(t *testing.T, status int, payload any) *httptest.Server {
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(payload)
 	}))
-	t.Cleanup(server.Close)
-	return server
 }
 
-func TestSecretRedaction_VaultResolverResolvesReference(t *testing.T) {
-	server := vaultTestServer(t, http.StatusOK, map[string]any{
-		"data": map[string]any{
-			"data": map[string]any{"password": vaultSecretSentinel},
-		},
-	})
-	controller, err := NewVaultController(server.URL, vaultTokenSentinel)
+func newVaultTestController(t *testing.T, client *http.Client) *VaultController {
+	t.Helper()
+	controller, err := NewVaultController("http://vault.test", vaultTokenSentinel, WithHTTPClient(client))
 	if err != nil {
 		t.Fatalf("new vault controller: %v", err)
 	}
+	return controller
+}
+
+func TestSecretRedaction_VaultResolverResolvesReference(t *testing.T) {
+	controller := newVaultTestController(t, vaultTestClient(t, http.StatusOK, map[string]any{
+		"data": map[string]any{
+			"data": map[string]any{"password": vaultSecretSentinel},
+		},
+	}))
 	resolver := NewResolver(controller)
 
 	ref, err := secret.ParseVaultReference("vault:secret/data/db#password")
@@ -65,15 +68,11 @@ func TestSecretRedaction_VaultResolverResolvesReference(t *testing.T) {
 
 func TestSecretRedaction_VaultResolverErrorsDoNotLeak(t *testing.T) {
 	t.Run("missing field", func(t *testing.T) {
-		server := vaultTestServer(t, http.StatusOK, map[string]any{
+		controller := newVaultTestController(t, vaultTestClient(t, http.StatusOK, map[string]any{
 			"data": map[string]any{"data": map[string]any{"other": vaultSecretSentinel}},
-		})
-		controller, err := NewVaultController(server.URL, vaultTokenSentinel)
-		if err != nil {
-			t.Fatalf("new vault controller: %v", err)
-		}
+		}))
 		ref, _ := secret.ParseVaultReference("vault:secret/data/db#password")
-		_, err = NewResolver(controller).Resolve(t.Context(), ref)
+		_, err := NewResolver(controller).Resolve(t.Context(), ref)
 		if err == nil {
 			t.Fatal("expected missing field error")
 		}
@@ -84,15 +83,11 @@ func TestSecretRedaction_VaultResolverErrorsDoNotLeak(t *testing.T) {
 	})
 
 	t.Run("vault error", func(t *testing.T) {
-		server := vaultTestServer(t, http.StatusForbidden, map[string]any{
+		controller := newVaultTestController(t, vaultTestClient(t, http.StatusForbidden, map[string]any{
 			"errors": []string{"permission denied for " + vaultTokenSentinel},
-		})
-		controller, err := NewVaultController(server.URL, vaultTokenSentinel)
-		if err != nil {
-			t.Fatalf("new vault controller: %v", err)
-		}
+		}))
 		ref, _ := secret.ParseVaultReference("vault:secret/data/db#password")
-		_, err = NewResolver(controller).Resolve(t.Context(), ref)
+		_, err := NewResolver(controller).Resolve(t.Context(), ref)
 		if err == nil {
 			t.Fatal("expected vault error")
 		}
@@ -100,13 +95,9 @@ func TestSecretRedaction_VaultResolverErrorsDoNotLeak(t *testing.T) {
 	})
 
 	t.Run("missing path", func(t *testing.T) {
-		server := vaultTestServer(t, http.StatusOK, map[string]any{})
-		controller, err := NewVaultController(server.URL, vaultTokenSentinel)
-		if err != nil {
-			t.Fatalf("new vault controller: %v", err)
-		}
+		controller := newVaultTestController(t, vaultTestClient(t, http.StatusOK, map[string]any{}))
 		ref, _ := secret.ParseVaultReference("vault:secret/data/missing#password")
-		_, err = NewResolver(controller).Resolve(t.Context(), ref)
+		_, err := NewResolver(controller).Resolve(t.Context(), ref)
 		if err == nil {
 			t.Fatal("expected missing path error")
 		}
@@ -115,17 +106,13 @@ func TestSecretRedaction_VaultResolverErrorsDoNotLeak(t *testing.T) {
 }
 
 func TestSecretRedaction_VaultResolverHonorsContext(t *testing.T) {
-	server := vaultTestServer(t, http.StatusOK, map[string]any{
+	controller := newVaultTestController(t, vaultTestClient(t, http.StatusOK, map[string]any{
 		"data": map[string]any{"data": map[string]any{"password": vaultSecretSentinel}},
-	})
-	controller, err := NewVaultController(server.URL, vaultTokenSentinel)
-	if err != nil {
-		t.Fatalf("new vault controller: %v", err)
-	}
+	}))
 	ref, _ := secret.ParseVaultReference("vault:secret/data/db#password")
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = NewResolver(controller).Resolve(ctx, ref)
+	_, err := NewResolver(controller).Resolve(ctx, ref)
 	if err == nil {
 		t.Fatal("expected cancellation error")
 	}

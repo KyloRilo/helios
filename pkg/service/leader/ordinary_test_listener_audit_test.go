@@ -66,9 +66,34 @@ func bind() { _, _ = net.Listen("tcp", "127.0.0.1:0") }
 import "net/http"
 func bind() { _ = http.ListenAndServe(":2222", nil) }
 `,
+		"pkg/controller/actor/httptest_listener_test.go": `package actor
+import "net/http/httptest"
+func bind() { _ = httptest.NewServer(nil) }
+`,
+		"pkg/service/leader/httptest_listener_test.go": `package leader
+import "net/http/httptest"
+func bind() { _ = httptest.NewServer(nil) }
+`,
+		"pkg/service/leader/httptest_variants_test.go": `package leader
+import "net/http/httptest"
+func tlsBind() { _ = httptest.NewTLSServer(nil) }
+func unstartedBind() { _ = httptest.NewUnstartedServer(nil) }
+`,
+		"pkg/service/leader/string_literal_fixture_test.go": `package leader
+const (
+	directFixture = "net.Listen(\"tcp\", \"127.0.0.1:0\")"
+	serverFixture = "httptest.NewServer(nil)"
+	tlsFixture = "httptest.NewTLSServer(nil)"
+	unstartedFixture = "httptest.NewUnstartedServer(nil)"
+)
+`,
 		"pkg/service/leader/listener_helper.go": `package leader
 import "net"
 func bind() { _, _ = net.Listen("tcp", ":0") }
+`,
+		"pkg/service/leader/aliased_httptest_listener_test.go": `package leader
+import ht "net/http/httptest"
+func bind() { _ = ht.NewServer(nil) }
 `,
 		"pkg/controller/actor/telemetry.go": `package actor
 import "net"
@@ -100,13 +125,19 @@ func bind() { _, _ = net.Listen("tcp", "127.0.0.1:0") }
 	}
 	for _, want := range []string{
 		"pkg/controller/actor/telemetry_test.go",
+		"pkg/controller/actor/httptest_listener_test.go",
 		"pkg/service/leader/telemetry_isolation_test.go",
 		"pkg/service/leader/http_listener_test.go",
+		"pkg/service/leader/httptest_listener_test.go",
+		"pkg/service/leader/httptest_variants_test.go",
 		"pkg/service/leader/listener_helper.go",
 	} {
 		if !got[want] {
 			t.Errorf("audit did not reject %s", want)
 		}
+	}
+	if got["pkg/service/leader/string_literal_fixture_test.go"] {
+		t.Error("audit rejected listener-like string literals instead of call expressions")
 	}
 	for _, allowed := range []string{
 		"pkg/controller/actor/telemetry.go",
@@ -125,6 +156,55 @@ func bind() { _, _ = net.Listen("tcp", "127.0.0.1:0") }
 	}
 	if !approvedFiles["pkg/controller/actor/telemetry.go"] || !approvedFiles["internal/testutil/consul/proxy.go"] {
 		t.Fatalf("approved listener files were not reported: %+v", approved)
+	}
+}
+
+func TestOrdinaryListenerAuditUsesRepoRootFromNestedPackageDirectory(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/listeneraudit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixtures := map[string]string{
+		"pkg/controller/actor/httptest_listener_test.go": `package actor
+import "net/http/httptest"
+func bind() { _ = httptest.NewServer(nil) }
+`,
+		"pkg/service/leader/listener_test.go": `package leader
+import "net"
+func bind() { _, _ = net.Listen("tcp", "127.0.0.1:0") }
+`,
+	}
+	for name, contents := range fixtures {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	nested := filepath.Join(root, "pkg", "controller", "compute")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(nested)
+	if got := repoRoot(t); got != root {
+		t.Fatalf("repoRoot from nested directory = %q, want %q", got, root)
+	}
+
+	violations, _ := auditDirectListenerUses(t, repoRoot(t))
+	got := make(map[string]bool, len(violations))
+	for _, site := range violations {
+		got[site.File] = true
+	}
+	for _, want := range []string{
+		"pkg/controller/actor/httptest_listener_test.go",
+		"pkg/service/leader/listener_test.go",
+	} {
+		if !got[want] {
+			t.Errorf("audit from nested directory did not scan repo-root file %s", want)
+		}
 	}
 }
 
@@ -277,7 +357,8 @@ func directListenerCall(call *ast.CallExpr) (string, bool) {
 	}
 	name := pkg.Name + "." + sel.Sel.Name
 	switch name {
-	case "net.Listen", "net.ListenTCP", "net.ListenUDP", "net.ListenIP", "net.ListenUnix", "net.ListenUnixgram", "net.ListenMulticastUDP", "http.ListenAndServe", "http.ListenAndServeTLS":
+	case "net.Listen", "net.ListenTCP", "net.ListenUDP", "net.ListenIP", "net.ListenUnix", "net.ListenUnixgram", "net.ListenMulticastUDP", "http.ListenAndServe", "http.ListenAndServeTLS",
+		"httptest.NewServer", "httptest.NewTLSServer", "httptest.NewUnstartedServer":
 		return name, true
 	}
 	return "", false
