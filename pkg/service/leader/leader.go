@@ -85,6 +85,7 @@ type LeaderService struct {
 	desiredStore  model.DesiredStateStore
 	vault         *vaultCtrl.VaultController
 	clusterCtrl   *actor.ActorSysController
+	telemetry     *actor.TelemetryConfig
 	raft          *heliosRaft.RaftService
 	healthMonitor *core.HealthMonitor
 }
@@ -946,6 +947,7 @@ type LeaderArgs struct {
 	CoreArgs  core.CoreArgs
 	RaftCfg   *heliosRaft.RaftConfig
 	Stub      bool
+	Telemetry *actor.TelemetryConfig
 	Retention model.DesiredStateRetentionPolicy
 }
 
@@ -1051,6 +1053,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		ctx:          ctx,
 		conf:         args.Conf,
 		core:         &cs,
+		telemetry:    args.Telemetry,
 	}
 
 	if args.Stub {
@@ -1121,6 +1124,7 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		Host:         args.Conf.Host,
 		Port:         args.Conf.Port,
 		OTLPEndpoint: args.Conf.OTLPEndpoint,
+		Telemetry:    args.Telemetry,
 		SrvcGens:     GenServiceMap(l),
 	})
 	if err != nil {
@@ -1340,6 +1344,7 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		Host:         l.conf.Host,
 		Port:         l.conf.Port,
 		OTLPEndpoint: l.conf.OTLPEndpoint,
+		Telemetry:    l.telemetry,
 		SrvcGens:     GenServiceMap(l),
 	})
 	if err != nil {
