@@ -137,6 +137,7 @@ func bind() { _, _ = net.Listen("tcp", "127.0.0.1:0") }
 		got[site.File] = true
 	}
 	for _, want := range []string{
+		"pkg/controller/actor/telemetry_test.go",
 		"pkg/controller/actor/httptest_listener_test.go",
 		"pkg/controller/actor/aliased_httptest_listener_test.go",
 		"pkg/controller/actor/aliased_net_listener_test.go",
