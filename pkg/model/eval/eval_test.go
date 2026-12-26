@@ -3,6 +3,8 @@ package eval
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -1088,6 +1090,69 @@ path = object.my_cfg.path
 	}
 	if string(content) != "hello world" {
 		t.Errorf("expected 'hello world' but got %q", string(content))
+	}
+}
+
+func TestObjectWithBodyReplacesUnwritableExistingFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not enforce POSIX file permission bits")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("running as root bypasses file permission checks")
+	}
+	defer os.RemoveAll(".helios")
+	if err := os.RemoveAll(".helios"); err != nil {
+		t.Fatalf("clearing temp dir: %v", err)
+	}
+
+	if err := os.MkdirAll(filepath.Join(".helios", "tmp"), 0o755); err != nil {
+		t.Fatalf("creating temp dir: %v", err)
+	}
+	tmpPath := filepath.Join(".helios", "tmp", "my_cfg")
+	if err := os.WriteFile(tmpPath, []byte("stale"), 0o444); err != nil {
+		t.Fatalf("seeding temp file: %v", err)
+	}
+
+	src := []byte(`
+object "my_cfg" {
+  body = "hello world"
+}
+
+path = object.my_cfg.path
+`)
+	ctx, body, err := BuildEvalContext(src, "test.hcl")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var result struct {
+		Path string `hcl:"path"`
+	}
+	diags := gohcl.DecodeBody(body, ctx, &result)
+	if diags.HasErrors() {
+		t.Fatalf("decode error: %s", diags.Error())
+	}
+
+	content, err := os.ReadFile(result.Path)
+	if err != nil {
+		t.Fatalf("reading temp file: %v", err)
+	}
+	if string(content) != "hello world" {
+		t.Errorf("expected 'hello world' but got %q", string(content))
+	}
+	info, err := os.Stat(result.Path)
+	if err != nil {
+		t.Fatalf("stat temp file: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o644 {
+		t.Errorf("temp file mode = %04o, want 0644", mode)
+	}
+	matches, err := filepath.Glob(filepath.Join(".helios", "tmp", ".tmp-*"))
+	if err != nil {
+		t.Fatalf("globbing temp files: %v", err)
+	}
+	if len(matches) != 0 {
+		t.Errorf("leftover temp files after rename: %v", matches)
 	}
 }
 
