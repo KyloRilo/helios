@@ -440,11 +440,35 @@ func writeObjectTempFile(name, content string) (string, error) {
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
 		return "", fmt.Errorf("creating temp dir: %w", err)
 	}
-	p := filepath.Join(tmpDir, name)
-	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+
+	target := filepath.Join(tmpDir, name)
+	tmp, err := os.CreateTemp(tmpDir, ".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("creating temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	renamed := false
+	defer func() {
+		_ = tmp.Close()
+		if !renamed {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmp.WriteString(content); err != nil {
 		return "", fmt.Errorf("writing temp file: %w", err)
 	}
-	return p, nil
+	if err := tmp.Chmod(0o644); err != nil {
+		return "", fmt.Errorf("setting temp file mode: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("closing temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return "", fmt.Errorf("replacing temp file: %w", err)
+	}
+	renamed = true
+	return target, nil
 }
 
 func expandDynamicBlocks(body hcl.Body, ctx *hcl.EvalContext) error {
