@@ -22,6 +22,9 @@ type RaftService struct {
 }
 
 func (m *RaftService) IsLeader() bool {
+	if m == nil || m.raft == nil {
+		return false
+	}
 	return m.raft.State() == raft.Leader
 }
 

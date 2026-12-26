@@ -96,7 +96,9 @@ func main() {
 		log.Printf("Leader %s not ready: %v", conf.Name, err)
 	}
 
-	l.SpinUp()
+	if err := l.RecoverAndSpinUp(ctx); err != nil {
+		log.Fatalf("failed to recover operation ownership: %v", err)
+	}
 
 	if l.Ready() {
 		log.Printf("Leader %s started (node_id=%s, raft_bind=%s)",

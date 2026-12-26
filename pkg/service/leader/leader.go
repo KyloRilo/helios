@@ -77,17 +77,20 @@ func persistBootstrapState(ctx context.Context, clusterName string, state *model
 
 type LeaderService struct {
 	model.ActorService
-	mtx           sync.RWMutex
-	ctx           context.Context
-	conf          *model.LeaderConfig
-	core          *core.CoreService
-	consulCtrl    *consul.ConsulController
-	desiredStore  model.DesiredStateStore
-	vault         *vaultCtrl.VaultController
-	clusterCtrl   *actor.ActorSysController
-	telemetry     *actor.TelemetryConfig
-	raft          *heliosRaft.RaftService
-	healthMonitor *core.HealthMonitor
+	mtx            sync.RWMutex
+	ctx            context.Context
+	conf           *model.LeaderConfig
+	core           *core.CoreService
+	consulCtrl     *consul.ConsulController
+	desiredStore   model.DesiredStateStore
+	vault          *vaultCtrl.VaultController
+	clusterCtrl    *actor.ActorSysController
+	telemetry      *actor.TelemetryConfig
+	raft           *heliosRaft.RaftService
+	healthMonitor  *core.HealthMonitor
+	recoveryRunner func(context.Context) error
+	recoveryOnce   sync.Once
+	recoveryErr    error
 }
 
 func (l *LeaderService) IsLeader() bool {
@@ -807,7 +810,7 @@ func (l *LeaderService) handleListOperations(msg *pb.ListOperationsRequest) *pb.
 				failed++
 			}
 		}
-		resp.Operations[i] = &pb.OperationSummary{
+		summary := &pb.OperationSummary{
 			Id:             op.ID,
 			ClusterName:    op.ClusterName,
 			Type:           string(op.Type),
@@ -818,6 +821,14 @@ func (l *LeaderService) handleListOperations(msg *pb.ListOperationsRequest) *pb.
 			SucceededTasks: int32(succeeded),
 			FailedTasks:    int32(failed),
 		}
+		if op.Recovery != nil {
+			summary.Recovery = &pb.RecoverySummary{
+				Action:      op.Recovery.Action,
+				Generation:  op.Recovery.Generation,
+				RecoveredAt: op.Recovery.RecoveredAt.Format(time.RFC3339),
+			}
+		}
+		resp.Operations[i] = summary
 	}
 	return resp
 }
@@ -846,6 +857,17 @@ func (l *LeaderService) handleGetOperation(msg *pb.GetOperationRequest) *pb.GetO
 	}
 	if op.EndedAt != nil {
 		detail.CompletedAt = op.EndedAt.Format(time.RFC3339)
+	}
+	if op.Recovery != nil {
+		detail.Recovery = &pb.RecoveryDetail{
+			Action:               op.Recovery.Action,
+			Reason:               op.Recovery.Reason,
+			Error:                op.Recovery.Error,
+			Generation:           op.Recovery.Generation,
+			PreviousOperationId:  op.Recovery.PreviousOperationID,
+			PreviousFencingToken: op.Recovery.PreviousFencingToken,
+			RecoveredAt:          op.Recovery.RecoveredAt.Format(time.RFC3339),
+		}
 	}
 
 	for i, t := range op.Tasks {

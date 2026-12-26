@@ -89,6 +89,14 @@ func TestRunOpsDetailPrintsTaskProgress(t *testing.T) {
 			StartedAt:    "2026-12-23T10:00:01Z",
 			CompletedAt:  "2026-12-23T10:00:02Z",
 			FencingToken: "7",
+			Recovery: &pb.RecoveryDetail{
+				Action:               "resume",
+				Reason:               "leader changed",
+				Generation:           8,
+				PreviousOperationId:  "dead-leader-op",
+				PreviousFencingToken: 7,
+				RecoveredAt:          "2026-12-23T10:00:03Z",
+			},
 			Tasks: []*pb.TaskDetail{
 				{
 					Id:           "task-web",
@@ -111,7 +119,7 @@ func TestRunOpsDetailPrintsTaskProgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runOpsDetail: %v", err)
 	}
-	for _, want := range []string{"abcdef1234567890", "apply", "failed", "Fencing:   7", "web", "create", "2", "provider-web", "image pull failed"} {
+	for _, want := range []string{"abcdef1234567890", "apply", "failed", "Fencing:   7", "Recovery:  resume", "Generation: 8", "Previous:  dead-leader-op/7", "Recovered: 2026-12-23T10:00:03Z", "web", "create", "2", "provider-web", "image pull failed"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q:\n%s", want, output)
 		}

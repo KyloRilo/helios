@@ -761,6 +761,18 @@ func renderOpsDetail(w io.Writer, detail *pb.GetOperationResponse) error {
 	if op.FencingToken != "" && op.FencingToken != "0" {
 		fmt.Fprintf(w, "Fencing:   %s\n", cliRedact(op.FencingToken))
 	}
+	if op.Recovery != nil {
+		fmt.Fprintf(w, "Recovery:  %s\n", cliRedact(op.Recovery.Action))
+		if op.Recovery.Generation > 0 {
+			fmt.Fprintf(w, "Generation: %d\n", op.Recovery.Generation)
+		}
+		if op.Recovery.PreviousOperationId != "" {
+			fmt.Fprintf(w, "Previous:  %s/%d\n", cliRedact(op.Recovery.PreviousOperationId), op.Recovery.PreviousFencingToken)
+		}
+		if op.Recovery.RecoveredAt != "" {
+			fmt.Fprintf(w, "Recovered: %s\n", cliRedact(op.Recovery.RecoveredAt))
+		}
+	}
 
 	if len(op.Tasks) > 0 {
 		fmt.Fprintf(w, "\nTasks (%d):\n", len(op.Tasks))

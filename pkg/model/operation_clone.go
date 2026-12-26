@@ -20,6 +20,10 @@ func (op *Operation) Clone() *Operation {
 	clone.AcceptedAt = cloneTimePtr(op.AcceptedAt)
 	clone.StartedAt = cloneTimePtr(op.StartedAt)
 	clone.EndedAt = cloneTimePtr(op.EndedAt)
+	if op.Recovery != nil {
+		recovery := *op.Recovery
+		clone.Recovery = &recovery
+	}
 	clone.redactor = op.redactor
 	if op.Tasks != nil {
 		clone.Tasks = make([]Task, len(op.Tasks))

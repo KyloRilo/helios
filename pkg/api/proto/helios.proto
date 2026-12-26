@@ -146,6 +146,7 @@ message OperationSummary {
   int32 total_tasks = 7;
   int32 succeeded_tasks = 8;
   int32 failed_tasks = 9;
+  RecoverySummary recovery = 10;
 }
 
 message OperationDetail {
@@ -159,6 +160,23 @@ message OperationDetail {
   string completed_at = 8;
   string fencing_token = 9;
   repeated TaskDetail tasks = 10;
+  RecoveryDetail recovery = 11;
+}
+
+message RecoverySummary {
+  string action = 1;
+  uint64 generation = 2;
+  string recovered_at = 3;
+}
+
+message RecoveryDetail {
+  string action = 1;
+  string reason = 2;
+  string error = 3;
+  uint64 generation = 4;
+  string previous_operation_id = 5;
+  uint64 previous_fencing_token = 6;
+  string recovered_at = 7;
 }
 
 message TaskDetail {
