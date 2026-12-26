@@ -1,7 +1,7 @@
 package leader
 
 import (
-	"fmt"
+	"errors"
 	"net"
 	"testing"
 
@@ -11,28 +11,21 @@ import (
 	"github.com/KyloRilo/helios/pkg/service/core"
 )
 
-func TestNonStubLeaderDetectsPreexistingMetricsBind(t *testing.T) {
-	preexisting, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("hold injected metrics port: %v", err)
-	}
-	t.Cleanup(func() { _ = preexisting.Close() })
-	addr := preexisting.Addr().String()
-	requireBound := func() {
-		t.Helper()
-		listener, err := net.Listen("tcp", addr)
-		if err == nil {
-			_ = listener.Close()
-			t.Fatalf("pre-existing listener on configured metrics address %s was not detected", addr)
-		}
-	}
-	requireBound()
+func TestNonStubLeaderReportsInjectedMetricsBindFailure(t *testing.T) {
+	bindErr := errors.New("injected metrics bind failure")
+	listenCalls := 0
 
 	var observed []actor.ListenerState
 	telemetry := &actor.TelemetryConfig{
-		Mode: actor.TelemetryNoop,
 		Listen: func(network, addr string) (net.Listener, error) {
-			return nil, fmt.Errorf("unexpected listener bind attempt on %s", addr)
+			listenCalls++
+			if network != "tcp" {
+				t.Fatalf("listener network = %q, want tcp", network)
+			}
+			if addr != ":2222" {
+				t.Fatalf("listener address = %q, want :2222", addr)
+			}
+			return nil, bindErr
 		},
 		ListenerObserver: func(state actor.ListenerState) {
 			observed = append(observed, state)
@@ -56,29 +49,29 @@ func TestNonStubLeaderDetectsPreexistingMetricsBind(t *testing.T) {
 			StateStore: &leaderHydrationStore{},
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewLeader with pre-existing configured metrics address %s: %v", addr, err)
+	if err == nil {
+		t.Fatal("expected injected metrics bind failure")
 	}
-	if leader == nil {
-		t.Fatal("expected leader")
+	if leader != nil {
+		t.Fatalf("failed initialization returned a leader: %+v", leader)
 	}
-	if len(observed) != 0 {
-		t.Fatalf("no-op telemetry attempted listener setup with pre-existing configured metrics address %s: %+v", addr, observed)
+	if listenCalls != 1 {
+		t.Fatalf("listener bind attempts = %d, want 1", listenCalls)
 	}
-	if state := leader.clusterCtrl.MetricsListenerState(); state.Started || state.Addr != "" || state.Err != nil {
-		t.Fatalf("no-op telemetry reached listener setup with pre-existing configured metrics address %s: %+v", addr, state)
+	if len(observed) != 1 {
+		t.Fatalf("listener observations = %d, want 1: %+v", len(observed), observed)
 	}
-	requireBound()
-
-	if err := preexisting.Close(); err != nil {
-		t.Fatalf("release pre-existing configured metrics address %s: %v", addr, err)
+	if observed[0].Started {
+		t.Fatalf("bind failure started a listener: %+v", observed[0])
 	}
-	listener, err := net.Listen("tcp", addr)
-	if err != nil {
-		t.Fatalf("new listener/bind state remains on configured metrics address %s after releasing the pre-existing listener: %v", addr, err)
+	if !errors.Is(observed[0].Err, bindErr) {
+		t.Fatalf("listener error = %v, want injected bind failure", observed[0].Err)
 	}
-	if err := listener.Close(); err != nil {
-		t.Fatalf("release configured metrics address %s bind probe: %v", addr, err)
+	if observed[0].Addr != ":2222" {
+		t.Fatalf("listener address = %q, want :2222", observed[0].Addr)
+	}
+	if telemetry.Gatherer == nil {
+		t.Fatal("telemetry did not expose its isolated gatherer")
 	}
 }
 
@@ -88,7 +81,7 @@ func TestNonStubLeaderTelemetryIsListenerFree(t *testing.T) {
 		return &actor.TelemetryConfig{
 			Mode: actor.TelemetryNoop,
 			Listen: func(network, addr string) (net.Listener, error) {
-				return nil, fmt.Errorf("unexpected listener bind attempt on %s", addr)
+				return nil, errors.New("unexpected listener bind attempt on " + addr)
 			},
 			ListenerObserver: func(state actor.ListenerState) {
 				observed = append(observed, state)
