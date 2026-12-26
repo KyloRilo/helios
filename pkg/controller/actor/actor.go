@@ -25,6 +25,7 @@ type ClusterConfig struct {
 	Name         string
 	MetricsPort  int
 	OTLPEndpoint string
+	Telemetry    *TelemetryConfig
 	SrvcGens     func() []model.ActorService
 }
 
@@ -34,6 +35,17 @@ type ActorSysController struct {
 	cluster        *cluster.Cluster
 	tracerProvider *sdktrace.TracerProvider
 	meterProvider  metric.MeterProvider
+	listener       ListenerState
+}
+
+// MetricsListenerState reports whether actor construction started the
+// Prometheus metrics listener. A zero value means no listener was attempted
+// (the telemetry no-op path) or construction did not reach telemetry setup.
+func (cc *ActorSysController) MetricsListenerState() ListenerState {
+	if cc == nil {
+		return ListenerState{}
+	}
+	return cc.listener
 }
 
 // MeterProvider returns the OTel meter provider created for this actor system.
@@ -136,6 +148,7 @@ func NewActorSysController(cfg *ClusterConfig) (*ActorSysController, error) {
 		ServiceName:  cfg.Name,
 		OTLPEndpoint: cfg.OTLPEndpoint,
 		MetricsPort:  metricsPort,
+		Telemetry:    cfg.Telemetry,
 	}
 	providers, err := initOtel(context.Background(), otelCfg)
 	if err != nil {
@@ -161,5 +174,6 @@ func NewActorSysController(cfg *ClusterConfig) (*ActorSysController, error) {
 		cluster:        c,
 		tracerProvider: providers.TracerProvider,
 		meterProvider:  providers.MeterProvider,
+		listener:       providers.Listener,
 	}, nil
 }

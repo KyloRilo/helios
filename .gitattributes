@@ -1,0 +1,3 @@
+# Shell entrypoints must stay LF so Linux containers can execute them even
+# when the repository is checked out on Windows.
+*.sh text eol=lf

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/KyloRilo/helios/pkg/controller/actor"
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/service/core"
@@ -284,6 +285,7 @@ func TestNormalLeaderInitializesRegistryStoresAndReadiness(t *testing.T) {
 			Host:        "127.0.0.1",
 			Port:        16330,
 		},
+		Telemetry: &actor.TelemetryConfig{Mode: actor.TelemetryNoop},
 		CoreArgs: core.CoreArgs{
 			Registry:   registry,
 			Expanders:  infra.NewDefaultExpanderRegistry(),

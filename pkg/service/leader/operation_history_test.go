@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	pb "github.com/KyloRilo/helios/pkg/api/proto"
+	"github.com/KyloRilo/helios/pkg/controller/actor"
 	heliosRaft "github.com/KyloRilo/helios/pkg/controller/raft"
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
@@ -16,6 +17,11 @@ import (
 )
 
 func newDurableHistoryLeader(t *testing.T, cluster *model.HCluster, provider *recordingProvider) *LeaderService {
+	t.Helper()
+	return newDurableHistoryLeaderWithTelemetry(t, cluster, provider, &actor.TelemetryConfig{Mode: actor.TelemetryNoop})
+}
+
+func newDurableHistoryLeaderWithTelemetry(t *testing.T, cluster *model.HCluster, provider *recordingProvider, telemetry *actor.TelemetryConfig) *LeaderService {
 	t.Helper()
 	reg := infra.NewRegistry()
 	if err := reg.Register(provider); err != nil {
@@ -29,6 +35,7 @@ func newDurableHistoryLeader(t *testing.T, cluster *model.HCluster, provider *re
 			Host:        "127.0.0.1",
 			Port:        16330,
 		},
+		Telemetry: telemetry,
 		CoreArgs: core.CoreArgs{
 			Registry: reg,
 			// Supplying stores prevents NewLeader from constructing the
