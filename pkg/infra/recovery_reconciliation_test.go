@@ -87,13 +87,15 @@ type recordingRecoveryWriter struct {
 	statuses map[string]model.OpStatus
 	active   map[string]*ActiveOp
 
-	updates        []recordedRecoveryUpdate
-	cleared        []opClear
-	generationSeen []string
-	records        []string
-	failUpdates    map[string]error
-	beforeUpdate   func(opID string, status model.OpStatus)
-	enforceActive  bool
+	updates          []recordedRecoveryUpdate
+	cleared          []opClear
+	generationSeen   []string
+	recoveryRecords  []model.RecoveryRecord
+	failUpdates      map[string]error
+	beforeUpdate     func(opID string, status model.OpStatus)
+	failGeneration   error
+	beforeGeneration func()
+	enforceActive    bool
 }
 
 func newRecordingRecoveryWriter(ops ...model.Operation) *recordingRecoveryWriter {
@@ -146,6 +148,12 @@ func (w *recordingRecoveryWriter) SetActiveOp(cluster, opID string, token uint64
 
 func (w *recordingRecoveryWriter) EstablishRecoveryGeneration(_ context.Context, cluster, owner string) (uint64, error) {
 	w.generationSeen = append(w.generationSeen, cluster)
+	if w.beforeGeneration != nil {
+		w.beforeGeneration()
+	}
+	if w.failGeneration != nil {
+		return 0, w.failGeneration
+	}
 	return w.nextGeneration(cluster), nil
 }
 
@@ -159,8 +167,8 @@ func (w *recordingRecoveryWriter) nextGeneration(cluster string) uint64 {
 	return maxToken + 1
 }
 
-func (w *recordingRecoveryWriter) RecordRecovery(_ context.Context, cluster string, generation uint64, operations []string) error {
-	w.records = append(w.records, fmt.Sprintf("%s/%d:%s", cluster, generation, strings.Join(operations, ",")))
+func (w *recordingRecoveryWriter) RecordRecovery(_ context.Context, record model.RecoveryRecord) error {
+	w.recoveryRecords = append(w.recoveryRecords, record)
 	return nil
 }
 
@@ -286,6 +294,73 @@ func TestRecovery_StaleActiveLockDoesNotClearNewerOwner(t *testing.T) {
 	active := writer.active["prod"]
 	if active == nil || active.OperationID != "new-owner" || active.FencingToken != 6 {
 		t.Fatalf("newer owner was cleared: %#v", active)
+	}
+}
+
+func TestRecovery_FailedGenerationEstablishmentDoesNotClearNewerOwner(t *testing.T) {
+	oldOp := runningRecoveryOperation("prod", "rev1", -time.Minute)
+	newer := runningRecoveryOperation("prod", "rev2", 0)
+	store := newRecordingRecoveryStore(oldOp, newer)
+	store.active["prod"] = &ActiveOp{OperationID: oldOp.ID, FencingToken: 5}
+	store.tokens["prod"] = 5
+	writer := newRecordingRecoveryWriter(oldOp, newer)
+	writer.active["prod"] = &ActiveOp{OperationID: oldOp.ID, FencingToken: 5}
+	writer.enforceActive = true
+	writer.failGeneration = fmt.Errorf("establish generation failed")
+	writer.beforeGeneration = func() {
+		// A newer owner appears at the token the failed establishment would have used.
+		store.active["prod"] = &ActiveOp{OperationID: "new-owner", FencingToken: 6}
+		writer.active["prod"] = &ActiveOp{OperationID: "new-owner", FencingToken: 6}
+	}
+	recovery := NewOperationRecovery(store, writer, nil)
+
+	result := recovery.Recover(context.Background())
+
+	if !result.HasErrors() {
+		t.Fatal("expected generation establishment error")
+	}
+	active := writer.active["prod"]
+	if active == nil || active.OperationID != "new-owner" || active.FencingToken != 6 {
+		t.Fatalf("newer owner was cleared after generation establishment error: %#v", active)
+	}
+	if len(writer.cleared) != 0 {
+		t.Fatalf("unexpected lock clears after generation establishment error: %#v", writer.cleared)
+	}
+}
+
+func TestRecovery_HistoryRecordsPostRecoveryTerminalStatus(t *testing.T) {
+	tests := []struct {
+		name string
+		op   model.Operation
+	}{
+		{name: "accepted", op: acceptedRecoveryOperation("prod", "rev1", 0)},
+		{name: "running", op: runningRecoveryOperation("prod", "rev1", -time.Minute)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			newer := runningRecoveryOperation("prod", "rev2", 0)
+			store := newRecordingRecoveryStore(tt.op, newer)
+			writer := newRecordingRecoveryWriter(tt.op, newer)
+			recovery := NewOperationRecovery(store, writer, nil)
+
+			result := recovery.Recover(context.Background())
+
+			if result.HasErrors() {
+				t.Fatalf("unexpected errors: %v", result.Errors)
+			}
+			if len(writer.recoveryRecords) != 1 {
+				t.Fatalf("recovery records = %d, want 1", len(writer.recoveryRecords))
+			}
+			var status string
+			for _, op := range writer.recoveryRecords[0].RecoveredOperations {
+				if op.OperationID == tt.op.ID {
+					status = op.Status
+				}
+			}
+			if status != string(model.OpSuperseded) {
+				t.Fatalf("recorded status = %q, want %q", status, model.OpSuperseded)
+			}
+		})
 	}
 }
 

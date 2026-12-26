@@ -163,6 +163,75 @@ func TestRecoveryGeneration_GuardedAgainstNewerOwner(t *testing.T) {
 	}
 }
 
+func TestRecoveryGeneration_InvalidOwnerLeavesStateUnchanged(t *testing.T) {
+	t.Run("missing operation", func(t *testing.T) {
+		coord, svc := newTestOperationCoordinator(t)
+		submitted := submittedRecoveryOperation(t, coord, "prod", "rev1")
+		beforeToken := svc.FSM().CurrentFencingToken("prod")
+		beforeActive := svc.FSM().GetActiveOp("prod")
+		beforeOp := svc.FSM().GetOperation(submitted.Operation.ID)
+		if beforeActive == nil || beforeOp == nil {
+			t.Fatalf("test setup missing state: active=%#v op=%#v", beforeActive, beforeOp)
+		}
+
+		_, err := coord.EstablishRecoveryGeneration(context.Background(), "prod", "missing-op")
+		if !errors.Is(err, infra.ErrOperationNotFound) {
+			t.Fatalf("error = %v, want ErrOperationNotFound", err)
+		}
+
+		if got := svc.FSM().CurrentFencingToken("prod"); got != beforeToken {
+			t.Fatalf("generation advanced on failed owner validation: got %d, want %d", got, beforeToken)
+		}
+		active := svc.FSM().GetActiveOp("prod")
+		if active == nil || active.OperationID != beforeActive.OperationID || active.FencingToken != beforeActive.FencingToken {
+			t.Fatalf("active owner changed on failed owner validation: %#v", active)
+		}
+		stored := svc.FSM().GetOperation(submitted.Operation.ID)
+		if stored == nil || stored.FencingToken != beforeOp.FencingToken {
+			t.Fatalf("operation changed on failed owner validation: %#v", stored)
+		}
+	})
+
+	t.Run("wrong cluster", func(t *testing.T) {
+		coord, svc := newTestOperationCoordinator(t)
+		submitted := submittedRecoveryOperation(t, coord, "prod", "rev1")
+		other := model.NewOperation("staging", model.OpTypeApply, "rev2")
+		createCmd, err := MakeCommand(CmdCreateOperation, CreateOperationPayload{Operation: *other})
+		if err != nil {
+			t.Fatalf("MakeCommand: %v", err)
+		}
+		if err := svc.ApplyCommand(createCmd, coordinatorApplyTimeout); err != nil {
+			t.Fatalf("create other-cluster operation: %v", err)
+		}
+		beforeToken := svc.FSM().CurrentFencingToken("prod")
+		beforeActive := svc.FSM().GetActiveOp("prod")
+		beforeOp := svc.FSM().GetOperation(submitted.Operation.ID)
+		if beforeActive == nil || beforeOp == nil {
+			t.Fatalf("test setup missing state: active=%#v op=%#v", beforeActive, beforeOp)
+		}
+
+		_, err = coord.EstablishRecoveryGeneration(context.Background(), "prod", other.ID)
+		if !errors.Is(err, infra.ErrInvalidOperationLease) {
+			t.Fatalf("error = %v, want ErrInvalidOperationLease", err)
+		}
+
+		if got := svc.FSM().CurrentFencingToken("prod"); got != beforeToken {
+			t.Fatalf("generation advanced on failed owner validation: got %d, want %d", got, beforeToken)
+		}
+		active := svc.FSM().GetActiveOp("prod")
+		if active == nil || active.OperationID != beforeActive.OperationID || active.FencingToken != beforeActive.FencingToken {
+			t.Fatalf("active owner changed on failed owner validation: %#v", active)
+		}
+		stored := svc.FSM().GetOperation(submitted.Operation.ID)
+		if stored == nil || stored.FencingToken != beforeOp.FencingToken {
+			t.Fatalf("operation changed on failed owner validation: %#v", stored)
+		}
+		if storedOther := svc.FSM().GetOperation(other.ID); storedOther == nil || storedOther.FencingToken != 0 {
+			t.Fatalf("other-cluster operation changed: %#v", storedOther)
+		}
+	})
+}
+
 func TestRecoveryStatusUpdate_DoesNotRequireOldActiveLease(t *testing.T) {
 	coord, svc := newTestOperationCoordinator(t)
 	submitted := submittedRecoveryOperation(t, coord, "prod", "rev1")
