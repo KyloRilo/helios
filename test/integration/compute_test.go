@@ -79,7 +79,7 @@ func TestComputeLifcycle(t *testing.T) {
 			compute.WithName("test-1"),
 			compute.WithImage("alpine:latest"),
 			compute.WithPorts(map[string]string{
-				"22": "22",
+				"22222": "22",
 			}),
 		),
 	} {

@@ -20,13 +20,14 @@ import (
 var expectedContainers = []string{
 	"vault",
 	"otel-collector",
-	"consul-server-1",
-	"consul-server-2",
-	"consul-server-3",
-	"helios-leader-1",
-	"helios-leader-2",
-	"helios-leader-3",
+	"consul-1",
+	"consul-2",
+	"consul-3",
+	"helios-1",
+	"helios-2",
+	"helios-3",
 	"helios-worker-1",
+	"helios-worker-2",
 }
 
 func TestLocalDevClusterLifecycle(t *testing.T) {
@@ -37,6 +38,7 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 	projectRoot := findProjectRoot(t)
 	cliBin := filepath.Join(projectRoot, "bin", "helios", "helios")
 	manifestPath := filepath.Join(projectRoot, "bin", "helios", "local-dev.cluster.hcl")
+	bootstrapManifestPath := filepath.Join(projectRoot, "bin", "helios", "bootstrap.cluster.hcl")
 
 	// Build the CLI binary.
 	t.Log("building CLI binary")
@@ -51,17 +53,23 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 	// Ensure clean state before starting.
 	teardownCluster(t, cliBin, manifestPath)
 	removeStaleContainers(t)
+	removeLocalDevState(t, projectRoot)
 
 	// Register cleanup to always tear down even on failure.
 	t.Cleanup(func() {
 		t.Log("cleanup: tearing down cluster")
 		teardownCluster(t, cliBin, manifestPath)
 		removeStaleContainers(t)
+		removeLocalDevState(t, projectRoot)
 	})
 
 	// helios up
 	t.Log("running helios up")
-	upCmd := exec.Command(cliBin, "up", manifestPath)
+	upCmd := exec.Command(cliBin, "up",
+		"-var", "host_dir="+projectRoot,
+		"-var", "cluster_manifest="+manifestPath,
+		bootstrapManifestPath,
+	)
 	upCmd.Dir = projectRoot
 	upOut, err := upCmd.CombinedOutput()
 	t.Logf("helios up output:\n%s", string(upOut))
@@ -118,6 +126,19 @@ func teardownCluster(t *testing.T, cliBin, manifestPath string) {
 	cmd := exec.Command(cliBin, "down", manifestPath)
 	cmd.Dir = filepath.Dir(manifestPath)
 	_ = cmd.Run()
+}
+
+func removeLocalDevState(t *testing.T, projectRoot string) {
+	t.Helper()
+	for _, dir := range []string{
+		filepath.Join(projectRoot, ".helios"),
+		filepath.Join(projectRoot, "bin", "helios", ".helios"),
+		filepath.Join(projectRoot, "test", "integration", ".helios"),
+	} {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Logf("cleanup: remove state dir %s: %v", dir, err)
+		}
+	}
 }
 
 func removeStaleContainers(t *testing.T) {
@@ -266,8 +287,8 @@ func validateConsulServices(t *testing.T) {
 	t.Logf("consul services: %v", mapKeys(services))
 
 	// At minimum, the leader should have registered itself.
-	if _, ok := services["helios-leader-1"]; !ok {
-		t.Error("helios-leader-1 not registered in consul catalog")
+	if _, ok := services["helios"]; !ok {
+		t.Error("helios leader not registered in consul catalog")
 	}
 }
 
@@ -294,7 +315,7 @@ func validateBootstrapLeaderAlive(t *testing.T) {
 	}
 	defer cli.Close()
 
-	resp, err := cli.ContainerInspect(ctx, "helios-leader-1", apiClient.ContainerInspectOptions{})
+	resp, err := cli.ContainerInspect(ctx, "helios-1", apiClient.ContainerInspectOptions{})
 	if err != nil {
 		t.Fatalf("inspect bootstrap leader: %v", err)
 	}
@@ -329,7 +350,7 @@ func validateStateExists(t *testing.T, projectRoot string) {
 
 	// State might be in consul KV (migrated during bootstrap).
 	client := &http.Client{Timeout: 5 * time.Second}
-	req, _ := http.NewRequest("GET", "http://localhost:8500/v1/kv/helios/state/local-dev", nil)
+	req, _ := http.NewRequest("GET", "http://localhost:8500/v1/kv/helios/clusters/local-dev/state", nil)
 	req.Header.Set("X-Consul-Token", "00000000-0000-0000-0000-000000000001")
 	resp, err := client.Do(req)
 	if err != nil {
