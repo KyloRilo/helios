@@ -574,28 +574,31 @@ func (cs *CoreService) persistLeaderConfigHandoffSequential(desired *model.Desir
 	configErr := configStore.SaveLeaderConfigSnapshot(snapshot)
 	if configErr != nil {
 		// A store can persist a write and still return an error. If the new
-		// config is durable, restore the old pair; if that fails, advance
-		// desired state so a restart never sees old desired/new config.
+		// config is durable, restore the old pair; only roll desired forward
+		// when the old config is not durable again.
 		current, loadErr := configStore.LoadLeaderConfigSnapshot(desired.ClusterName)
 		if loadErr != nil || current == nil || current.Revision != desired.Revision {
 			return fmt.Errorf("persisting leader config snapshot: %w", configErr)
 		}
-		restoreErr := restoreLeaderConfig(configStore, desired.ClusterName, oldConfig)
-		if restoreErr == nil {
-			return fmt.Errorf("persisting leader config snapshot: %w", configErr)
+		restored, restoreErr := restoreLeaderConfigAfterFailedHandoff(configStore, desired.ClusterName, oldConfig)
+		if restored {
+			return errors.Join(
+				fmt.Errorf("persisting leader config snapshot: %w", configErr),
+				restoreErr,
+			)
 		}
 		rollForwardErr := desiredStore.SaveDesiredState(desired)
 		if rollForwardErr == nil {
 			cs.setLeaderConfigForDesired(desired)
 			return errors.Join(
 				fmt.Errorf("persisting leader config snapshot: %w", configErr),
-				fmt.Errorf("restoring previous leader config snapshot: %w", restoreErr),
+				restoreErr,
 				fmt.Errorf("desired revision rolled forward to keep config and desired state consistent"),
 			)
 		}
 		return errors.Join(
 			fmt.Errorf("persisting leader config snapshot: %w", configErr),
-			fmt.Errorf("restoring previous leader config snapshot: %w", restoreErr),
+			restoreErr,
 			fmt.Errorf("rolling desired revision forward: %w", rollForwardErr),
 		)
 	}
@@ -611,25 +614,28 @@ func (cs *CoreService) persistLeaderConfigHandoffSequential(desired *model.Desir
 
 		// Desired state did not advance. Restore the old config so the
 		// durable pair remains old/old instead of old desired/new config.
-		restoreErr := restoreLeaderConfig(configStore, desired.ClusterName, oldConfig)
-		if restoreErr == nil {
-			return fmt.Errorf("persisting desired state: %w", err)
+		restored, restoreErr := restoreLeaderConfigAfterFailedHandoff(configStore, desired.ClusterName, oldConfig)
+		if restored {
+			return errors.Join(
+				fmt.Errorf("persisting desired state: %w", err),
+				restoreErr,
+			)
 		}
 
-		// Restore failed. Roll desired forward to the config revision
-		// already written so a restart still sees a matching pair.
+		// The old config is not durable. Roll desired forward to the
+		// already-written config revision so a restart sees a matching pair.
 		rollForwardErr := desiredStore.SaveDesiredState(desired)
 		if rollForwardErr == nil {
 			cs.setLeaderConfigForDesired(desired)
 			return errors.Join(
 				fmt.Errorf("persisting desired state: %w", err),
-				fmt.Errorf("restoring previous leader config snapshot: %w", restoreErr),
+				restoreErr,
 				fmt.Errorf("desired revision rolled forward to keep config and desired state consistent"),
 			)
 		}
 		return errors.Join(
 			fmt.Errorf("persisting desired state: %w", err),
-			fmt.Errorf("restoring previous leader config snapshot: %w", restoreErr),
+			restoreErr,
 			fmt.Errorf("rolling desired revision forward: %w", rollForwardErr),
 		)
 	}
@@ -679,6 +685,26 @@ func restoreLeaderConfig(store model.LeaderConfigStore, clusterName string, prev
 		return nil
 	}
 	return fmt.Errorf("restoring previous leader config snapshot: previous snapshot is unavailable")
+}
+
+// restoreLeaderConfigAfterFailedHandoff restores the old config and verifies
+// the durable result. A store may persist a restore and still return an error,
+// so only an observed old snapshot confirms the restore succeeded.
+func restoreLeaderConfigAfterFailedHandoff(store model.LeaderConfigStore, clusterName string, previous *model.LeaderConfigSnapshot) (bool, error) {
+	restoreErr := restoreLeaderConfig(store, clusterName, previous)
+	current, loadErr := store.LoadLeaderConfigSnapshot(clusterName)
+	if loadErr == nil && current != nil {
+		if previous == nil || current.Revision == previous.Revision {
+			return true, restoreErr
+		}
+		if previous != nil && current.Revision != previous.Revision {
+			return false, restoreErr
+		}
+	}
+	if loadErr == nil && current == nil && previous == nil {
+		return true, restoreErr
+	}
+	return false, errors.Join(restoreErr, fmt.Errorf("verifying restored leader config snapshot: %w", loadErr))
 }
 
 // persistLeaderConfigSnapshot keeps the effective config artifact on the same
