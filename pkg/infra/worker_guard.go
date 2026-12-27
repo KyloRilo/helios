@@ -104,6 +104,7 @@ type WorkerHealthResult struct {
 type TaskRequest struct {
 	TaskID                string `json:"task_id"`
 	OperationID           string `json:"operation_id"`
+	ClusterName           string `json:"cluster_name,omitempty"`
 	ResourceName          string `json:"resource_name"`
 	Action                string `json:"action"`
 	FencingToken          uint64 `json:"fencing_token"`
@@ -124,6 +125,7 @@ type TaskRequest struct {
 type TaskResult struct {
 	TaskID                string `json:"task_id"`
 	OperationID           string `json:"operation_id"`
+	ClusterName           string `json:"cluster_name,omitempty"`
 	ResourceName          string `json:"resource_name"`
 	Action                string `json:"action"`
 	FencingToken          uint64 `json:"fencing_token"`
@@ -331,10 +333,14 @@ func establishmentFingerprint(req WorkerEstablishRequest) string {
 }
 
 func taskFingerprint(req TaskRequest) string {
+	clusterName := req.ClusterName
+	if clusterName == "" {
+		clusterName = req.WorkerID
+	}
 	msg := WorkerAuthMessage{
 		ProtocolVersion:       WorkerProtocolVersion,
 		MessageKind:           "task",
-		ClusterName:           req.WorkerID,
+		ClusterName:           clusterName,
 		CoordinatorID:         req.CoordinatorID,
 		CoordinatorInstance:   req.CoordinatorInstance,
 		WorkerID:              req.WorkerID,
@@ -355,10 +361,14 @@ func taskFingerprint(req TaskRequest) string {
 }
 
 func resultFingerprint(result TaskResult) string {
+	clusterName := result.ClusterName
+	if clusterName == "" {
+		clusterName = result.WorkerID
+	}
 	msg := WorkerAuthMessage{
 		ProtocolVersion:       WorkerProtocolVersion,
 		MessageKind:           "result",
-		ClusterName:           result.WorkerID,
+		ClusterName:           clusterName,
 		CoordinatorID:         result.CoordinatorID,
 		CoordinatorInstance:   result.CoordinatorInstance,
 		WorkerID:              result.WorkerID,
@@ -454,11 +464,6 @@ func (g *WorkerGuard) Establish(req WorkerEstablishRequest) (*WorkerEstablishRes
 				return nil, ErrUnknownCoordinator
 			}
 			if fingerprint == g.establishmentFP && req.EstablishmentSequence == g.establishmentSeq {
-				clone := cloneEstablishResponse(g.establishmentResp)
-				g.record("establish", "", "replayed")
-				return clone, nil
-			}
-			if requestedWorkerInstance == "" && req.EstablishmentSequence == g.establishmentSeq {
 				clone := cloneEstablishResponse(g.establishmentResp)
 				g.record("establish", "", "replayed")
 				return clone, nil
@@ -588,6 +593,9 @@ func (g *WorkerGuard) validateTaskLocked(req TaskRequest) error {
 	if !identityValid(id) || !g.identityLocked(id) {
 		return ErrUnknownCoordinator
 	}
+	if req.ClusterName != "" && req.ClusterName != g.clusterName {
+		return ErrUnknownCoordinator
+	}
 	if req.DispatchID == "" || req.TaskID == "" || req.OperationID == "" || req.ResourceName == "" ||
 		req.Action == "" || req.PayloadSHA256 == "" || req.KeyID == "" || req.Proof == "" ||
 		req.EstablishmentSequence == 0 || req.HeartbeatSequence == 0 {
@@ -596,6 +604,11 @@ func (g *WorkerGuard) validateTaskLocked(req TaskRequest) error {
 	if req.EstablishmentSequence != g.establishmentSeq || req.HeartbeatSequence > g.heartbeatSeq {
 		return ErrStaleToken
 	}
+	proofCluster := id.ClusterName
+	if req.ClusterName == "" {
+		proofCluster = g.clusterName
+	}
+	id.ClusterName = proofCluster
 	return g.verify("task", id, req.KeyID, req.Proof, req.FencingToken,
 		req.EstablishmentSequence, req.HeartbeatSequence, req.DispatchID, req.TaskID,
 		req.OperationID, req.ResourceName, req.Action, req.PayloadSHA256, "")
@@ -649,6 +662,9 @@ func (g *WorkerGuard) validateResultLocked(result *TaskResult) error {
 	if !identityValid(id) || !g.identityLocked(id) {
 		return ErrUnknownCoordinator
 	}
+	if result.ClusterName != "" && result.ClusterName != g.clusterName {
+		return ErrUnknownCoordinator
+	}
 	if result.DispatchID == "" || result.TaskID == "" || result.OperationID == "" ||
 		result.ResourceName == "" || result.Action == "" || result.ResultID == "" ||
 		result.PayloadSHA256 == "" || result.EstablishmentSequence == 0 || result.HeartbeatSequence == 0 {
@@ -656,6 +672,9 @@ func (g *WorkerGuard) validateResultLocked(result *TaskResult) error {
 	}
 	if result.EstablishmentSequence != g.establishmentSeq || result.HeartbeatSequence > g.heartbeatSeq {
 		return ErrStaleToken
+	}
+	if result.ClusterName == "" {
+		id.ClusterName = g.clusterName
 	}
 	return g.verify("result", id, result.KeyID, result.Proof, result.FencingToken,
 		result.EstablishmentSequence, result.HeartbeatSequence, result.DispatchID,
@@ -748,8 +767,20 @@ func (g *WorkerGuard) CompleteTask(result *TaskResult) (*TaskResult, WorkerResul
 			g.record("result", "invalid_identity", "rejected")
 			return nil, WorkerResultRejected, ErrUnknownCoordinator
 		}
+		if result.ClusterName != "" && result.ClusterName != g.clusterName {
+			g.record("result", "invalid_identity", "rejected")
+			return nil, WorkerResultRejected, ErrUnknownCoordinator
+		}
+		if result.EstablishmentSequence != g.establishmentSeq || result.HeartbeatSequence > g.heartbeatSeq {
+			g.record("result", "stale_generation", "rejected")
+			return nil, WorkerResultRejected, ErrStaleToken
+		}
+		proofCluster := result.ClusterName
+		if proofCluster == "" {
+			proofCluster = g.clusterName
+		}
 		if err := g.verify("result", WorkerFenceIdentity{
-			ClusterName:         g.clusterName,
+			ClusterName:         proofCluster,
 			CoordinatorID:       result.CoordinatorID,
 			CoordinatorInstance: result.CoordinatorInstance,
 			WorkerID:            result.WorkerID,
@@ -762,7 +793,8 @@ func (g *WorkerGuard) CompleteTask(result *TaskResult) (*TaskResult, WorkerResul
 		}
 		task := g.tasks[result.DispatchID]
 		if task == nil || task.req.TaskID != result.TaskID || task.req.OperationID != result.OperationID ||
-			task.req.ResourceName != result.ResourceName || task.req.Action != result.Action {
+			task.req.ResourceName != result.ResourceName || task.req.Action != result.Action ||
+			task.req.PayloadSHA256 != result.PayloadSHA256 {
 			g.record("result", "task_conflict", "rejected")
 			return nil, WorkerResultRejected, ErrTaskConflict
 		}
