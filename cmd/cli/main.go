@@ -774,6 +774,37 @@ func renderOpsDetail(w io.Writer, detail *pb.GetOperationResponse) error {
 		}
 	}
 
+	if len(op.WorkerObservations) > 0 {
+		fmt.Fprintf(w, "\nWorker Observations (%d):\n", len(op.WorkerObservations))
+		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "  RESULT\tOPERATION\tRESOURCE\tACTION\tOUTCOME\tGENERATION\tPROVIDER ID\tERROR")
+		for _, observation := range op.WorkerObservations {
+			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+				cliRedact(observation.ResultId),
+				cliRedact(observation.OperationId),
+				cliRedact(observation.ResourceName),
+				cliRedact(observation.Action),
+				cliRedact(observation.Outcome),
+				observation.Generation,
+				truncateRedacted(observation.ProviderId, 12),
+				truncateRedacted(observation.Error, 40),
+			)
+			for _, checkpoint := range observation.Checkpoints {
+				fmt.Fprintf(tw, "  checkpoint %s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+					cliRedact(checkpoint.BatchId),
+					cliRedact(checkpoint.OperationId),
+					cliRedact(checkpoint.ResourceName),
+					cliRedact(checkpoint.Action),
+					cliRedact(checkpoint.Outcome),
+					checkpoint.Generation,
+					truncateRedacted(checkpoint.ProviderId, 12),
+					truncateRedacted(checkpoint.Error, 40),
+				)
+			}
+		}
+		tw.Flush()
+	}
+
 	if len(op.Tasks) > 0 {
 		fmt.Fprintf(w, "\nTasks (%d):\n", len(op.Tasks))
 		tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)

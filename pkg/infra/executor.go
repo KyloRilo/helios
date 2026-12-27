@@ -98,13 +98,16 @@ type PlanExecutor struct {
 }
 
 type operationContext struct {
-	id              string
-	opType          model.OpType
-	revision        string
-	lease           *OperationLease
-	coordinator     OperationCoordinator
-	fencingRejected atomic.Bool
-	redactor        *secret.Redactor
+	id                  string
+	opType              model.OpType
+	revision            string
+	lease               *OperationLease
+	coordinator         OperationCoordinator
+	coordinatorID       string
+	coordinatorInstance string
+	workerID            string
+	fencingRejected     atomic.Bool
+	redactor            *secret.Redactor
 
 	persistResult func(ActionResult) error
 	persistMu     sync.Mutex
@@ -712,7 +715,11 @@ func (e *PlanExecutor) executeCreate(
 	withStateLock(clusterState, func() {
 		rs := resourceByName(clusterState, action.ResourceName)
 		if e.transition(rs, model.ResStatusActive, &ar) {
-			e.recordSuccess(rs, action, opCtx, node)
+			if err := e.recordSuccessFenced(rs, action, opCtx, node); err != nil {
+				ar.Error = err.Error()
+				ar.FencingError = true
+				return
+			}
 			ar.Success = true
 		}
 	})
@@ -759,7 +766,11 @@ func (e *PlanExecutor) executeUpdate(
 	withStateLock(clusterState, func() {
 		rs := resourceByName(clusterState, action.ResourceName)
 		if e.transition(rs, model.ResStatusActive, &ar) {
-			e.recordSuccess(rs, action, opCtx, node)
+			if err := e.recordSuccessFenced(rs, action, opCtx, node); err != nil {
+				ar.Error = err.Error()
+				ar.FencingError = true
+				return
+			}
 			ar.Success = true
 		}
 	})
@@ -833,7 +844,11 @@ func (e *PlanExecutor) executeReplace(
 	withStateLock(clusterState, func() {
 		rs := resourceByName(clusterState, action.ResourceName)
 		if e.transition(rs, model.ResStatusActive, &ar) {
-			e.recordSuccess(rs, action, opCtx, node)
+			if err := e.recordSuccessFenced(rs, action, opCtx, node); err != nil {
+				ar.Error = err.Error()
+				ar.FencingError = true
+				return
+			}
 			ar.Success = true
 		}
 	})
@@ -873,7 +888,11 @@ func (e *PlanExecutor) executeDelete(
 			return
 		}
 		if ok {
-			e.recordSuccess(rs, action, opCtx, node)
+			if err := e.recordSuccessFenced(rs, action, opCtx, node); err != nil {
+				ar.Error = err.Error()
+				ar.FencingError = true
+				return
+			}
 			ar.Success = true
 		}
 	})
@@ -938,21 +957,50 @@ func (e *PlanExecutor) removeForUpdate(ctx context.Context, node *compute.Node, 
 }
 
 func (e *PlanExecutor) recordSuccess(rs *model.ResourceState, action InfraAction, opCtx *operationContext, node *compute.Node) {
+	_ = e.recordSuccessFenced(rs, action, opCtx, node)
+}
+
+func (e *PlanExecutor) recordSuccessFenced(rs *model.ResourceState, action InfraAction, opCtx *operationContext, node *compute.Node) error {
 	if rs == nil {
-		return
+		return nil
 	}
+	if opCtx != nil && opCtx.lease != nil && opCtx.lease.FencingToken == 0 {
+		return &model.FencingError{OperationID: opCtx.id, Generation: 0}
+	}
+	candidate := *rs
 	if action.DesiredRev != "" {
-		rs.DesiredRev = action.DesiredRev
+		candidate.DesiredRev = action.DesiredRev
 	}
 	if node != nil && len(node.Outputs) > 0 {
-		rs.Outputs = make(map[string]string, len(node.Outputs))
+		candidate.Outputs = make(map[string]string, len(node.Outputs))
 		for key, value := range node.Outputs {
-			rs.Outputs[key] = value
+			candidate.Outputs[key] = value
 		}
 	}
 	if opCtx != nil && opCtx.id != "" {
-		rs.RecordOperation(opCtx.id, opCtx.opType, opCtx.revision)
+		if opCtx.coordinatorID == "" && opCtx.coordinatorInstance == "" {
+			candidate.RecordOperation(opCtx.id, opCtx.opType, opCtx.revision)
+			*rs = candidate
+			return nil
+		}
+		ref := model.OperationRef{
+			OperationID:         opCtx.id,
+			Type:                opCtx.opType,
+			Revision:            opCtx.revision,
+			CoordinatorID:       opCtx.coordinatorID,
+			CoordinatorInstance: opCtx.coordinatorInstance,
+		}
+		if opCtx.lease != nil {
+			ref.FencingToken = opCtx.lease.FencingToken
+		}
+		if err := candidate.ValidateOperationFenced(ref); err != nil {
+			opCtx.fencingRejected.Store(true)
+			return err
+		}
+		candidate.ApplyOperationFenced(ref)
 	}
+	*rs = candidate
+	return nil
 }
 
 func ensureResourceForAction(state *model.ClusterResourceState, action InfraAction, revision string) {

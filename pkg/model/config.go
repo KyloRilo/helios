@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"time"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/eval"
@@ -240,6 +241,7 @@ type LeaderConfig struct {
 	Host         string            `hcl:"host"`
 	Port         int               `hcl:"port"`
 	NodeID       string            `hcl:"node_id,optional"`
+	WorkerID     string            `hcl:"worker_id,optional"`
 	RaftDir      string            `hcl:"raft_dir,optional"`
 	RaftBind     string            `hcl:"raft_bind,optional"`
 	Bootstrap    bool              `hcl:"bootstrap,optional"`
@@ -285,11 +287,40 @@ func (cfg LeaderConfig) DesiredStateRetentionPolicy() (DesiredStateRetentionPoli
 
 type WorkerConfig struct {
 	HConfig
-	Name        string `hcl:"name"`
-	ClusterName string `hcl:"cluster_name,optional"`
-	Host        string `hcl:"host,optional"`
-	Port        int    `hcl:"port,optional"`
-	ProjectDir  string `hcl:"project_dir,optional"`
+	Name                  string   `hcl:"name"`
+	ClusterName           string   `hcl:"cluster_name,optional"`
+	Host                  string   `hcl:"host,optional"`
+	Port                  int      `hcl:"port,optional"`
+	ProjectDir            string   `hcl:"project_dir,optional"`
+	AllowedCoordinatorIDs []string `hcl:"allowed_coordinators,optional"`
+	HeartbeatInterval     string   `hcl:"heartbeat_interval,optional"`
+	HeartbeatTimeout      string   `hcl:"heartbeat_timeout,optional"`
+}
+
+// WorkerTiming validates the optional coordinator-loss timing configuration.
+// Zero values use the production defaults (10s interval, 30s timeout).
+func (cfg WorkerConfig) WorkerTiming() (interval, timeout time.Duration, err error) {
+	interval = 10 * time.Second
+	timeout = 30 * time.Second
+	if cfg.HeartbeatInterval != "" {
+		interval, err = time.ParseDuration(cfg.HeartbeatInterval)
+		if err != nil {
+			return 0, 0, fmt.Errorf("worker heartbeat_interval: %w", err)
+		}
+	}
+	if cfg.HeartbeatTimeout != "" {
+		timeout, err = time.ParseDuration(cfg.HeartbeatTimeout)
+		if err != nil {
+			return 0, 0, fmt.Errorf("worker heartbeat_timeout: %w", err)
+		}
+	}
+	if interval <= 0 {
+		return 0, 0, fmt.Errorf("worker heartbeat_interval must be positive")
+	}
+	if timeout <= interval {
+		return 0, 0, fmt.Errorf("worker heartbeat_timeout must exceed heartbeat_interval")
+	}
+	return interval, timeout, nil
 }
 
 func ParseManifest(confStr string, overrides ...map[string]cty.Value) (*HManifest, error) {

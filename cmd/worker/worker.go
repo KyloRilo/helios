@@ -24,8 +24,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to read config: %v", err)
 	}
+	interval, timeout, err := conf.WorkerTiming()
+	if err != nil {
+		log.Fatalf("invalid worker timing: %v", err)
+	}
 
-	w, err := worker.NewWorker(ctx, worker.WorkerArgs{Conf: conf})
+	w, err := worker.NewWorker(ctx, worker.WorkerArgs{
+		Conf:                  conf,
+		AllowedCoordinatorIDs: conf.AllowedCoordinatorIDs,
+		HeartbeatInterval:     interval,
+		HeartbeatTimeout:      timeout,
+		EnableLossMonitor:     true,
+	})
 	if err != nil {
 		log.Fatalf("failed to create worker: %v", err)
 	}
@@ -57,7 +67,9 @@ func main() {
 	}
 	defer clusterCtrl.Shutdown()
 
+	w.SetInstanceID(clusterCtrl.InstanceID())
 	clusterCtrl.Start()
+	w.StartLossMonitor(interval)
 	log.Printf("Worker %s started (cluster=%s)", conf.Name, clusterName)
 
 	<-ctx.Done()

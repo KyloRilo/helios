@@ -133,5 +133,6 @@ func newLeaderService(ctx context.Context, conf *model.LeaderConfig, raftCfg *he
 		},
 		RaftCfg:   raftCfg,
 		Retention: retention,
+		WorkerID:  os.Getenv("HELIOS_WORKER_ID"),
 	})
 }

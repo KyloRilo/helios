@@ -82,10 +82,26 @@ func ValidTransitionsFrom(status ResourceStatus) []ResourceStatus {
 
 // OperationRef is a lightweight reference to an operation that last touched a resource.
 type OperationRef struct {
-	OperationID string    `json:"operation_id"`
-	Type        OpType    `json:"type"`
-	Revision    string    `json:"revision,omitempty"`
-	Timestamp   time.Time `json:"timestamp"`
+	OperationID         string    `json:"operation_id"`
+	Type                OpType    `json:"type"`
+	Revision            string    `json:"revision,omitempty"`
+	FencingToken        uint64    `json:"fencing_token,omitempty"`
+	CoordinatorID       string    `json:"coordinator_id,omitempty"`
+	CoordinatorInstance string    `json:"coordinator_instance,omitempty"`
+	Timestamp           time.Time `json:"timestamp"`
+}
+
+// FencingError identifies a stale executor/resource write rejected by an exact
+// generation and coordinator-instance check.
+type FencingError struct {
+	ClusterName  string
+	OperationID  string
+	Generation   uint64
+	CurrentOwner string
+}
+
+func (e *FencingError) Error() string {
+	return fmt.Sprintf("fencing rejected for operation %s in cluster %s at generation %d", e.OperationID, e.ClusterName, e.Generation)
 }
 
 // ResourceState is the unified state of a single infrastructure resource,
@@ -229,7 +245,8 @@ func (rs ResourceState) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// RecordOperation records a reference to the last operation that touched this resource.
+// RecordOperation records a reference to the last operation that touched this
+// resource through the legacy non-fenced path.
 func (rs *ResourceState) RecordOperation(opID string, opType OpType, revision string) {
 	rs.LastOperation = &OperationRef{
 		OperationID: opID,
@@ -237,6 +254,69 @@ func (rs *ResourceState) RecordOperation(opID string, opType OpType, revision st
 		Revision:    revision,
 		Timestamp:   time.Now().UTC(),
 	}
+	rs.UpdatedAt = time.Now().UTC()
+}
+
+// RecordOperationFenced records operation provenance only when it is not stale.
+// A zero token is rejected; legacy snapshots remain readable because loading
+// does not call this method. A newer generation may replace older metadata;
+// equal generations require the exact same operation ID and are idempotent.
+func (rs *ResourceState) RecordOperationFenced(ref OperationRef) error {
+	if err := rs.ValidateOperationFenced(ref); err != nil {
+		return err
+	}
+	rs.ApplyOperationFenced(ref)
+	return nil
+}
+
+func (rs *ResourceState) ValidateOperationFenced(ref OperationRef) error {
+	if ref.FencingToken == 0 {
+		return &FencingError{OperationID: ref.OperationID, Generation: 0}
+	}
+	current := rs.LastOperation
+	if current == nil {
+		return nil
+	}
+	if current.FencingToken > ref.FencingToken {
+		return &FencingError{
+			OperationID:  ref.OperationID,
+			Generation:   ref.FencingToken,
+			CurrentOwner: current.OperationID,
+		}
+	}
+	if current.FencingToken < ref.FencingToken {
+		return nil
+	}
+	if current.OperationID != ref.OperationID {
+		return &FencingError{
+			OperationID:  ref.OperationID,
+			Generation:   ref.FencingToken,
+			CurrentOwner: current.OperationID,
+		}
+	}
+	if current.CoordinatorID != "" && current.CoordinatorID != ref.CoordinatorID {
+		return &FencingError{
+			OperationID:  ref.OperationID,
+			Generation:   ref.FencingToken,
+			CurrentOwner: current.OperationID,
+		}
+	}
+	if current.CoordinatorInstance != "" && current.CoordinatorInstance != ref.CoordinatorInstance {
+		return &FencingError{
+			OperationID:  ref.OperationID,
+			Generation:   ref.FencingToken,
+			CurrentOwner: current.OperationID,
+		}
+	}
+	return nil
+}
+
+func (rs *ResourceState) ApplyOperationFenced(ref OperationRef) {
+	clone := ref
+	if clone.Timestamp.IsZero() {
+		clone.Timestamp = time.Now().UTC()
+	}
+	rs.LastOperation = &clone
 	rs.UpdatedAt = time.Now().UTC()
 }
 

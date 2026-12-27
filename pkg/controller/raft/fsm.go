@@ -19,18 +19,21 @@ const fsmSchemaVersion = 1
 type CmdType string
 
 const (
-	CmdCreateOperation   CmdType = "create_operation"
-	CmdSubmitOperation   CmdType = "submit_operation"
-	CmdAcquireOperation  CmdType = "acquire_operation"
-	CmdStartOperation    CmdType = "start_operation"
-	CmdUpdateOperation   CmdType = "update_operation"
-	CmdUpdateTask        CmdType = "update_task"
-	CmdCompleteOperation CmdType = "complete_operation"
-	CmdSetActiveOp       CmdType = "set_active_op"
-	CmdClearActiveOp     CmdType = "clear_active_op"
-	CmdRecoverOperation  CmdType = "recover_operation"
-	CmdEstablishRecovery CmdType = "establish_recovery_generation"
-	CmdRecordRecovery    CmdType = "record_recovery"
+	CmdCreateOperation         CmdType = "create_operation"
+	CmdSubmitOperation         CmdType = "submit_operation"
+	CmdAcquireOperation        CmdType = "acquire_operation"
+	CmdStartOperation          CmdType = "start_operation"
+	CmdUpdateOperation         CmdType = "update_operation"
+	CmdUpdateTask              CmdType = "update_task"
+	CmdCompleteOperation       CmdType = "complete_operation"
+	CmdSetActiveOp             CmdType = "set_active_op"
+	CmdClearActiveOp           CmdType = "clear_active_op"
+	CmdRecoverOperation        CmdType = "recover_operation"
+	CmdEstablishRecovery       CmdType = "establish_recovery_generation"
+	CmdRecordRecovery          CmdType = "record_recovery"
+	CmdDispatchWorkerTask      CmdType = "dispatch_worker_task"
+	CmdApplyWorkerTaskResult   CmdType = "apply_worker_task_result"
+	CmdRecordWorkerObservation CmdType = "record_worker_observation"
 )
 
 // Command is the envelope written to the Raft log.
@@ -244,6 +247,12 @@ func (f *OperationFSM) Apply(rlog *raft.Log) interface{} {
 		return f.applyEstablishRecovery(cmd.Payload)
 	case CmdRecordRecovery:
 		return f.applyRecordRecovery(cmd.Payload)
+	case CmdDispatchWorkerTask:
+		return f.applyDispatchWorkerTask(cmd.Payload)
+	case CmdApplyWorkerTaskResult:
+		return f.applyWorkerTaskResult(cmd.Payload)
+	case CmdRecordWorkerObservation:
+		return f.applyRecordWorkerObservation(cmd.Payload)
 	default:
 		return fmt.Errorf("unknown command type: %s", cmd.Type)
 	}

@@ -77,6 +77,46 @@ func TestRunOpsListPrintsDurableHistory(t *testing.T) {
 	}
 }
 
+func TestRunOpsDetailPrintsWorkerObservations(t *testing.T) {
+	client := &opsRequestClient{
+		get: &pb.GetOperationResponse{Operation: &pb.OperationDetail{
+			Id:           "abcdef1234567890",
+			ClusterName:  "prod",
+			Type:         "apply",
+			Status:       "interrupted",
+			Revision:     "sha256:abcdef",
+			CreatedAt:    "2026-12-23T10:00:00Z",
+			FencingToken: "7",
+			WorkerObservations: []*pb.WorkerResultObservationDetail{
+				{
+					ObservationId: "obs-a",
+					ResultId:      "result-a",
+					OperationId:   "abcdef1234567890",
+					ResourceName:  "api",
+					Action:        "create",
+					Outcome:       "unknown",
+					Generation:    7,
+					ProviderId:    "provider-a",
+					Error:         "coordinator lost",
+					ObservedAt:    "2026-12-23T10:00:03Z",
+				},
+			},
+		}},
+	}
+
+	output, err := captureStdout(t, func() error {
+		return runOpsDetail(client, "prod", "abcdef1234567890")
+	})
+	if err != nil {
+		t.Fatalf("runOpsDetail: %v", err)
+	}
+	for _, want := range []string{"Worker Observations (1)", "result-a", "api", "create", "unknown", "7", "provider-a", "coordinator lost"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
+	}
+}
+
 func TestRunOpsDetailPrintsTaskProgress(t *testing.T) {
 	client := &opsRequestClient{
 		get: &pb.GetOperationResponse{Operation: &pb.OperationDetail{
