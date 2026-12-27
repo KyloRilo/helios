@@ -414,16 +414,15 @@ func (g *WorkerGuard) Establish(req WorkerEstablishRequest) (*WorkerEstablishRes
 		return nil, ErrUnknownCoordinator
 	}
 	requestedWorkerInstance := req.WorkerInstance
-	bootstrapInstance := g.state == workerStateUnestablished && requestedWorkerInstance == ""
-	if !bootstrapInstance && requestedWorkerInstance != g.workerInstance {
+	if requestedWorkerInstance != "" && requestedWorkerInstance != g.workerInstance {
 		g.record("establish", "invalid_identity", "rejected")
 		return nil, ErrUnknownCoordinator
 	}
-	// The initial establishment request may carry an empty worker instance so
-	// the worker can return its process identity in the authenticated response.
-	// Later requests must carry the exact established instance.
+	// Establishment may omit worker instance so the coordinator can learn the
+	// process-scoped value from the authenticated response. All later messages
+	// carry the exact instance.
 	proofIdentity := req.WorkerFenceIdentity
-	if bootstrapInstance {
+	if requestedWorkerInstance == "" {
 		proofIdentity.WorkerInstance = ""
 	}
 	if err := g.verify("establish", proofIdentity, req.KeyID, req.Proof, req.Generation,
@@ -439,9 +438,11 @@ func (g *WorkerGuard) Establish(req WorkerEstablishRequest) (*WorkerEstablishRes
 		EstablishmentSequence: req.EstablishmentSequence,
 		HeartbeatSequence:     req.HeartbeatSequence,
 	})
-	if !bootstrapInstance {
-		req.WorkerInstance = g.workerInstance
+	if g.workerInstance == "" {
+		g.record("establish", "invalid_identity", "rejected")
+		return nil, ErrUnknownCoordinator
 	}
+	req.WorkerInstance = g.workerInstance
 	if g.state == workerStateEstablished || g.state == workerStateLost {
 		switch {
 		case req.Generation < g.currentToken:
@@ -457,7 +458,7 @@ func (g *WorkerGuard) Establish(req WorkerEstablishRequest) (*WorkerEstablishRes
 				g.record("establish", "", "replayed")
 				return clone, nil
 			}
-			if bootstrapInstance && requestedWorkerInstance == "" && req.EstablishmentSequence == g.establishmentSeq {
+			if requestedWorkerInstance == "" && req.EstablishmentSequence == g.establishmentSeq {
 				clone := cloneEstablishResponse(g.establishmentResp)
 				g.record("establish", "", "replayed")
 				return clone, nil
