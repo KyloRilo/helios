@@ -269,6 +269,7 @@ func (w *WorkerService) handleFencedBuild(req *pb.WorkerBuildImageRequest) *pb.W
 	taskReq := &infra.TaskRequest{
 		TaskID:                req.Fence.TaskId,
 		OperationID:           req.Fence.OperationId,
+		ClusterName:           id.ClusterName,
 		ResourceName:          req.Fence.ResourceName,
 		Action:                req.Fence.Action,
 		FencingToken:          req.Fence.Generation,
@@ -314,6 +315,7 @@ func (w *WorkerService) handleFencedBuild(req *pb.WorkerBuildImageRequest) *pb.W
 	result := &infra.TaskResult{
 		TaskID:                taskReq.TaskID,
 		OperationID:           taskReq.OperationID,
+		ClusterName:           taskReq.ClusterName,
 		ResourceName:          taskReq.ResourceName,
 		Action:                taskReq.Action,
 		FencingToken:          taskReq.FencingToken,
@@ -429,7 +431,7 @@ func (w *WorkerService) signResult(id infra.WorkerFenceIdentity, result *infra.T
 	msg := infra.WorkerAuthMessage{
 		ProtocolVersion:       infra.WorkerProtocolVersion,
 		MessageKind:           "result",
-		ClusterName:           id.ClusterName,
+		ClusterName:           result.ClusterName,
 		CoordinatorID:         id.CoordinatorID,
 		CoordinatorInstance:   id.CoordinatorInstance,
 		WorkerID:              id.WorkerID,
