@@ -277,8 +277,14 @@ func (d *WorkerDispatcher) recordCheckpointBatches(ctx context.Context, checkpoi
 		byBatch[checkpoint.BatchId] = append(byBatch[checkpoint.BatchId], checkpoint)
 	}
 	for batchID, items := range byBatch {
+		fullyObserved := true
 		for _, item := range items {
 			if item == nil || item.OperationId == "" || item.ResultId == "" {
+				// A canceled or unknown checkpoint has no result ID until a
+				// late result arrives. It cannot be written as a durable
+				// observation yet, so the batch must remain pending rather
+				// than being acknowledged and deleted by the worker.
+				fullyObserved = false
 				continue
 			}
 			observation := infra.WorkerResultObservation{
@@ -307,6 +313,9 @@ func (d *WorkerDispatcher) recordCheckpointBatches(ctx context.Context, checkpoi
 				return err
 			}
 			d.observer.RecordWorkerEvent("observation", "", "recorded")
+		}
+		if !fullyObserved {
+			continue
 		}
 		if err := d.ackCheckpointBatch(ctx, batchID); err != nil {
 			return err
