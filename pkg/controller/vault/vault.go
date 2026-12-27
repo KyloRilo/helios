@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 
 	"github.com/KyloRilo/helios/pkg/secret"
@@ -17,12 +18,25 @@ type VaultController struct {
 	redactor *secret.Redactor
 }
 
-func NewVaultController(addr, token string) (*VaultController, error) {
+type VaultControllerOption func(*vaultapi.Config)
+
+func WithHTTPClient(client *http.Client) VaultControllerOption {
+	return func(cfg *vaultapi.Config) {
+		if client != nil {
+			cfg.HttpClient = client
+		}
+	}
+}
+
+func NewVaultController(addr, token string, opts ...VaultControllerOption) (*VaultController, error) {
 	cfg := vaultapi.DefaultConfig()
 	if addr != "" {
 		cfg.Address = addr
 	} else if envAddr := os.Getenv("VAULT_ADDR"); envAddr != "" {
 		cfg.Address = envAddr
+	}
+	for _, opt := range opts {
+		opt(cfg)
 	}
 
 	client, err := vaultapi.NewClient(cfg)

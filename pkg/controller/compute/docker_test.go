@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/KyloRilo/helios/internal/testutil/httpfake"
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	sdkclient "github.com/docker/go-sdk/client"
 	apiClient "github.com/moby/moby/client"
@@ -390,12 +390,9 @@ func buildImageHTTPError(t *testing.T, handler http.Handler, buildArgs map[strin
 		t.Fatal(err)
 	}
 
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-
 	client, err := apiClient.New(
-		apiClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
-		apiClient.WithHTTPClient(server.Client()),
+		apiClient.WithHost("tcp://docker.test"),
+		apiClient.WithHTTPClient(httpfake.Client(handler)),
 		apiClient.WithVersion("1.51"),
 	)
 	if err != nil {
@@ -779,12 +776,9 @@ func TestParsePortsRejectsInvalidSpec(t *testing.T) {
 
 func newInspectTestDockerCtrl(t *testing.T, handler http.Handler) DockerCtrl {
 	t.Helper()
-	server := httptest.NewServer(handler)
-	t.Cleanup(server.Close)
-
 	api, err := apiClient.New(
-		apiClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
-		apiClient.WithHTTPClient(server.Client()),
+		apiClient.WithHost("tcp://docker.test"),
+		apiClient.WithHTTPClient(httpfake.Client(handler)),
 		apiClient.WithVersion("1.51"),
 	)
 	if err != nil {
@@ -959,31 +953,28 @@ func TestCreateNodeComposesVolumeRestartAndResourceHostConfig(t *testing.T) {
 	}
 
 	var got createRequest
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
-			_, _ = io.WriteString(w, `{"Id":"sha256:helios-local","RepoTags":["helios:local"]}`)
-		case strings.Contains(r.URL.Path, "/images/create"):
-			_, _ = io.WriteString(w, "{}")
-		case strings.Contains(r.URL.Path, "/networks/"):
-			_, _ = io.WriteString(w, `{"Name":"bridge","Id":"bridge-id"}`)
-		case strings.Contains(r.URL.Path, "/containers/create"):
-			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
-				t.Errorf("decode create request: %v", err)
-			}
-			_, _ = io.WriteString(w, `{"Id":"0123456789abcdef","Warnings":[]}`)
-		default:
-			t.Errorf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, `{"message":"not found"}`)
-		}
-	}))
-	t.Cleanup(server.Close)
-
 	api, err := apiClient.New(
-		apiClient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")),
-		apiClient.WithHTTPClient(server.Client()),
+		apiClient.WithHost("tcp://docker.test"),
+		apiClient.WithHTTPClient(httpfake.Client(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json"):
+				_, _ = io.WriteString(w, `{"Id":"sha256:helios-local","RepoTags":["helios:local"],"Architecture":"amd64","Os":"linux"}`)
+			case strings.Contains(r.URL.Path, "/images/create"):
+				_, _ = io.WriteString(w, "{}")
+			case strings.Contains(r.URL.Path, "/networks/"):
+				_, _ = io.WriteString(w, `{"Name":"bridge","Id":"bridge-id"}`)
+			case strings.Contains(r.URL.Path, "/containers/create"):
+				if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+					t.Errorf("decode create request: %v", err)
+				}
+				_, _ = io.WriteString(w, `{"Id":"0123456789abcdef","Warnings":[]}`)
+			default:
+				t.Errorf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, `{"message":"not found"}`)
+			}
+		}))),
 		apiClient.WithVersion("1.51"),
 	)
 	if err != nil {

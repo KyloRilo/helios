@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/KyloRilo/helios/internal/testutil/httpfake"
 	"github.com/KyloRilo/helios/pkg/controller/vault"
 	"github.com/KyloRilo/helios/pkg/infra"
 	"github.com/KyloRilo/helios/pkg/model"
@@ -40,10 +40,11 @@ func TestSecretRedaction_LeaderInstallsVaultResolver(t *testing.T) {
 			},
 		})
 	})
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	vc, err := vault.NewVaultController(server.URL, leaderVaultTokenSentinel)
+	vc, err := vault.NewVaultController(
+		"http://vault.test",
+		leaderVaultTokenSentinel,
+		vault.WithHTTPClient(httpfake.Client(mux)),
+	)
 	if err != nil {
 		t.Fatalf("new vault controller: %v", err)
 	}

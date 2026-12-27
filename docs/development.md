@@ -78,12 +78,15 @@ go test ./pkg/... ./cmd/...
 
 Ordinary tests must not open host TCP listeners. They exercise telemetry through
 `TelemetryConfig.Listen`, including injected bind failures and the production
-`:2222` default, without calling `net.Listen` or `http.ListenAndServe`. The
+`:2222` default, without calling `net.Listen`, `http.ListenAndServe`, or
+`httptest.NewServer`/`httptest.NewTLSServer`/`httptest.NewUnstartedServer`. The
 repo-scoped audit in `pkg/service/leader/ordinary_test_listener_audit_test.go`
-rejects direct listener calls outside `test/integration`, with narrow allowlist
+rejects those listener calls outside `test/integration`, with narrow allowlist
 entries for the production telemetry listener and the integration-only Consul
-fault proxy. Container-scoped tests that need real networking stay under
-`test/integration` and run through the Docker-enabled targets.
+fault proxy. HTTP-backed tests route clients through the in-memory
+`internal/testutil/httpfake` transport instead of `httptest.Server`. Container-scoped
+tests that need real networking stay under `test/integration` and run through
+the Docker-enabled targets.
 
 ## Composition-root failure tests
 
