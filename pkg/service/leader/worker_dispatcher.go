@@ -175,6 +175,7 @@ func (d *WorkerDispatcher) Establish(ctx context.Context) (*pb.CoordinatorEstabl
 	}
 	d.mu.Unlock()
 
+	workerInstance := d.config.WorkerInstance
 	msg := infra.WorkerAuthMessage{
 		ProtocolVersion:       infra.WorkerProtocolVersion,
 		MessageKind:           "establish",
@@ -182,7 +183,7 @@ func (d *WorkerDispatcher) Establish(ctx context.Context) (*pb.CoordinatorEstabl
 		CoordinatorID:         d.config.CoordinatorID,
 		CoordinatorInstance:   d.config.CoordinatorInstance,
 		WorkerID:              d.config.WorkerID,
-		WorkerInstance:        d.config.WorkerInstance,
+		WorkerInstance:        workerInstance,
 		KeyID:                 d.config.Keyring.Current.ID(),
 		Generation:            d.config.Generation,
 		EstablishmentSequence: d.config.EstablishmentSequence,

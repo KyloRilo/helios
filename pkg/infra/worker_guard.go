@@ -381,7 +381,10 @@ func resultFingerprint(result TaskResult) string {
 
 func validateEstablishShape(req WorkerEstablishRequest) error {
 	if !identityValid(req.WorkerFenceIdentity) {
-		return ErrUnknownCoordinator
+		if !(req.WorkerInstance == "" && req.ClusterName != "" && req.CoordinatorID != "" &&
+			req.CoordinatorInstance != "" && req.WorkerID != "") {
+			return ErrUnknownCoordinator
+		}
 	}
 	if req.KeyID == "" || req.Proof == "" {
 		return ErrUnknownWorkerKey
@@ -410,22 +413,35 @@ func (g *WorkerGuard) Establish(req WorkerEstablishRequest) (*WorkerEstablishRes
 		g.record("establish", "invalid_identity", "rejected")
 		return nil, ErrUnknownCoordinator
 	}
-	if g.state == workerStateUnestablished && req.WorkerInstance == "" {
-		// The coordinator learns the process-scoped worker instance from the
-		// authenticated establishment response. Only the initial request may
-		// omit it; every subsequent message must carry the exact instance.
-		req.WorkerInstance = g.workerInstance
-	} else if req.WorkerInstance != g.workerInstance {
+	requestedWorkerInstance := req.WorkerInstance
+	bootstrapInstance := g.state == workerStateUnestablished && requestedWorkerInstance == ""
+	if !bootstrapInstance && requestedWorkerInstance != g.workerInstance {
 		g.record("establish", "invalid_identity", "rejected")
 		return nil, ErrUnknownCoordinator
 	}
-	if err := g.verify("establish", req.WorkerFenceIdentity, req.KeyID, req.Proof, req.Generation,
+	// The initial establishment request may carry an empty worker instance so
+	// the worker can return its process identity in the authenticated response.
+	// Later requests must carry the exact established instance.
+	proofIdentity := req.WorkerFenceIdentity
+	if bootstrapInstance {
+		proofIdentity.WorkerInstance = ""
+	}
+	if err := g.verify("establish", proofIdentity, req.KeyID, req.Proof, req.Generation,
 		req.EstablishmentSequence, req.HeartbeatSequence, "", "", "", "", "", "", ""); err != nil {
 		g.record("establish", "invalid_proof", "rejected")
 		return nil, err
 	}
-
-	fingerprint := establishmentFingerprint(req)
+	fingerprint := establishmentFingerprint(WorkerEstablishRequest{
+		WorkerFenceIdentity:   proofIdentity,
+		KeyID:                 req.KeyID,
+		Proof:                 req.Proof,
+		Generation:            req.Generation,
+		EstablishmentSequence: req.EstablishmentSequence,
+		HeartbeatSequence:     req.HeartbeatSequence,
+	})
+	if !bootstrapInstance {
+		req.WorkerInstance = g.workerInstance
+	}
 	if g.state == workerStateEstablished || g.state == workerStateLost {
 		switch {
 		case req.Generation < g.currentToken:
@@ -437,6 +453,11 @@ func (g *WorkerGuard) Establish(req WorkerEstablishRequest) (*WorkerEstablishRes
 				return nil, ErrUnknownCoordinator
 			}
 			if fingerprint == g.establishmentFP && req.EstablishmentSequence == g.establishmentSeq {
+				clone := cloneEstablishResponse(g.establishmentResp)
+				g.record("establish", "", "replayed")
+				return clone, nil
+			}
+			if bootstrapInstance && requestedWorkerInstance == "" && req.EstablishmentSequence == g.establishmentSeq {
 				clone := cloneEstablishResponse(g.establishmentResp)
 				g.record("establish", "", "replayed")
 				return clone, nil
