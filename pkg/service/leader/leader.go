@@ -92,11 +92,20 @@ type LeaderService struct {
 	workerKeyring    infra.WorkerKeyring
 	workerNodeID     string
 	workerInstance   string
-	workerStop       chan struct{}
-	workerDone       chan struct{}
-	recoveryRunner   func(context.Context) error
-	recoveryOnce     sync.Once
-	recoveryErr      error
+
+	workerMu              sync.Mutex
+	workerCoordMu         sync.Mutex
+	workerStop            chan struct{}
+	workerDone            chan struct{}
+	workerLifecycleStop   chan struct{}
+	workerLifecycleDone   chan struct{}
+	workerLeaderCheck     func() bool
+	workerGenerationFn    func() uint64
+	workerLeadershipPoll  time.Duration
+	workerGenerationPoll  time.Duration
+	recoveryRunner        func(context.Context) error
+	recoveryOnce          sync.Once
+	recoveryErr           error
 }
 
 func (l *LeaderService) IsLeader() bool {
@@ -1690,36 +1699,168 @@ func (l *LeaderService) workerResultCoordinator() infra.WorkerResultCoordinator 
 
 func (l *LeaderService) workerNow() time.Time { return time.Now().UTC() }
 
+func (l *LeaderService) isLeader() bool {
+	if l.workerLeaderCheck != nil {
+		return l.workerLeaderCheck()
+	}
+	return l.IsLeader()
+}
+
+func (l *LeaderService) currentWorkerGeneration() uint64 {
+	if l.workerGenerationFn != nil {
+		return l.workerGenerationFn()
+	}
+	return l.workerGeneration()
+}
+
+func (l *LeaderService) leadershipPollInterval() time.Duration {
+	if l.workerLeadershipPoll > 0 {
+		return l.workerLeadershipPoll
+	}
+	return time.Second
+}
+
+func (l *LeaderService) generationPollInterval() time.Duration {
+	if l.workerGenerationPoll > 0 {
+		return l.workerGenerationPoll
+	}
+	if l.workerDispatcher != nil {
+		return l.workerDispatcher.Config().HeartbeatInterval
+	}
+	return defaultWorkerHeartbeatInterval
+}
+
+// startWorkerCoordination reconciles worker coordination against leadership.
+// It is safe to call at startup and again whenever leadership may have changed
+// (including from a follower's periodic reconciliation). A follower stops any
+// prior coordination and waits; promotion starts it.
 func (l *LeaderService) startWorkerCoordination() {
-	l.initWorkerDispatcher()
-	if l.workerDispatcher == nil || !l.IsLeader() {
+	l.startWorkerLifecycleMonitor()
+	l.reconcileWorkerCoordination()
+}
+
+func (l *LeaderService) startWorkerLifecycleMonitor() {
+	l.workerMu.Lock()
+	if l.workerLifecycleStop != nil {
+		l.workerMu.Unlock()
 		return
 	}
-	l.stopWorkerCoordination()
 	stop := make(chan struct{})
 	done := make(chan struct{})
-	l.workerStop = stop
-	l.workerDone = done
+	l.workerLifecycleStop = stop
+	l.workerLifecycleDone = done
+	l.workerMu.Unlock()
+
 	go func() {
 		defer close(done)
-		generation := l.workerGeneration()
-		establishment := uint64(1)
-		heartbeat := uint64(1)
+		ticker := time.NewTicker(l.leadershipPollInterval())
+		defer ticker.Stop()
 		for {
-			if !l.IsLeader() {
-				return
-			}
-			if err := l.workerDispatcher.EstablishGeneration(context.Background(), generation, establishment, heartbeat); err == nil {
-				l.workerDispatcher.StartHeartbeat(context.Background(), l.IsLeader)
-				return
-			}
 			select {
-			case <-time.After(l.workerDispatcher.Config().HeartbeatInterval):
+			case <-ticker.C:
+				l.reconcileWorkerCoordination()
 			case <-stop:
 				return
 			}
 		}
 	}()
+}
+
+func (l *LeaderService) stopWorkerLifecycleMonitor() {
+	l.workerMu.Lock()
+	stop := l.workerLifecycleStop
+	done := l.workerLifecycleDone
+	l.workerLifecycleStop = nil
+	l.workerLifecycleDone = nil
+	l.workerMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (l *LeaderService) reconcileWorkerCoordination() {
+	if !l.isLeader() {
+		l.stopWorkerCoordination()
+		return
+	}
+	if l.workerDispatcher == nil {
+		return
+	}
+	l.workerCoordMu.Lock()
+	defer l.workerCoordMu.Unlock()
+	if !l.isLeader() {
+		l.stopWorkerCoordinationLocked()
+		return
+	}
+
+	l.workerMu.Lock()
+	alreadyRunning := l.workerStop != nil
+	l.workerMu.Unlock()
+	if alreadyRunning {
+		return
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	l.workerMu.Lock()
+	l.workerStop = stop
+	l.workerDone = done
+	l.workerMu.Unlock()
+	go l.runWorkerCoordination(stop, done, l.currentWorkerGeneration())
+}
+
+func (l *LeaderService) runWorkerCoordination(stop <-chan struct{}, done chan<- struct{}, initialGeneration uint64) {
+	defer close(done)
+	generation := initialGeneration
+	establishment := uint64(1)
+	heartbeat := uint64(1)
+	for {
+		if !l.isLeader() {
+			return
+		}
+		current := l.currentWorkerGeneration()
+		if current != 0 && current != generation {
+			generation = current
+			establishment++
+			heartbeat = 1
+		}
+		if generation == 0 {
+			generation = 1
+		}
+		if err := l.workerDispatcher.EstablishGeneration(context.Background(), generation, establishment, heartbeat); err == nil {
+			l.workerDispatcher.StartHeartbeat(context.Background(), l.isLeader)
+			if !l.waitForGenerationChange(stop, generation) {
+				return
+			}
+			continue
+		}
+		select {
+		case <-time.After(l.generationPollInterval()):
+		case <-stop:
+			return
+		}
+	}
+}
+
+func (l *LeaderService) waitForGenerationChange(stop <-chan struct{}, generation uint64) bool {
+	ticker := time.NewTicker(l.generationPollInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if !l.isLeader() {
+				return false
+			}
+			if current := l.currentWorkerGeneration(); current != 0 && current != generation {
+				return true
+			}
+		case <-stop:
+			return false
+		}
+	}
 }
 
 func (l *LeaderService) workerGeneration() uint64 {
@@ -1736,10 +1877,18 @@ func (l *LeaderService) workerGeneration() uint64 {
 }
 
 func (l *LeaderService) stopWorkerCoordination() {
+	l.workerCoordMu.Lock()
+	defer l.workerCoordMu.Unlock()
+	l.stopWorkerCoordinationLocked()
+}
+
+func (l *LeaderService) stopWorkerCoordinationLocked() {
+	l.workerMu.Lock()
 	stop := l.workerStop
 	done := l.workerDone
 	l.workerStop = nil
 	l.workerDone = nil
+	l.workerMu.Unlock()
 	if stop != nil {
 		close(stop)
 	}
