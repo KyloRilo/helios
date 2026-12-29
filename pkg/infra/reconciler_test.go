@@ -222,6 +222,12 @@ func TestReconciler_FailedExecutionRecoverable(t *testing.T) {
 	if result.Operation.Status != model.OpFailed {
 		t.Errorf("operation status: got %s", result.Operation.Status)
 	}
+	if strings.Contains(result.Error, "already exists") {
+		t.Errorf("newly executed operation must not be reported as an existing conflict: %q", result.Error)
+	}
+	if !strings.Contains(result.Error, "resources failed") {
+		t.Errorf("error = %q, want provider execution failure", result.Error)
+	}
 
 	// The operation should still be resumable
 	if !result.Operation.Status.IsRetryable() {

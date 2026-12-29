@@ -30,6 +30,11 @@ var expectedContainers = []string{
 	"helios-worker-2",
 }
 
+// cleanupContainers also includes the short-lived bootstrap container. It is
+// absent from expectedContainers because it exits after handoff instead of
+// remaining running like the steady-state workloads.
+var cleanupContainers = append([]string{"helios-bootstrap"}, expectedContainers...)
+
 func TestLocalDevClusterLifecycle(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test in short mode")
@@ -159,7 +164,7 @@ func removeStaleContainers(t *testing.T) {
 	for _, c := range containers.Items {
 		for _, name := range c.Names {
 			clean := strings.TrimPrefix(name, "/")
-			for _, expected := range expectedContainers {
+			for _, expected := range cleanupContainers {
 				if clean == expected {
 					t.Logf("cleanup: removing stale container %s", clean)
 					_, _ = cli.ContainerRemove(ctx, c.ID, apiClient.ContainerRemoveOptions{Force: true})
@@ -387,7 +392,7 @@ func validateContainersRemoved(t *testing.T) {
 	for _, c := range containers.Items {
 		for _, name := range c.Names {
 			clean := strings.TrimPrefix(name, "/")
-			for _, expected := range expectedContainers {
+			for _, expected := range cleanupContainers {
 				if clean == expected {
 					t.Errorf("container %s still exists after teardown (state=%s)", clean, string(c.State))
 				}
