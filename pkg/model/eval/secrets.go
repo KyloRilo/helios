@@ -1022,6 +1022,24 @@ func (r *EvalResult) ConfigContext() *hcl.EvalContext {
 // ConfigContextFor returns a model-decoding context scoped to one cluster.
 // The empty cluster name addresses top-level HCluster declarations.
 func (r *EvalResult) ConfigContextFor(cluster string) *hcl.EvalContext {
+	return r.contextForScope(cluster, true)
+}
+
+// ConfigContextAll returns the full merged namespace for compatibility. Model
+// decoding should use ConfigContextFor or ConfigContextAll per cluster.
+func (r *EvalResult) ConfigContextAll() *hcl.EvalContext {
+	if r == nil || r.Context == nil {
+		return nil
+	}
+	vars := make(map[string]cty.Value, len(r.Context.Variables))
+	for k, v := range r.Context.Variables {
+		vars[k] = v
+	}
+	vars["secret"] = buildSecretNamespace(r.instances, true)
+	return &hcl.EvalContext{Variables: vars, Functions: r.Context.Functions}
+}
+
+func (r *EvalResult) contextForScope(cluster string, stringsOnly bool) *hcl.EvalContext {
 	if r == nil || r.Context == nil {
 		return nil
 	}
@@ -1033,21 +1051,7 @@ func (r *EvalResult) ConfigContextFor(cluster string) *hcl.EvalContext {
 	if instances, ok := r.instances[cluster]; ok {
 		scoped[cluster] = instances
 	}
-	vars["secret"] = buildSecretNamespace(scoped, true)
-	return &hcl.EvalContext{Variables: vars, Functions: r.Context.Functions}
-}
-
-// ConfigContextAll returns the full merged namespace required when decoding
-// HManifest, whose cluster blocks are decoded together in one pass.
-func (r *EvalResult) ConfigContextAll() *hcl.EvalContext {
-	if r == nil || r.Context == nil {
-		return nil
-	}
-	vars := make(map[string]cty.Value, len(r.Context.Variables))
-	for k, v := range r.Context.Variables {
-		vars[k] = v
-	}
-	vars["secret"] = buildSecretNamespace(r.instances, true)
+	vars["secret"] = buildSecretNamespace(scoped, stringsOnly)
 	return &hcl.EvalContext{Variables: vars, Functions: r.Context.Functions}
 }
 
@@ -1069,17 +1073,24 @@ func (r *EvalResult) WarningsFor(scope string) []Warning {
 // values into equivalent strings for the existing string-map config schema.
 // It is called only after BindSecretReferences has validated sink provenance.
 func (r *EvalResult) PrepareConfigBody() {
+	r.PrepareBodyForScope(r.Remain, "")
+}
+
+// PrepareBodyForScope rewrites expressions that evaluated to capsule-bearing
+// values using only declarations from the given cluster scope.
+func (r *EvalResult) PrepareBodyForScope(body hcl.Body, scope string) {
 	if r == nil || r.Context == nil {
 		return
 	}
-	if body, ok := r.Remain.(*hclsyntax.Body); ok {
-		r.prepareBody(body)
+	if syntaxBody, ok := body.(*hclsyntax.Body); ok {
+		ctx := r.contextForScope(scope, false)
+		r.prepareBody(syntaxBody, ctx)
 	}
 }
 
-func (r *EvalResult) prepareBody(body *hclsyntax.Body) {
+func (r *EvalResult) prepareBody(body *hclsyntax.Body, ctx *hcl.EvalContext) {
 	for name, attr := range body.Attributes {
-		if value, ok := r.materialize(attr.Expr); ok {
+		if value, ok := r.materialize(attr.Expr, ctx); ok {
 			body.Attributes[name] = &hclsyntax.Attribute{
 				Name:        attr.Name,
 				Expr:        &hclsyntax.LiteralValueExpr{Val: value, SrcRange: attr.Expr.Range()},
@@ -1091,13 +1102,13 @@ func (r *EvalResult) prepareBody(body *hclsyntax.Body) {
 	}
 	for _, block := range body.Blocks {
 		if block.Body != nil {
-			r.prepareBody(block.Body)
+			r.prepareBody(block.Body, ctx)
 		}
 	}
 }
 
-func (r *EvalResult) materialize(expr hcl.Expression) (cty.Value, bool) {
-	value, diags := expr.Value(r.Context)
+func (r *EvalResult) materialize(expr hcl.Expression, ctx *hcl.EvalContext) (cty.Value, bool) {
+	value, diags := expr.Value(ctx)
 	if diags.HasErrors() || !value.IsKnown() || value.IsNull() || !containsCapsule(value) {
 		return cty.NilVal, false
 	}
@@ -1225,7 +1236,7 @@ func (r *EvalResult) bindBody(body *hclsyntax.Body, scope string) error {
 			for attrName, attr := range block.Body.Attributes {
 				switch attrName {
 				case "environment":
-					env, err := r.collectSinkRefs(attr.Expr, scope, "environment")
+					env, err := r.collectSinkRefs(attr.Expr, r.contextForScope(scope, false), scope, "environment")
 					if err != nil {
 						return fmt.Errorf("service %q: %w", name, err)
 					}
@@ -1241,7 +1252,7 @@ func (r *EvalResult) bindBody(body *hclsyntax.Body, scope string) error {
 				case "build":
 					for attrName, attr := range child.Body.Attributes {
 						if attrName == "args" {
-							args, err := r.collectSinkRefs(attr.Expr, scope, "build args")
+							args, err := r.collectSinkRefs(attr.Expr, r.contextForScope(scope, false), scope, "build args")
 							if err != nil {
 								return fmt.Errorf("service %q: %w", name, err)
 							}
@@ -1277,8 +1288,8 @@ func (r *EvalResult) bindBody(body *hclsyntax.Body, scope string) error {
 	return nil
 }
 
-func (r *EvalResult) collectSinkRefs(expr hcl.Expression, scope, kind string) (map[string]SecretRef, error) {
-	value, diags := expr.Value(r.Context)
+func (r *EvalResult) collectSinkRefs(expr hcl.Expression, ctx *hcl.EvalContext, scope, kind string) (map[string]SecretRef, error) {
+	value, diags := expr.Value(ctx)
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("evaluating %s: %s", kind, diags.Error())
 	}

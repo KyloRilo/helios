@@ -40,23 +40,62 @@ func decodeConfig(src []byte, filename string, target interface{}, overrides ...
 	if err := validateAndBindSecrets(result, target); err != nil {
 		return err
 	}
-	var ctx *hcl.EvalContext
-	switch target.(type) {
+
+	switch cfg := target.(type) {
 	case *HManifest:
-		ctx = result.ConfigContextAll()
+		return decodeManifest(result, cfg)
+	case *HCluster:
+		result.PrepareBodyForScope(result.Remain, "")
+		directDiags := gohcl.DecodeBody(result.Remain, result.ConfigContextFor(""), target)
+		if !directDiags.HasErrors() {
+			attachSecretMetadata(result, target)
+			return nil
+		}
+
+		manifest := &HManifest{}
+		if err := decodeManifest(result, manifest); err != nil {
+			return fmt.Errorf("%s", secret.RedactText(directDiags.Error()))
+		}
+		if len(manifest.Clusters) != 1 {
+			return fmt.Errorf("Config invalid... Multi-cluster is unsupported")
+		}
+		*cfg = manifest.Clusters[0]
+		return nil
 	default:
-		ctx = result.ConfigContextFor("")
+		ctx := result.ConfigContextFor("")
+		diags := gohcl.DecodeBody(result.Remain, ctx, target)
+		if diags.HasErrors() {
+			return fmt.Errorf("%s", secret.RedactText(diags.Error()))
+		}
+		return nil
 	}
-	diags := gohcl.DecodeBody(result.Remain, ctx, target)
+}
+
+func decodeManifest(result *eval.EvalResult, target *HManifest) error {
+	schema := &hcl.BodySchema{
+		Blocks: []hcl.BlockHeaderSchema{{Type: "cluster", LabelNames: []string{"name"}}},
+	}
+	content, diags := result.Remain.Content(schema)
 	if diags.HasErrors() {
 		return fmt.Errorf("%s", secret.RedactText(diags.Error()))
 	}
-	attachSecretMetadata(result, target)
+	target.Clusters = make([]HCluster, 0, len(content.Blocks))
+	for _, block := range content.Blocks {
+		name := ""
+		if len(block.Labels) > 0 {
+			name = block.Labels[0]
+		}
+		result.PrepareBodyForScope(block.Body, name)
+		cluster := HCluster{}
+		blockDiags := gohcl.DecodeBody(block.Body, result.ConfigContextFor(name), &cluster)
+		if blockDiags.HasErrors() {
+			return fmt.Errorf("%s", secret.RedactText(blockDiags.Error()))
+		}
+		cluster.Name = name
+		applyClusterSecretMetadata(&cluster, result, name)
+		target.Clusters = append(target.Clusters, cluster)
+	}
 	return nil
-}
-
-func configClusterScope(target interface{}) string {
-	return ""
 }
 
 func validateAndBindSecrets(result *eval.EvalResult, target interface{}) error {
@@ -71,7 +110,6 @@ func validateAndBindSecrets(result *eval.EvalResult, target interface{}) error {
 	if err := result.BindSecretReferences(result.Remain); err != nil {
 		return err
 	}
-	result.PrepareConfigBody()
 	return nil
 }
 
@@ -92,8 +130,12 @@ func applyClusterSecretMetadata(cluster *HCluster, result *eval.EvalResult, scop
 	cluster.Secrets = normalizeReferencesForDeclarations(declarations)
 	cluster.SecretWarnings = result.WarningsFor(scope)
 	cluster.SecretRefs = map[string]ServiceSecretRefs{}
-	for _, svc := range cluster.Services {
-		if refs := result.BindingsFor(scope, svc.Name); len(refs.Environment) > 0 || len(refs.BuildArgs) > 0 {
+	for i := range cluster.Services {
+		svc := &cluster.Services[i]
+		refs := result.BindingsFor(scope, svc.Name)
+		svc.SecretEnvRefs = refs.Environment
+		svc.SecretBuildArgRefs = refs.BuildArgs
+		if len(refs.Environment) > 0 || len(refs.BuildArgs) > 0 {
 			cluster.SecretRefs[svc.Name] = refs
 		}
 	}
@@ -200,6 +242,9 @@ type HService struct {
 	Networks     []string          `hcl:"networks,optional"`
 	Healthchecks []Healthcheck     `hcl:"healthcheck,block"`
 	Resources    *Resources        `hcl:"resources,block"`
+
+	SecretEnvRefs      map[string]SecretRef `json:"-"`
+	SecretBuildArgRefs map[string]SecretRef `json:"-"`
 }
 
 var validRestartPolicies = map[compute.RestartPolicy]bool{
@@ -231,11 +276,11 @@ func (svc HService) IsValid() (bool, error) {
 		return false, fmt.Errorf("Service %s has invalid healthchecks: %w", svc.Name, err)
 	}
 
-	if err := validateSensitiveConfig("environment", svc.Environment); err != nil {
+	if err := validateSensitiveConfigWithRefs("environment", svc.Environment, svc.SecretEnvRefs); err != nil {
 		return false, fmt.Errorf("Service %s %w", svc.Name, err)
 	}
 	if svc.Build != nil {
-		if err := validateSensitiveConfig("build args", svc.Build.Args); err != nil {
+		if err := validateSensitiveConfigWithRefs("build args", svc.Build.Args, svc.SecretBuildArgRefs); err != nil {
 			return false, fmt.Errorf("Service %s %w", svc.Name, err)
 		}
 	}
@@ -244,12 +289,19 @@ func (svc HService) IsValid() (bool, error) {
 }
 
 func validateSensitiveConfig(kind string, values map[string]string) error {
+	return validateSensitiveConfigWithRefs(kind, values, nil)
+}
+
+func validateSensitiveConfigWithRefs(kind string, values map[string]string, refs map[string]SecretRef) error {
 	keys := make([]string, 0, len(values))
 	for key := range values {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
+		if _, ok := refs[key]; ok {
+			continue
+		}
 		value := values[key]
 		if value == "" || !secret.IsSensitiveKey(key) {
 			continue
