@@ -168,14 +168,10 @@ func (l *LeaderService) requireReady() error {
 // the leader serves planning or mutating requests. Status reads stay available
 // while hydration is blocked and report not-ready until it completes.
 func (l *LeaderService) Hydrate(ctx context.Context) error {
-	clusterName := "helios"
-	if l.conf != nil && l.conf.ClusterName != "" {
-		clusterName = l.conf.ClusterName
-	}
 	if l.core == nil {
 		return fmt.Errorf("leader core is not initialized")
 	}
-	if err := l.core.Hydrate(ctx, clusterName); err != nil {
+	if err := l.core.Hydrate(ctx, l.stateCluster()); err != nil {
 		return err
 	}
 	l.core.RegisterActiveNodes()
@@ -207,11 +203,22 @@ func (l *LeaderService) SpinUp() {
 }
 
 func (l *LeaderService) clusterName() string {
-	if conf := l.core.GetConfig(); conf != nil {
-		return conf.Name
+	if l.core != nil {
+		if conf := l.core.GetConfig(); conf != nil {
+			return conf.Name
+		}
 	}
-	if l.conf != nil && l.conf.ClusterName != "" {
-		return l.conf.ClusterName
+	return l.stateCluster()
+}
+
+func (l *LeaderService) stateCluster() string {
+	if l.conf != nil {
+		if l.conf.StateCluster != "" {
+			return l.conf.StateCluster
+		}
+		if l.conf.ClusterName != "" {
+			return l.conf.ClusterName
+		}
 	}
 	return "helios"
 }

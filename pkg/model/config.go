@@ -237,6 +237,7 @@ type LeaderConfig struct {
 	HConfig
 	Name         string            `hcl:"name"`
 	ClusterName  string            `hcl:"cluster_name,optional"`
+	StateCluster string            `hcl:"state_cluster,optional"`
 	Host         string            `hcl:"host"`
 	Port         int               `hcl:"port"`
 	NodeID       string            `hcl:"node_id,optional"`

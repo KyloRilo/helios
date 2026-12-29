@@ -28,8 +28,10 @@ locals {
 object "leader_cfg" {
   for_each = range(var.leader_count)
   body = <<-EOT
-  name      = "helios"
-  host      = "${local.leader_names[each.value]}"
+  name          = "helios"
+  cluster_name  = "helios"
+  state_cluster = "local-dev"
+  host          = "${local.leader_names[each.value]}"
   port      = 6331
   node_id   = "${each.value + 1}"
   raft_dir  = "/raft/${each.value + 1}"

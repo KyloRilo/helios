@@ -17,6 +17,8 @@ import (
 	apiClient "github.com/moby/moby/client"
 )
 
+const localDevConsulToken = "00000000-0000-0000-0000-000000000001"
+
 var expectedContainers = []string{
 	"vault",
 	"otel-collector",
@@ -54,6 +56,8 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 	if err := buildCmd.Run(); err != nil {
 		t.Fatalf("failed to build CLI: %v", err)
 	}
+
+	t.Setenv("CONSUL_HTTP_TOKEN", localDevConsulToken)
 
 	// Ensure clean state before starting.
 	teardownCluster(t, cliBin, manifestPath)
@@ -101,6 +105,7 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 	downOut, err := downCmd.CombinedOutput()
 	t.Logf("helios down output:\n%s", string(downOut))
 	if err != nil {
+		dumpDiagnostics(t)
 		t.Errorf("helios down failed: %v", err)
 	}
 

@@ -585,7 +585,11 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	if err != nil {
 		return fmt.Errorf("connecting to cluster leader for teardown: %w", err)
 	}
-	client, err := newDownClient(cc, cluster.Name)
+	leaderCluster, err := leaderClusterForDown(cc, cluster.Name)
+	if err != nil {
+		return err
+	}
+	client, err := newDownClient(cc, leaderCluster)
 	if err != nil {
 		return fmt.Errorf("connecting to cluster leader for teardown: %w", err)
 	}
@@ -649,7 +653,54 @@ var (
 	newDownClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
 		return initClusterClient(cc, clusterName)
 	}
+	leaderClusterForDown = func(cc *consul.ConsulController, clusterName string) (string, error) {
+		if cc == nil {
+			return clusterName, nil
+		}
+		services, err := cc.CatalogServices()
+		if err != nil {
+			return "", fmt.Errorf("discovering leader cluster: %w", err)
+		}
+		return resolveLeaderCluster(clusterName, services)
+	}
 )
+
+// resolveLeaderCluster maps the manifest cluster to the Proto.Actor cluster
+// where leader grains are actually registered. LeaderConfig.ClusterName is a
+// coordination name (default "helios") and need not equal the manifest's
+// cluster name. Prefer a same-named leader service, then a single registered
+// leader service, then the manifest name for compatibility.
+func resolveLeaderCluster(manifestCluster string, services map[string][]string) (string, error) {
+	hasLeader := func(tags []string) bool {
+		for _, tag := range tags {
+			if tag == "Leader" {
+				return true
+			}
+		}
+		return false
+	}
+
+	if tags, ok := services[manifestCluster]; ok && hasLeader(tags) {
+		return manifestCluster, nil
+	}
+
+	var candidates []string
+	for name, tags := range services {
+		if hasLeader(tags) {
+			candidates = append(candidates, name)
+		}
+	}
+	sort.Strings(candidates)
+
+	switch len(candidates) {
+	case 0:
+		return manifestCluster, nil
+	case 1:
+		return candidates[0], nil
+	default:
+		return "", fmt.Errorf("multiple leader clusters registered in consul (%s); cannot resolve leader for cluster %q", strings.Join(candidates, ", "), manifestCluster)
+	}
+}
 
 func leaderRequest(client requestClient, clusterName string, msg interface{}) (interface{}, error) {
 	return client.Request(clusterName, "Leader", msg, cluster.WithTimeout(10*time.Second))
