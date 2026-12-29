@@ -134,16 +134,17 @@ func normalizedSecrets(secrets []SecretDeclaration) []normalizedSecret {
 	for _, decl := range secrets {
 		fields := append([]string(nil), decl.Fields...)
 		sort.Strings(fields)
-		instanceIsIndex := false
-		if decl.Ref.Name == decl.Name {
-			instanceIsIndex = decl.Ref.InstanceIsIndex
+		name := decl.Name
+		if decl.Ref.Name != "" {
+			name = decl.Ref.Name
 		}
 		out = append(out, normalizedSecret{
 			Namespace:       decl.Namespace,
-			Name:            decl.Name,
+			Name:            name,
 			Instance:        decl.Instance,
-			InstanceIsIndex: instanceIsIndex,
+			InstanceIsIndex: decl.Ref.InstanceIsIndex,
 			Fields:          fields,
+			HasValue:        decl.HasValue,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
