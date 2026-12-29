@@ -712,15 +712,38 @@ func indexSensitiveValue(val cty.Value, index cty.Value) (cty.Value, error) {
 		if acc != 0 || n < 0 {
 			return cty.NilVal, fmt.Errorf("invalid index")
 		}
-		if val.Type().IsMapType() || val.Type().IsObjectType() {
+		switch {
+		case val.Type().IsMapType():
 			key := cty.StringVal(fmt.Sprintf("%d", n))
 			if val.HasIndex(key).True() {
 				return val.Index(key), nil
 			}
 			return cty.NilVal, fmt.Errorf("invalid index")
+		case val.Type().IsObjectType():
+			key := fmt.Sprintf("%d", n)
+			if val.Type().HasAttribute(key) {
+				return val.GetAttr(key), nil
+			}
+			return cty.NilVal, fmt.Errorf("invalid index")
 		}
 	}
-	if (val.Type().IsListType() || val.Type().IsTupleType() || val.Type().IsSetType()) && index.Type() != cty.Number {
+	if val.Type().IsObjectType() {
+		if index.Type() != cty.String {
+			return cty.NilVal, fmt.Errorf("invalid index")
+		}
+		key := index.AsString()
+		if val.Type().HasAttribute(key) {
+			return val.GetAttr(key), nil
+		}
+		return cty.NilVal, fmt.Errorf("invalid index")
+	}
+	if val.Type().IsMapType() {
+		if index.Type() != cty.String {
+			return cty.NilVal, fmt.Errorf("invalid index")
+		}
+		if val.HasIndex(index).True() {
+			return val.Index(index), nil
+		}
 		return cty.NilVal, fmt.Errorf("invalid index")
 	}
 	if !val.HasIndex(index).True() {

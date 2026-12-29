@@ -70,11 +70,14 @@ object_form  = { ref = "secret.db.password" }
 	}
 
 	var out struct {
-		Direct     cty.Value `hcl:"direct"`
-		StringForm string    `hcl:"string_form"`
-		VaultForm  string    `hcl:"vault_form"`
-		MarkerForm string    `hcl:"marker_form"`
-		ObjectForm map[string]string `hcl:"object_form"`
+		Direct     cty.Value          `hcl:"direct"`
+		StringForm string             `hcl:"string_form"`
+		VaultForm  string             `hcl:"vault_form"`
+		MarkerForm string             `hcl:"marker_form"`
+		ObjectForm map[string]string  `hcl:"object_form"`
+		Clusters   []struct {
+			Name string `hcl:"name,label"`
+		} `hcl:"cluster,block"`
 	}
 	if err := decodeSecretTestBody(t, ctx, body, &out); err != nil {
 		t.Fatalf("decode: %v", err)
@@ -301,7 +304,8 @@ cluster "prod" {
 			Name     string `hcl:"name,label"`
 			Services []struct {
 				Name        string               `hcl:"name,label"`
-				Environment map[string]cty.Value `hcl:"environment"`
+				Image       string               `hcl:"image,optional"`
+				Environment map[string]cty.Value `hcl:"environment,optional"`
 			} `hcl:"service,block"`
 		} `hcl:"cluster,block"`
 	}
