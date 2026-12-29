@@ -18,32 +18,85 @@ func readConfigFile(path string, target interface{}, overrides ...map[string]cty
 	if err != nil {
 		return fmt.Errorf("Failed to read config file: %s", err)
 	}
-
-	ctx, body, err := eval.BuildEvalContext(src, path, overrides...)
-	if err != nil {
-		return fmt.Errorf("Failed to build eval context: %s", err)
+	if err := decodeConfig(src, path, target, overrides...); err != nil {
+		return fmt.Errorf("Failed to parse config: %s", err)
 	}
-
-	diags := gohcl.DecodeBody(body, ctx, target)
-	if diags.HasErrors() {
-		return fmt.Errorf("Failed to parse config: %s", secret.RedactText(diags.Error()))
-	}
-
 	return nil
 }
 
 func parseConfig(conf string, target interface{}, overrides ...map[string]cty.Value) error {
-	ctx, body, err := eval.BuildEvalContext([]byte(conf), "config.hcl", overrides...)
-	if err != nil {
-		return fmt.Errorf("Unable to Parse Config => %s", err)
+	if err := decodeConfig([]byte(conf), "config.hcl", target, overrides...); err != nil {
+		return fmt.Errorf("Unable to Decode Body => %s", err)
 	}
-
-	diags := gohcl.DecodeBody(body, ctx, target)
-	if diags.HasErrors() {
-		return fmt.Errorf("Unable to Decode Body => %s", secret.RedactText(diags.Error()))
-	}
-
 	return nil
+}
+
+func decodeConfig(src []byte, filename string, target interface{}, overrides ...map[string]cty.Value) error {
+	result, err := eval.BuildEvalContextStructured(src, filename, overrides...)
+	if err != nil {
+		return err
+	}
+	if err := validateAndBindSecrets(result, target); err != nil {
+		return err
+	}
+	ctx := result.ConfigContextFor(configClusterScope(target))
+	diags := gohcl.DecodeBody(result.Remain, ctx, target)
+	if diags.HasErrors() {
+		return fmt.Errorf("%s", secret.RedactText(diags.Error()))
+	}
+	attachSecretMetadata(result, target)
+	return nil
+}
+
+func configClusterScope(target interface{}) string {
+	switch target.(type) {
+	case *HCluster:
+		return ""
+	default:
+		return ""
+	}
+}
+
+func validateAndBindSecrets(result *eval.EvalResult, target interface{}) error {
+	switch target.(type) {
+	case *HManifest, *HCluster:
+	default:
+		return nil
+	}
+	if err := result.ValidateSecretReferences(result.Remain); err != nil {
+		return err
+	}
+	if err := result.BindSecretReferences(result.Remain); err != nil {
+		return err
+	}
+	result.PrepareConfigBody()
+	return nil
+}
+
+func attachSecretMetadata(result *eval.EvalResult, target interface{}) {
+	switch cfg := target.(type) {
+	case *HCluster:
+		applyClusterSecretMetadata(cfg, result, "")
+	case *HManifest:
+		for i := range cfg.Clusters {
+			cluster := &cfg.Clusters[i]
+			applyClusterSecretMetadata(cluster, result, cluster.Name)
+		}
+	}
+}
+
+func applyClusterSecretMetadata(cluster *HCluster, result *eval.EvalResult, scope string) {
+	declarations := result.DeclarationsFor(scope)
+	cluster.Secrets = normalizeReferencesForDeclarations(declarations)
+	cluster.SecretRefs = map[string]ServiceSecretRefs{}
+	for _, svc := range cluster.Services {
+		if refs := result.BindingsFor(scope, svc.Name); len(refs.Environment) > 0 || len(refs.BuildArgs) > 0 {
+			cluster.SecretRefs[svc.Name] = refs
+		}
+	}
+	if err := validateInlineSecretOwnership(cluster.Name, cluster.Secrets, result.InlineReferences(scope)); err != nil {
+		cluster.SecretOwnershipError = err
+	}
 }
 
 type Config interface {
@@ -73,6 +126,13 @@ type HCluster struct {
 	HConfig
 	Name     string     `hcl:"name,label"`
 	Services []HService `hcl:"service,block"`
+
+	// Secrets, SecretRefs, and SecretOwnershipError are in-memory evaluator
+	// metadata only. They are intentionally excluded from persistence schemas
+	// until the persistence story defines the versioned format.
+	Secrets              []SecretDeclaration         `hcl:"-" json:"-"`
+	SecretRefs           map[string]ServiceSecretRefs `hcl:"-" json:"-"`
+	SecretOwnershipError error                       `hcl:"-" json:"-"`
 }
 
 func (cfg HCluster) IsValid() (bool, error) {
@@ -88,6 +148,13 @@ func (cfg HCluster) IsValid() (bool, error) {
 		if ok, err := svc.IsValid(); !ok {
 			return false, fmt.Errorf("Service %s is invalid => %s", svc.Name, err)
 		}
+	}
+
+	if cfg.SecretOwnershipError != nil {
+		return false, cfg.SecretOwnershipError
+	}
+	if err := validateSecretDeclarations(cfg.Name, cfg.Secrets, cfg.SecretRefs); err != nil {
+		return false, err
 	}
 
 	deps := make(map[string][]string, len(cfg.Services))
@@ -316,11 +383,9 @@ func ParseClusterConfig(confStr string, overrides ...map[string]cty.Value) (*HCl
 	if err != nil {
 		return nil, err
 	}
-
-	if ok, err := cluster.IsValid(); !ok {
-		return nil, fmt.Errorf("Cluster config is invalid => %s", err)
+	if err := validateCluster(cluster); err != nil {
+		return nil, err
 	}
-
 	return cluster, nil
 }
 
@@ -330,7 +395,17 @@ func ReadClusterConfigFile(path string, overrides ...map[string]cty.Value) (*HCl
 	if err != nil {
 		return nil, err
 	}
+	if err := validateCluster(cluster); err != nil {
+		return nil, err
+	}
 	return cluster, nil
+}
+
+func validateCluster(cluster *HCluster) error {
+	if ok, err := cluster.IsValid(); !ok {
+		return fmt.Errorf("Cluster config is invalid => %s", err)
+	}
+	return nil
 }
 
 func ParseLeaderConfig(confStr string, overrides ...map[string]cty.Value) (*LeaderConfig, error) {
