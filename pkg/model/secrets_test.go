@@ -456,23 +456,48 @@ cluster "prod" {
 }
 
 func TestSecretAmbiguousOwnershipNormalizesKVv2MountDataPrefix(t *testing.T) {
-	path := "secret/data/helios/default/" + ClusterID("prod") + "/apps/db"
-	_, err := ParseClusterConfig(`
+	clusterID := ClusterID("prod")
+	cases := []struct {
+		name      string
+		namespace string
+		path      string
+	}{
+		{
+			name:      "mount and data prefix",
+			namespace: "apps",
+			path:      "secret/data/helios/default/" + clusterID + "/apps/db",
+		},
+		{
+			name:      "mountless namespace data",
+			namespace: "data",
+			path:      "helios/default/" + clusterID + "/data/db",
+		},
+		{
+			name:      "namespace data behind mount and data prefix",
+			namespace: "data",
+			path:      "secret/data/helios/default/" + clusterID + "/data/db",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseClusterConfig(`
 cluster "prod" {
   secret "db" {
-    namespace = "apps"
+    namespace = "` + tc.namespace + `"
     fields    = ["password"]
   }
   service "api" {
     image = "x"
     environment = {
-      LEGACY = "vault:` + path + `#password"
+      LEGACY = "vault:` + tc.path + `#password"
     }
   }
 }
 `)
-	if err == nil || !strings.Contains(err.Error(), "ambiguous_secret_ownership") {
-		t.Fatalf("expected mount/data-prefixed ambiguous ownership, got %v", err)
+			if err == nil || !strings.Contains(err.Error(), "ambiguous_secret_ownership") {
+				t.Fatalf("expected ambiguous_secret_ownership, got %v", err)
+			}
+		})
 	}
 }
 
@@ -508,6 +533,76 @@ secret "orphan" {
 `
 	if _, err := ParseManifest(manifest); err == nil {
 		t.Fatal("manifest accepted secret declaration with no cluster")
+	}
+}
+
+func TestDynamicSecretEnvReferenceWithEachBinds(t *testing.T) {
+	cluster, err := ParseClusterConfig(`
+variable "names" {
+  default = ["api"]
+}
+cluster "prod" {
+  secret "db" {
+    fields = ["value"]
+  }
+  dynamic "service" {
+    for_each = var.names
+    labels   = [each.value]
+    content {
+      image = "nginx"
+      environment = {
+        NAME  = each.value
+        TOKEN = secret.db.value
+      }
+    }
+  }
+}
+`)
+	if err != nil {
+		t.Fatalf("dynamic env secret reference with each must bind: %v", err)
+	}
+	if len(cluster.Services) != 1 {
+		t.Fatalf("services = %#v", cluster.Services)
+	}
+	refs := cluster.Services[0].SecretEnvRefs
+	if got := refs["TOKEN"].CanonicalIdentity(); got != "default/db/default/value" {
+		t.Fatalf("dynamic structured ref = %q", got)
+	}
+}
+
+func TestDynamicSecretEnvReferenceWithEachIndexBinds(t *testing.T) {
+	cluster, err := ParseClusterConfig(`
+variable "tenants" {
+  default = { alpha = "a", beta = "b" }
+}
+cluster "prod" {
+  secret "tenant" {
+    for_each = var.tenants
+    fields    = ["token"]
+  }
+  dynamic "service" {
+    for_each = var.tenants
+    labels   = [each.key]
+    content {
+      image = "nginx"
+      environment = {
+        TOKEN = secret.tenant[each.key].token
+      }
+    }
+  }
+}
+`)
+	if err != nil {
+		t.Fatalf("dynamic each.key secret reference must bind: %v", err)
+	}
+	for _, service := range cluster.Services {
+		ref, ok := service.SecretEnvRefs["TOKEN"]
+		if !ok {
+			t.Fatalf("service %q lost structured reference", service.Name)
+		}
+		if ref.Name != "tenant" || ref.Instance != service.Name || ref.Field != "token" {
+			t.Fatalf("service %q ref = %#v", service.Name, ref)
+		}
 	}
 }
 

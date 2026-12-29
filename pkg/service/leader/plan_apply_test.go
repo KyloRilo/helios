@@ -360,6 +360,54 @@ func TestPlanAndApplyBindRevisionToSnapshot(t *testing.T) {
 	}
 }
 
+func TestNamedSecretDesiredSnapshotRoundTripSelfValidates(t *testing.T) {
+	cluster, err := model.ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "HELIOS304-DESIRED-SNAPSHOT-SENTINEL"
+}
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    value     = var.credentials
+  }
+  secret "unused" {
+    namespace = "other"
+    fields    = ["token", "extra"]
+  }
+  service "api" {
+    image = "example/api:1"
+    environment = {
+      DB_PASSWORD = secret.db.value
+    }
+  }
+}
+`)
+	if err != nil {
+		t.Fatalf("ParseClusterConfig: %v", err)
+	}
+
+	desired := model.NewDesiredState(*cluster)
+	data := marshalDesired(t, desired)
+	if strings.Contains(string(data), "HELIOS304-DESIRED-SNAPSHOT-SENTINEL") {
+		t.Fatal("desired state persisted sensitive value material")
+	}
+
+	restored, err := model.UnmarshalDesiredState(data)
+	if err != nil {
+		t.Fatalf("UnmarshalDesiredState: %v", err)
+	}
+	if err := validateDesiredSnapshot(restored); err != nil {
+		t.Fatalf("named-secret desired snapshot must self-validate: %v", err)
+	}
+	if restored.Revision != desired.Revision {
+		t.Fatalf("revision changed across round trip: got %q, want %q", restored.Revision, desired.Revision)
+	}
+	if got := restored.Resources[0].Service.SecretEnvRefs["DB_PASSWORD"].CanonicalIdentity(); got != "apps/db/default/value" {
+		t.Fatalf("structured reference did not survive round trip: %q", got)
+	}
+}
+
 func TestPlanAndApplyRejectMismatchedRevision(t *testing.T) {
 	l := newPlanTestLeader(t, genClusterConfig(), newRecordingProvider("docker"))
 	electTestLeader(t, l)

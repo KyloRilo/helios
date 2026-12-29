@@ -179,7 +179,7 @@ type SecretDeclaration struct {
 	ValueSupplied bool        `json:"value_supplied"`
 	Instance      string      `json:"instance,omitempty"`
 	Key           string      `json:"key,omitempty"`
-	Ref           SecretRef   `json:"-"`
+	Ref           SecretRef   `json:"ref"`
 	References    []SecretRef `json:"references,omitempty"`
 }
 
@@ -1553,12 +1553,23 @@ func (r *EvalResult) ValidateSecretReferences(body hcl.Body) error {
 	if !ok {
 		return nil
 	}
-	return r.validateReferenceBody(syntaxBody, "")
+	return r.validateReferenceBody(syntaxBody, "", false)
 }
 
-func (r *EvalResult) validateReferenceBody(body *hclsyntax.Body, scope string) error {
+// ValidateStaticSecretReferences validates references whose traversal can be
+// resolved without evaluating dynamic each.* expressions. Dynamic indices are
+// checked after expansion, once they have become literal keys.
+func (r *EvalResult) ValidateStaticSecretReferences(body hcl.Body) error {
+	syntaxBody, ok := body.(*hclsyntax.Body)
+	if !ok {
+		return nil
+	}
+	return r.validateReferenceBody(syntaxBody, "", true)
+}
+
+func (r *EvalResult) validateReferenceBody(body *hclsyntax.Body, scope string, skipDynamic bool) error {
 	for _, attr := range body.Attributes {
-		if err := r.validateReferenceExpression(attr.Expr, scope); err != nil {
+		if err := r.validateReferenceExpression(attr.Expr, scope, skipDynamic); err != nil {
 			return err
 		}
 	}
@@ -1567,14 +1578,14 @@ func (r *EvalResult) validateReferenceBody(body *hclsyntax.Body, scope string) e
 		if block.Type == "cluster" && len(block.Labels) > 0 {
 			nextScope = block.Labels[0]
 		}
-		if err := r.validateReferenceBody(block.Body, nextScope); err != nil {
+		if err := r.validateReferenceBody(block.Body, nextScope, skipDynamic); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope string) error {
+func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope string, skipDynamic bool) error {
 	for _, traversal := range expr.Variables() {
 		if traversal.RootName() == "cluster" {
 			for _, step := range traversal[1:] {
@@ -1584,6 +1595,9 @@ func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope stri
 			}
 		}
 		if traversal.RootName() != "secret" {
+			continue
+		}
+		if skipDynamic && (len(traversal) < 3 || traversalHasDynamicIndex(traversal)) {
 			continue
 		}
 		ref, err := referenceFromTraversal(traversal)
@@ -1602,6 +1616,19 @@ func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope stri
 		}
 	}
 	return nil
+}
+
+func traversalHasDynamicIndex(traversal hcl.Traversal) bool {
+	for _, step := range traversal {
+		index, ok := step.(hcl.TraverseIndex)
+		if !ok {
+			continue
+		}
+		if !index.Key.IsKnown() || index.Key.IsNull() {
+			return true
+		}
+	}
+	return false
 }
 
 type inlineVaultRef struct {

@@ -585,10 +585,7 @@ func validateDesiredSnapshot(desired *model.DesiredState) error {
 		}
 	}
 	if strings.HasPrefix(desired.Revision, "sha256:") {
-		canonical := model.NewDesiredState(model.HCluster{
-			Name:     desired.ClusterName,
-			Services: desired.ToHServices(),
-		})
+		canonical := model.NewDesiredState(desired.ToHCluster())
 		if canonical.Revision != desired.Revision {
 			return fmt.Errorf("desired state revision mismatch: contents hash to %q, not %q", canonical.Revision, desired.Revision)
 		}

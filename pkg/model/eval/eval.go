@@ -204,6 +204,13 @@ func BuildEvalContextStructured(src []byte, filename string, overrides ...map[st
 		return nil, err
 	}
 
+	validationResult := &EvalResult{instances: instances}
+	// Validate traversal identity before dynamic expansion can materialize
+	// mixed each/secret expressions into literals.
+	if err := validationResult.ValidateStaticSecretReferences(remainAfterObjects); err != nil {
+		return nil, err
+	}
+
 	if err := expandDynamicBlocks(remainAfterObjects, ctx); err != nil {
 		return nil, fmt.Errorf("expanding dynamic blocks: %s", err)
 	}
@@ -213,7 +220,6 @@ func BuildEvalContextStructured(src []byte, filename string, overrides ...map[st
 		ctx.Variables[nsName] = cty.ObjectVal(safeObject(ns))
 	}
 
-	validationResult := &EvalResult{instances: instances}
 	if err := validationResult.ValidateSecretReferences(remainAfterObjects); err != nil {
 		return nil, err
 	}

@@ -13,8 +13,9 @@ import (
 // reference. It is never parsed from ordinary strings.
 type SecretRef = eval.SecretRef
 
-// SecretDeclaration is in-memory declaration metadata. It is intentionally
-// not part of any persistence schema in HELIOS-304.
+// SecretDeclaration is declaration metadata without value material. Desired
+// state persists it so revision identity can be reconstructed; HCluster still
+// keeps it out of its own JSON surface.
 type SecretDeclaration = eval.SecretDeclaration
 
 // ServiceSecretRefs records structured references converted at allowed sinks.
@@ -106,13 +107,16 @@ func validateInlineSecretOwnership(clusterName string, declarations []SecretDecl
 	return nil
 }
 
-// canonicalInlineBackendPath strips the conventional KV-v2 mount prefix
-// (for example secret/data/) so a physical inline path can be compared to the
-// mount-independent named canonical path.
+// canonicalInlineBackendPath strips a KV-v2 mount/data prefix only when it
+// precedes the Helios canonical path. A data segment that is actually the
+// declared namespace (for example helios/default/<id>/data/db) is preserved.
 func canonicalInlineBackendPath(path string) string {
 	path = normalizeVaultPath(path)
-	if before, after, found := strings.Cut(path, "/data/"); found && before != "" && after != "" {
-		return after
+	const root = "helios/default/"
+	if idx := strings.LastIndex(path, root); idx > 0 {
+		if before := path[:idx]; strings.HasSuffix(before, "/data/") {
+			return path[idx:]
+		}
 	}
 	return path
 }

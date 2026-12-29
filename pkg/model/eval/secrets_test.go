@@ -817,6 +817,37 @@ cluster "prod" {
 	})
 }
 
+func TestDynamicSecretForwardReferenceWithEachRejected(t *testing.T) {
+	src := `
+variable "specs" {
+  default = { app = "example" }
+}
+cluster "prod" {
+  dynamic "service" {
+    for_each = var.specs
+    labels   = [each.key]
+    content {
+      image = "nginx"
+      environment = {
+        NAME = each.key
+        REF  = secret.later.value
+      }
+    }
+  }
+  secret "later" {
+    fields = ["value"]
+  }
+}
+`
+	_, _, _, err := buildSecretTestContext(t, src)
+	if err == nil {
+		t.Fatal("expected dynamic forward secret reference rejection")
+	}
+	if !strings.Contains(err.Error(), "forward secret reference") {
+		t.Fatalf("expected forward-reference error, got %v", err)
+	}
+}
+
 func TestSecretForwardReferenceRejected(t *testing.T) {
 	src := `
 variable "credentials" {

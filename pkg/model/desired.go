@@ -24,6 +24,7 @@ type DesiredState struct {
 	ClusterName   string                  `json:"cluster_name"`
 	Revision      string                  `json:"revision"`
 	Resources     []DesiredResource       `json:"resources"`
+	Secrets       []SecretDeclaration     `json:"secrets,omitempty"`
 	Outputs       map[string]PublicOutput `json:"outputs,omitempty"`
 	Expanded      bool                    `json:"expanded,omitempty"`
 }
@@ -151,6 +152,7 @@ func NewDesiredState(cluster HCluster) *DesiredState {
 		ClusterName:   cluster.Name,
 		Revision:      ConfigRevision(cluster),
 		Resources:     make([]DesiredResource, len(cluster.Services)),
+		Secrets:       cloneSecretDeclarations(cluster.Secrets),
 	}
 
 	for i, svc := range cluster.Services {
@@ -290,6 +292,19 @@ func (s *BuildSpec) Clone() *BuildSpec {
 	out.Args = cloneStringMap(s.Args)
 	out.SecretArgRefs = cloneSecretRefMap(s.SecretArgRefs)
 	return &out
+}
+
+func cloneSecretDeclarations(in []SecretDeclaration) []SecretDeclaration {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]SecretDeclaration, len(in))
+	for i, decl := range in {
+		out[i] = decl
+		out[i].Fields = append([]string(nil), decl.Fields...)
+		out[i].References = append([]SecretRef(nil), decl.References...)
+	}
+	return out
 }
 
 func cloneSecretRefMap(in map[string]SecretRef) map[string]SecretRef {
@@ -498,6 +513,31 @@ func (ds *DesiredState) DiffTargets() []graph.DiffTarget {
 		}
 	}
 	return targets
+}
+
+// ToHCluster reconstructs the service-level cluster identity, including the
+// declaration metadata and structured references that contribute to the
+// desired-state revision. It never restores sensitive value material.
+func (ds *DesiredState) ToHCluster() HCluster {
+	cluster := HCluster{
+		Name:     ds.ClusterName,
+		Services: ds.ToHServices(),
+		Secrets:  cloneSecretDeclarations(ds.Secrets),
+	}
+	refs := map[string]ServiceSecretRefs{}
+	for _, svc := range cluster.Services {
+		serviceRefs := ServiceSecretRefs{
+			Environment: cloneSecretRefMap(svc.SecretEnvRefs),
+			BuildArgs:   cloneSecretRefMap(svc.SecretBuildArgRefs),
+		}
+		if len(serviceRefs.Environment) > 0 || len(serviceRefs.BuildArgs) > 0 {
+			refs[svc.Name] = serviceRefs
+		}
+	}
+	if len(refs) > 0 {
+		cluster.SecretRefs = refs
+	}
+	return cluster
 }
 
 // ToHServices converts back to HService slice for consumption by
