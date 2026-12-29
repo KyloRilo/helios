@@ -36,10 +36,11 @@ func ValidateSecretField(field string) bool {
 // It has no string parser; only evaluator-produced capsule values can become a
 // SecretRef.
 type SecretRef struct {
-	Namespace string `json:"namespace"`
-	Name      string `json:"name"`
-	Instance  string `json:"instance,omitempty"`
-	Field     string `json:"field"`
+	Namespace       string `json:"namespace"`
+	Name            string `json:"name"`
+	Instance        string `json:"instance,omitempty"`
+	Field           string `json:"field"`
+	InstanceIsIndex bool   `json:"-"`
 }
 
 // ReferenceName renders the HCL reference syntax used by existing string-map
@@ -48,7 +49,7 @@ func (r SecretRef) ReferenceName() string {
 	if r.Instance == "" {
 		return fmt.Sprintf("secret.%s.%s", r.Name, r.Field)
 	}
-	if _, err := strconv.Atoi(r.Instance); err == nil {
+	if r.InstanceIsIndex {
 		return fmt.Sprintf("secret.%s[%s].%s", r.Name, r.Instance, r.Field)
 	}
 	return fmt.Sprintf("secret.%s[%q].%s", r.Name, r.Instance, r.Field)
@@ -372,7 +373,13 @@ func (b *secretsBuilder) resolveSecretInstance(def secretDef, instance *secretIn
 		return fmt.Errorf("secret %q requires fields for reference-only declaration", def.Name)
 	}
 
-	instance.ref = SecretRef{Namespace: namespace, Name: def.Name, Instance: instance.instance, Field: field}
+	instance.ref = SecretRef{
+		Namespace:       namespace,
+		Name:            def.Name,
+		Instance:        instance.instance,
+		Field:           field,
+		InstanceIsIndex: instance.keyIsIndex,
+	}
 	instance.fields = map[string]bool{}
 	instance.hasValue = def.Value != nil
 	instance.key = logicalName
@@ -658,7 +665,7 @@ func directSensitiveTraversal(expr hcl.Expression) (sensitiveValueRef, sensitive
 		return sensitiveValueRef{}, sensitiveIndex{}, false
 	}
 	coll, diags := hcl.AbsTraversalForExpr(idx.Collection)
-	if diags.HasErrors() {
+	if diags.HasErrors() || len(coll) != 2 {
 		return sensitiveValueRef{}, sensitiveIndex{}, false
 	}
 	name, _, ok := sensitiveTraversalParts(coll)
@@ -1178,6 +1185,7 @@ func referenceFromTraversal(traversal hcl.Traversal) (SecretRef, error) {
 			return SecretRef{}, fmt.Errorf("invalid secret reference shape")
 		}
 		ref.Instance = fmt.Sprintf("%d", n)
+		ref.InstanceIsIndex = true
 	default:
 		return SecretRef{}, fmt.Errorf("invalid secret reference shape")
 	}
