@@ -65,6 +65,7 @@ func Functions() map[string]function.Function {
 		"lookup":     lookupFunc,
 		"range":      rangeFunc,
 		"jsonencode": stdlib.JSONEncodeFunc,
+		"toset":      stdlib.MakeToFunc(cty.Set(cty.DynamicPseudoType)),
 	}
 }
 

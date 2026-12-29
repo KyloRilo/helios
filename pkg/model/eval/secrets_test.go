@@ -58,11 +58,11 @@ cluster "prod" {
   }
 }
 
-direct       = secret.db.password
-string_form  = "secret.db.password"
+direct       = secret.db.value
+string_form  = "secret.db.value"
 vault_form   = "vault:secret/data/db#password"
 marker_form  = "[REDACTED]"
-object_form  = { ref = "secret.db.password" }
+object_form  = { ref = "secret.db.value" }
 `
 	ctx, body, result, err := buildSecretTestContext(t, src)
 	if err != nil {
@@ -365,11 +365,11 @@ func TestSecretForEachTypes(t *testing.T) {
 		forEach string
 		value   string
 	}{
-		{"list", `["a", "b"]`, `var.tokens[each.key]`},
-		{"tuple", `["a", "b"]`, `var.tokens[each.key]`},
-		{"set", `toset(["a", "b"])`, `var.tokens[each.key]`},
-		{"map", `{a = "a", b = "b"}`, `var.tokens[each.key]`},
-		{"object", `{a = {x = 1}, b = {x = 2}}`, `var.tokens[each.key]`},
+		{"list", `["alpha", "beta"]`, `var.tokens[each.key]`},
+		{"tuple", `["alpha", "beta"]`, `var.tokens[each.key]`},
+		{"set", `toset(["alpha", "beta"])`, `var.tokens[each.key]`},
+		{"map", `{alpha = "a", beta = "b"}`, `var.tokens[each.key]`},
+		{"object", `{alpha = {x = 1}, beta = {x = 2}}`, `var.tokens[each.key]`},
 		{"number", `2`, `var.tokens[each.key]`},
 		{"list literal index", `["alpha", "beta"]`, `var.tokens[0]`},
 	}

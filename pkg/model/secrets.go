@@ -75,17 +75,15 @@ func secretRefKey(ref SecretRef) string {
 	return ref.Namespace + "/" + ref.Name + "/" + ref.Instance + "/" + ref.Field
 }
 
-func validateInlineSecretOwnership(clusterName string, declarations []SecretDeclaration, inline map[string][]eval.InlineReference) error {
+func validateInlineSecretOwnership(clusterName string, declarations []SecretDeclaration, inline []eval.InlineReference) error {
 	named := map[string]bool{}
 	for _, decl := range declarations {
 		path := canonicalBackendPath(clusterName, decl.Namespace, decl.Name)
 		named[path] = true
 	}
-	for _, refs := range inline {
-		for _, ref := range refs {
-			if named[normalizeVaultPath(ref.Path)] {
-				return fmt.Errorf("ambiguous_secret_ownership")
-			}
+	for _, ref := range inline {
+		if named[normalizeVaultPath(ref.Path)] {
+			return fmt.Errorf("ambiguous_secret_ownership")
 		}
 	}
 	return nil

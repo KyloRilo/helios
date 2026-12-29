@@ -130,9 +130,9 @@ type HCluster struct {
 	// Secrets, SecretRefs, and SecretOwnershipError are in-memory evaluator
 	// metadata only. They are intentionally excluded from persistence schemas
 	// until the persistence story defines the versioned format.
-	Secrets              []SecretDeclaration         `hcl:"-" json:"-"`
-	SecretRefs           map[string]ServiceSecretRefs `hcl:"-" json:"-"`
-	SecretOwnershipError error                       `hcl:"-" json:"-"`
+	Secrets              []SecretDeclaration          `json:"-"`
+	SecretRefs           map[string]ServiceSecretRefs `json:"-"`
+	SecretOwnershipError error                        `json:"-"`
 }
 
 func (cfg HCluster) IsValid() (bool, error) {
