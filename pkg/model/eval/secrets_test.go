@@ -74,9 +74,7 @@ object_form  = { ref = "secret.db.password" }
 		StringForm string    `hcl:"string_form"`
 		VaultForm  string    `hcl:"vault_form"`
 		MarkerForm string    `hcl:"marker_form"`
-		ObjectForm struct {
-			Ref string `hcl:"ref"`
-		} `hcl:"object_form"`
+		ObjectForm map[string]string `hcl:"object_form"`
 	}
 	if err := decodeSecretTestBody(t, ctx, body, &out); err != nil {
 		t.Fatalf("decode: %v", err)
@@ -89,11 +87,14 @@ object_form  = { ref = "secret.db.password" }
 	if !strings.Contains(out.Direct.GoString(), "secret") {
 		t.Fatalf("capsule did not expose diagnostic identity: %s", out.Direct.GoString())
 	}
+	if out.Direct.Type() == cty.String {
+		t.Fatal("capsule collapsed to a plain string")
+	}
 	for name, value := range map[string]string{
 		"string": out.StringForm,
 		"vault":  out.VaultForm,
 		"marker": out.MarkerForm,
-		"object": out.ObjectForm.Ref,
+		"object": out.ObjectForm["ref"],
 	} {
 		if _, err := SecretRefFromValue(cty.StringVal(value)); err == nil {
 			t.Fatalf("%s literal became a secret reference", name)
