@@ -100,8 +100,18 @@ func decodeManifest(result *eval.EvalResult, target *HManifest) error {
 
 func validateAndBindSecrets(result *eval.EvalResult, target interface{}) error {
 	switch target.(type) {
-	case *HManifest, *HCluster:
+	case *HManifest:
+		// Manifest declarations are only valid inside a cluster block. The
+		// direct HCluster path uses the implicit top-level scope instead.
+		if len(result.DeclarationsFor("")) > 0 {
+			return fmt.Errorf("secret blocks must be declared inside a cluster block")
+		}
+	case *HCluster:
+		// Top-level declarations belong to the implicit cluster scope.
 	default:
+		if len(result.Secrets) > 0 {
+			return fmt.Errorf("secret blocks are only allowed in cluster-scoped cluster config")
+		}
 		return nil
 	}
 	if err := result.ValidateSecretReferences(result.Remain); err != nil {
@@ -243,8 +253,8 @@ type HService struct {
 	Healthchecks []Healthcheck     `hcl:"healthcheck,block"`
 	Resources    *Resources        `hcl:"resources,block"`
 
-	SecretEnvRefs      map[string]SecretRef `json:"-"`
-	SecretBuildArgRefs map[string]SecretRef `json:"-"`
+	SecretEnvRefs      map[string]SecretRef `json:"secret_env_refs,omitempty"`
+	SecretBuildArgRefs map[string]SecretRef `json:"secret_build_arg_refs,omitempty"`
 }
 
 var validRestartPolicies = map[compute.RestartPolicy]bool{
@@ -320,7 +330,7 @@ type Build struct {
 	Args       map[string]string `hcl:"args,optional"`
 	Target     string            `hcl:"target,optional"`
 
-	SecretBuildArgRefs map[string]SecretRef `json:"-"`
+	SecretBuildArgRefs map[string]SecretRef `json:"secret_build_arg_refs,omitempty"`
 }
 
 type Healthcheck struct {

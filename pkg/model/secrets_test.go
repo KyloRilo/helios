@@ -455,6 +455,140 @@ cluster "prod" {
 	}
 }
 
+func TestSecretAmbiguousOwnershipNormalizesKVv2MountDataPrefix(t *testing.T) {
+	path := "secret/data/helios/default/" + ClusterID("prod") + "/apps/db"
+	_, err := ParseClusterConfig(`
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    fields    = ["password"]
+  }
+  service "api" {
+    image = "x"
+    environment = {
+      LEGACY = "vault:` + path + `#password"
+    }
+  }
+}
+`)
+	if err == nil || !strings.Contains(err.Error(), "ambiguous_secret_ownership") {
+		t.Fatalf("expected mount/data-prefixed ambiguous ownership, got %v", err)
+	}
+}
+
+func TestSecretSyntaxRejectedOutsideClusterScope(t *testing.T) {
+	leader := `
+name  = "leader"
+host  = "127.0.0.1"
+port  = 2222
+secret "db" {
+  fields = ["value"]
+}
+vault_token = secret.db.value
+`
+	if _, err := ParseLeaderConfig(leader); err == nil {
+		t.Fatal("leader config accepted cluster-scoped secret syntax")
+	}
+
+	worker := `
+name        = "worker"
+project_dir = "secret.db.value"
+secret "db" {
+  fields = ["value"]
+}
+`
+	if _, err := ParseWorkerConfig(worker); err == nil {
+		t.Fatal("worker config accepted cluster-scoped secret syntax")
+	}
+
+	manifest := `
+secret "orphan" {
+  fields = ["value"]
+}
+`
+	if _, err := ParseManifest(manifest); err == nil {
+		t.Fatal("manifest accepted secret declaration with no cluster")
+	}
+}
+
+func TestSecretRevisionBindsReferenceIdentity(t *testing.T) {
+	parse := func(t *testing.T, ref string) *HCluster {
+		t.Helper()
+		cluster, err := ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "` + modelStringSentinel + `"
+}
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    value     = var.credentials
+  }
+  secret "other" {
+    namespace = "apps"
+    value     = var.credentials
+  }
+  service "api" {
+    image = "x"
+    environment = {
+      DB_PASSWORD = ` + ref + `
+    }
+  }
+}
+`)
+		if err != nil {
+			t.Fatalf("parse %s: %v", ref, err)
+		}
+		return cluster
+	}
+
+	baseline := parse(t, "secret.db.value")
+	other := parse(t, "secret.other.value")
+	if ConfigRevision(*baseline) == ConfigRevision(*other) {
+		t.Fatal("config revision did not change with secret reference identity")
+	}
+	if NewDesiredState(*baseline).Revision == NewDesiredState(*other).Revision {
+		t.Fatal("desired revision did not change with secret reference identity")
+	}
+}
+
+func TestSecretRevisionBindsDeclarationFieldSetAndNamespace(t *testing.T) {
+	parse := func(t *testing.T, namespace, field string) *HCluster {
+		t.Helper()
+		cluster, err := ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "` + modelStringSentinel + `"
+}
+cluster "prod" {
+  secret "db" {
+    namespace = "` + namespace + `"
+    field     = "` + field + `"
+    value     = var.credentials
+  }
+  service "api" {
+    image = "x"
+    environment = {
+      DB_PASSWORD = secret.db.` + field + `
+    }
+  }
+}
+`)
+		if err != nil {
+			t.Fatalf("parse %s/%s: %v", namespace, field, err)
+		}
+		return cluster
+	}
+
+	baseline := parse(t, "apps", "value")
+	if ConfigRevision(*baseline) == ConfigRevision(*parse(t, "other", "value")) {
+		t.Fatal("declaration namespace change did not alter revision")
+	}
+	if ConfigRevision(*baseline) == ConfigRevision(*parse(t, "apps", "token")) {
+		t.Fatal("declaration field change did not alter revision")
+	}
+}
+
 func mustJSON(t *testing.T, value any) string {
 	t.Helper()
 	data, err := json.Marshal(value)

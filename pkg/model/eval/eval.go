@@ -167,10 +167,12 @@ func BuildEvalContextStructured(src []byte, filename string, overrides ...map[st
 		}
 		if v.Sensitive {
 			sensitive[v.Name] = sensitiveVar{value: val}
+			continue
 		}
-		// Sensitive values are only placed into the var namespace so
-		// secret.value can use them. All other uses are rejected before
-		// locals/objects/dynamic blocks are evaluated.
+		// Sensitive values are deliberately omitted from the general var
+		// namespace. The evaluator-owned sensitive map is the only path from a
+		// sensitive variable into secret.value, so dynamic traversal and
+		// whole-object functions cannot observe them.
 		varNamespace[v.Name] = val
 	}
 	ctx.Variables["var"] = cty.ObjectVal(safeObject(varNamespace))
@@ -534,9 +536,15 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 	if !ok {
 		return nil, fmt.Errorf("dynamic %q block missing for_each attribute", targetType)
 	}
+	if err := rejectSecretTraversal(forEachAttr.Expr); err != nil {
+		return nil, fmt.Errorf("dynamic %q for_each: %w", targetType, err)
+	}
 	forEachVal, diags := forEachAttr.Expr.Value(ctx)
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("evaluating for_each in dynamic %q: %s", targetType, diags.Error())
+	}
+	if containsCapsule(forEachVal) {
+		return nil, fmt.Errorf("dynamic %q for_each may not use secret references", targetType)
 	}
 
 	var contentBlock *hclsyntax.Block
@@ -549,22 +557,36 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 	if contentBlock == nil {
 		return nil, fmt.Errorf("dynamic %q block missing content block", targetType)
 	}
+	if err := validateDynamicContentSecretRefs(targetType, contentBlock.Body); err != nil {
+		return nil, err
+	}
 
 	labelsAttr := block.Body.Attributes["labels"]
+	if labelsAttr != nil {
+		if err := rejectSecretTraversal(labelsAttr.Expr); err != nil {
+			return nil, fmt.Errorf("dynamic %q labels: %w", targetType, err)
+		}
+	}
 
 	keys, values := iterateForEach(forEachVal)
 	var result []*hclsyntax.Block
 
 	for i, key := range keys {
 		val := values[i]
+		if containsCapsule(val) {
+			return nil, fmt.Errorf("dynamic %q for_each may not use secret references", targetType)
+		}
 
 		iterCtx := ctx.NewChild()
-		iterCtx.Variables = map[string]cty.Value{
-			"each": cty.ObjectVal(map[string]cty.Value{
-				"key":   key,
-				"value": val,
-			}),
+		iterVars := make(map[string]cty.Value, len(ctx.Variables)+1)
+		for name, value := range ctx.Variables {
+			iterVars[name] = value
 		}
+		iterVars["each"] = cty.ObjectVal(map[string]cty.Value{
+			"key":   key,
+			"value": val,
+		})
+		iterCtx.Variables = iterVars
 		iterCtx.Functions = ctx.Functions
 
 		var labels []string
@@ -573,8 +595,14 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 			if diags.HasErrors() {
 				return nil, fmt.Errorf("evaluating labels in dynamic %q: %s", targetType, diags.Error())
 			}
+			if !labelsVal.IsKnown() || labelsVal.IsNull() || !(labelsVal.Type().IsListType() || labelsVal.Type().IsSetType() || labelsVal.Type().IsTupleType()) {
+				return nil, fmt.Errorf("dynamic %q labels must be a list of strings", targetType)
+			}
 			for it := labelsVal.ElementIterator(); it.Next(); {
 				_, lv := it.Element()
+				if !lv.IsKnown() || lv.IsNull() || lv.Type() != cty.String {
+					return nil, fmt.Errorf("dynamic %q labels must be a list of strings", targetType)
+				}
 				labels = append(labels, lv.AsString())
 			}
 		} else if val.Type() == cty.String {
@@ -595,6 +623,71 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 	}
 
 	return result, nil
+}
+
+func validateDynamicContentSecretRefs(targetType string, body *hclsyntax.Body) error {
+	for name, attr := range body.Attributes {
+		allowedSink := targetType == "service" && name == "environment"
+		if err := validateDynamicAttributeSecretUse(attr.Expr, allowedSink); err != nil {
+			return fmt.Errorf("dynamic %q %s: %w", targetType, name, err)
+		}
+	}
+	for _, block := range body.Blocks {
+		if targetType == "service" && block.Type == "build" {
+			for name, attr := range block.Body.Attributes {
+				allowedSink := name == "args"
+				if err := validateDynamicAttributeSecretUse(attr.Expr, allowedSink); err != nil {
+					return fmt.Errorf("dynamic %q build %s: %w", targetType, name, err)
+				}
+			}
+			continue
+		}
+		if err := validateDynamicNestedSecretRefs(block.Body); err != nil {
+			return fmt.Errorf("dynamic %q %s: %w", targetType, block.Type, err)
+		}
+	}
+	return nil
+}
+
+func validateDynamicAttributeSecretUse(expr hcl.Expression, allowedSink bool) error {
+	hasSecret := exprReferencesVar(expr, "secret")
+	crossCluster := false
+	for _, traversal := range expr.Variables() {
+		if traversal.RootName() == "cluster" {
+			for _, step := range traversal[1:] {
+				if attr, ok := step.(hcl.TraverseAttr); ok && attr.Name == "secret" {
+					crossCluster = true
+				}
+			}
+		}
+	}
+	if crossCluster {
+		return fmt.Errorf("cross-cluster secret references are not allowed")
+	}
+	if !hasSecret {
+		return nil
+	}
+	if !allowedSink {
+		return fmt.Errorf("secret references are not allowed here")
+	}
+	// Allowed sinks may combine each.* with a direct reference (for example
+	// an env map with a name from each.key and a secret value). Binding
+	// validates the final capsule/string shape after expansion.
+	return nil
+}
+
+func validateDynamicNestedSecretRefs(body *hclsyntax.Body) error {
+	for _, attr := range body.Attributes {
+		if err := rejectSecretTraversal(attr.Expr); err != nil {
+			return err
+		}
+	}
+	for _, block := range body.Blocks {
+		if err := validateDynamicNestedSecretRefs(block.Body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func iterateForEach(val cty.Value) ([]cty.Value, []cty.Value) {

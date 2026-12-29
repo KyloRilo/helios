@@ -32,30 +32,49 @@ func ConfigRevision(cluster HCluster) string {
 type normalizedCluster struct {
 	Name     string              `json:"name"`
 	Services []normalizedService `json:"services"`
+	Secrets  []normalizedSecret  `json:"secrets,omitempty"`
+}
+
+type normalizedSecret struct {
+	Namespace       string   `json:"namespace"`
+	Name            string   `json:"name"`
+	Instance        string   `json:"instance,omitempty"`
+	InstanceIsIndex bool     `json:"instance_is_index,omitempty"`
+	Fields          []string `json:"fields"`
+	HasValue        bool     `json:"has_value"`
+}
+
+type normalizedSecretRef struct {
+	Key             string `json:"key"`
+	Identity        string `json:"identity"`
+	ReferenceType   string `json:"reference_type"`
+	InstanceIsIndex bool   `json:"instance_is_index"`
 }
 
 type normalizedService struct {
-	Name         string           `json:"name"`
-	Provider     string           `json:"provider,omitempty"`
-	Image        string           `json:"image,omitempty"`
-	Build        *normalizedBuild `json:"build,omitempty"`
-	Command      string           `json:"command,omitempty"`
-	Entrypoint   string           `json:"entrypoint,omitempty"`
-	WorkingDir   string           `json:"working_dir,omitempty"`
-	User         string           `json:"user,omitempty"`
-	Hostname     string           `json:"hostname,omitempty"`
-	Restart      string           `json:"restart,omitempty"`
-	Replicas     int              `json:"replicas,omitempty"`
-	EnvFile      string           `json:"env_file,omitempty"`
-	Ports        [][2]string      `json:"ports,omitempty"`
-	Volumes      [][2]string      `json:"volumes,omitempty"`
-	Environment  [][2]string      `json:"environment,omitempty"`
-	Labels       [][2]string      `json:"labels,omitempty"`
-	Expose       []string         `json:"expose,omitempty"`
-	Networks     []string         `json:"networks,omitempty"`
-	DependsOn    []string         `json:"depends_on,omitempty"`
-	Healthchecks []normalizedHC   `json:"healthchecks,omitempty"`
-	Resources    *normalizedRes   `json:"resources,omitempty"`
+	Name         string                `json:"name"`
+	Provider     string                `json:"provider,omitempty"`
+	Image        string                `json:"image,omitempty"`
+	Build        *normalizedBuild      `json:"build,omitempty"`
+	Command      string                `json:"command,omitempty"`
+	Entrypoint   string                `json:"entrypoint,omitempty"`
+	WorkingDir   string                `json:"working_dir,omitempty"`
+	User         string                `json:"user,omitempty"`
+	Hostname     string                `json:"hostname,omitempty"`
+	Restart      string                `json:"restart,omitempty"`
+	Replicas     int                   `json:"replicas,omitempty"`
+	EnvFile      string                `json:"env_file,omitempty"`
+	Ports        [][2]string           `json:"ports,omitempty"`
+	Volumes      [][2]string           `json:"volumes,omitempty"`
+	Environment  [][2]string           `json:"environment,omitempty"`
+	Labels       [][2]string           `json:"labels,omitempty"`
+	Expose       []string              `json:"expose,omitempty"`
+	Networks     []string              `json:"networks,omitempty"`
+	DependsOn    []string              `json:"depends_on,omitempty"`
+	Healthchecks []normalizedHC        `json:"healthchecks,omitempty"`
+	Resources    *normalizedRes        `json:"resources,omitempty"`
+	SecretEnv    []normalizedSecretRef `json:"secret_environment,omitempty"`
+	SecretArgs   []normalizedSecretRef `json:"secret_build_args,omitempty"`
 }
 
 type normalizedBuild struct {
@@ -98,7 +117,67 @@ func normalizeCluster(c HCluster) normalizedCluster {
 		svcs[i] = normalizeService(s)
 	}
 	sort.Slice(svcs, func(i, j int) bool { return svcs[i].Name < svcs[j].Name })
-	return normalizedCluster{Name: c.Name, Services: svcs}
+	return normalizedCluster{
+		Name:     c.Name,
+		Services: svcs,
+		Secrets:  normalizedSecrets(c.Secrets),
+	}
+}
+
+// normalizedSecrets captures declaration identity and field-set metadata only.
+// Sensitive values are deliberately not part of the normalized revision.
+func normalizedSecrets(secrets []SecretDeclaration) []normalizedSecret {
+	if len(secrets) == 0 {
+		return nil
+	}
+	out := make([]normalizedSecret, 0, len(secrets))
+	for _, decl := range secrets {
+		fields := append([]string(nil), decl.Fields...)
+		sort.Strings(fields)
+		instanceIsIndex := false
+		if decl.Ref.Name == decl.Name {
+			instanceIsIndex = decl.Ref.InstanceIsIndex
+		}
+		out = append(out, normalizedSecret{
+			Namespace:       decl.Namespace,
+			Name:            decl.Name,
+			Instance:        decl.Instance,
+			InstanceIsIndex: instanceIsIndex,
+			Fields:          fields,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Namespace != out[j].Namespace {
+			return out[i].Namespace < out[j].Namespace
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Instance < out[j].Instance
+	})
+	return out
+}
+
+func normalizedSecretRefs(refs map[string]SecretRef) []normalizedSecretRef {
+	if len(refs) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(refs))
+	for key := range refs {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]normalizedSecretRef, 0, len(keys))
+	for _, key := range keys {
+		ref := refs[key]
+		out = append(out, normalizedSecretRef{
+			Key:             key,
+			Identity:        ref.Namespace + "/" + ref.Name + "/" + ref.Instance + "/" + ref.Field,
+			ReferenceType:   "named",
+			InstanceIsIndex: ref.InstanceIsIndex,
+		})
+	}
+	return out
 }
 
 func normalizeService(s HService) normalizedService {
@@ -121,6 +200,7 @@ func normalizeService(s HService) normalizedService {
 		Expose:      sortedStrings(s.Expose),
 		Networks:    sortedStrings(s.Networks),
 		DependsOn:   sortedStrings(s.DependsOn),
+		SecretEnv:   normalizedSecretRefs(s.SecretEnvRefs),
 	}
 
 	if s.Build != nil {
@@ -130,6 +210,7 @@ func normalizeService(s HService) normalizedService {
 			Args:       sortedMap(secret.RedactMap(s.Build.Args)),
 			Target:     s.Build.Target,
 		}
+		ns.SecretArgs = normalizedSecretRefs(s.SecretBuildArgRefs)
 	}
 
 	if len(s.Healthchecks) > 0 {

@@ -100,7 +100,7 @@ type ServiceSpec struct {
 	Networks      []string             `json:"networks,omitempty"`
 	Healthchecks  []HealthcheckSpec    `json:"healthchecks,omitempty"`
 	Resources     *ResourcesSpec       `json:"resources,omitempty"`
-	SecretEnvRefs map[string]SecretRef `json:"-"`
+	SecretEnvRefs map[string]SecretRef `json:"secret_env_refs,omitempty"`
 }
 
 type BuildSpec struct {
@@ -108,7 +108,7 @@ type BuildSpec struct {
 	Dockerfile    string               `json:"dockerfile"`
 	Args          map[string]string    `json:"args,omitempty"`
 	Target        string               `json:"target,omitempty"`
-	SecretArgRefs map[string]SecretRef `json:"-"`
+	SecretArgRefs map[string]SecretRef `json:"secret_arg_refs,omitempty"`
 }
 
 type HealthcheckSpec struct {

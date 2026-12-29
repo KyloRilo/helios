@@ -265,7 +265,7 @@ cluster "prod" {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	input := result.SecretInputs[result.SecretKeyFor("default", "db", "")]
+	input := result.SecretInputs[result.SecretKeyForCluster("prod", "default", "db", "")]
 	if input == nil || input.String == nil || *input.String != evalOverrideSentinel {
 		t.Fatalf("override did not win: %#v", input)
 	}
@@ -407,7 +407,7 @@ func TestSecretForEachFailures(t *testing.T) {
 		{"empty", `for_each = []`},
 		{"unsupported", `for_each = true`},
 		{"invalid map key", `for_each = {"Bad.Key" = 1}`},
-		{"duplicate expanded", "for_each = [\"a\"]\n    namespace = var.namespace"},
+		{"duplicate expanded", `for_each = { a = 1 }`},
 		{"sensitive identity", `for_each = var.credentials`},
 	}
 	for _, tc := range cases {
@@ -485,7 +485,6 @@ variable "credentials" { sensitive = true default = "x" }
 cluster "prod" {
   secret "db" {
     value = var.credentials
-    fields = ["value"]
   }
   secret "later" {
     fields = ["value"]
@@ -515,7 +514,7 @@ func TestSecretSensitiveInputJSONSurface(t *testing.T) {
 	src := `
 variable "credentials" {
   sensitive = true
-  default = {username = "user", password = "` + evalMapSentinel + `"}
+  default   = {username = "user", password = "` + evalMapSentinel + `"}
 }
 cluster "prod" {
   secret "db" {
@@ -528,7 +527,7 @@ cluster "prod" {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	input := result.SecretInputs[result.SecretKeyFor("default", "db", "")]
+	input := result.SecretInputs[result.SecretKeyForCluster("prod", "default", "db", "")]
 	if input == nil || input.Map["password"] != evalMapSentinel {
 		t.Fatalf("map sensitive input not isolated: %#v", input)
 	}
@@ -546,5 +545,300 @@ cluster "prod" {
 		if strings.Contains(string(data), value) {
 			t.Fatalf("sensitive input %s leaked in result JSON", name)
 		}
+	}
+}
+
+func TestSensitiveVariableIndirectAccessRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{"bracket", `var["credentials"]`},
+		{"dynamic bracket", `var[var.key]`},
+		{"lookup", `lookup(var, "credentials", "")`},
+		{"whole object", `jsonencode(var)`},
+		{"fresh whole object", `jsonencode(var) == "" ? "" : ""`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := `
+variable "credentials" {
+  sensitive = true
+  default   = "` + evalStringSentinel + `"
+}
+variable "key" {
+  default = "credentials"
+}
+cluster "prod" {
+  secret "db" { value = var.credentials }
+  service "app" {
+    image       = "nginx"
+    environment = { DATA = ` + tc.expr + ` }
+  }
+}
+`
+			_, _, _, err := buildSecretTestContext(t, src)
+			if err == nil {
+				t.Fatal("expected indirect sensitive access to be rejected")
+			}
+			if strings.Contains(err.Error(), evalStringSentinel) {
+				t.Fatalf("error leaked sensitive value: %v", err)
+			}
+		})
+	}
+}
+
+func TestSensitiveVariableDynamicForEachRejected(t *testing.T) {
+	src := `
+variable "credentials" {
+  sensitive = true
+  default   = "` + evalStringSentinel + `"
+}
+cluster "prod" {
+  secret "db" { value = var.credentials }
+  dynamic "service" {
+    for_each = [var["credentials"]]
+    content {
+      image = "nginx"
+    }
+  }
+}
+`
+	assertEvalErrorWithoutPanic(t, src)
+}
+
+func TestDynamicSecretReferencesRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			"for_each list",
+			`for_each = [secret.db.value]
+     content { image = "nginx" }`,
+		},
+		{
+			"bare for_each",
+			`for_each = secret.db.value
+     content { image = "nginx" }`,
+		},
+		{
+			"content sink",
+			`for_each = [secret.db.value]
+     content { image = each.value }`,
+		},
+		{
+			"labels list",
+			`for_each = ["app"]
+     labels   = [secret.db.value]
+     content { image = "nginx" }`,
+		},
+		{
+			"labels scalar",
+			`for_each = ["app"]
+     labels   = secret.db.value
+     content { image = "nginx" }`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := `
+variable "credentials" {
+  sensitive = true
+  default   = "` + evalStringSentinel + `"
+}
+cluster "prod" {
+  secret "db" { value = var.credentials }
+  dynamic "service" {
+    ` + tc.body + `
+  }
+}
+`
+			assertEvalErrorWithoutPanic(t, src)
+		})
+	}
+}
+
+func assertEvalErrorWithoutPanic(t *testing.T, src string) {
+	t.Helper()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			t.Fatalf("evaluation panicked: %v", recovered)
+		}
+	}()
+	_, _, _, err := buildSecretTestContext(t, src)
+	if err == nil {
+		t.Fatal("expected dynamic secret reference rejection")
+	}
+	if strings.Contains(err.Error(), evalStringSentinel) {
+		t.Fatalf("error leaked sensitive value: %v", err)
+	}
+}
+
+func TestSecretInputsAreClusterScoped(t *testing.T) {
+	src := `
+variable "one_value" {
+  sensitive = true
+  default   = "` + evalStringSentinel + `-one"
+}
+variable "two_value" {
+  sensitive = true
+  default   = "` + evalStringSentinel + `-two"
+}
+cluster "one" {
+  secret "db" { value = var.one_value }
+}
+cluster "two" {
+  secret "db" { value = var.two_value }
+}
+`
+	_, _, result, err := buildSecretTestContext(t, src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(result.SecretInputs) != 2 {
+		t.Fatalf("expected one input per cluster, got %#v", result.SecretInputs)
+	}
+	one := result.SecretInputs["one/default/db/default"]
+	two := result.SecretInputs["two/default/db/default"]
+	if one == nil || one.String == nil || *one.String != evalStringSentinel+"-one" {
+		t.Fatalf("cluster one input = %#v", one)
+	}
+	if two == nil || two.String == nil || *two.String != evalStringSentinel+"-two" {
+		t.Fatalf("cluster two input = %#v", two)
+	}
+}
+
+func TestSecretForEachMetadataSupportsEach(t *testing.T) {
+	src := `
+variable "specs" {
+  default = {
+    alpha = { namespace = "apps", field = "token" }
+    beta  = { namespace = "shared", field = "password" }
+  }
+}
+variable "tokens" {
+  sensitive = true
+  default = {
+    alpha = "alpha-sentinel"
+    beta  = "beta-sentinel"
+  }
+}
+cluster "prod" {
+  secret "tenant" {
+    for_each  = var.specs
+    namespace = each.value.namespace
+    field     = each.value.field
+    value     = var.tokens[each.key]
+  }
+  secret "meta" {
+    for_each  = var.specs
+    namespace = each.value.namespace
+    fields    = [each.value.field]
+  }
+}
+`
+	_, _, result, err := buildSecretTestContext(t, src)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	declarations := result.DeclarationsFor("prod")
+	byName := map[string]SecretDeclaration{}
+	for _, decl := range declarations {
+		byName[decl.Name] = decl
+	}
+	for name, namespace := range map[string]string{"tenant-alpha": "apps", "tenant-beta": "shared", "meta-alpha": "apps", "meta-beta": "shared"} {
+		decl, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing declaration %q: %#v", name, declarations)
+		}
+		if decl.Namespace != namespace {
+			t.Fatalf("%s namespace = %q, want %q", name, decl.Namespace, namespace)
+		}
+	}
+	if got := byName["tenant-alpha"].Fields; len(got) != 1 || got[0] != "token" {
+		t.Fatalf("tenant-alpha fields = %#v", got)
+	}
+	if got := byName["meta-beta"].Fields; len(got) != 1 || got[0] != "password" {
+		t.Fatalf("meta-beta fields = %#v", got)
+	}
+}
+
+func TestSecretFieldNamesMatchReferenceSyntax(t *testing.T) {
+	t.Run("hyphenated field reference", func(t *testing.T) {
+		src := `
+cluster "prod" {
+  secret "api" {
+    fields = ["api-token"]
+  }
+  service "app" {
+    image       = "nginx"
+    environment = { TOKEN = secret.api.api-token }
+  }
+}
+`
+		if _, _, _, err := buildSecretTestContext(t, src); err != nil {
+			t.Fatalf("hyphenated field should be referenceable: %v", err)
+		}
+	})
+
+	t.Run("dotted field reference", func(t *testing.T) {
+		src := `
+cluster "prod" {
+  secret "db" {
+    fields = ["db.password"]
+  }
+  service "app" {
+    image       = "nginx"
+    environment = { TOKEN = secret.db.db.password }
+  }
+}
+`
+		if _, _, _, err := buildSecretTestContext(t, src); err != nil {
+			t.Fatalf("dotted field should be referenceable with traversal: %v", err)
+		}
+	})
+
+	t.Run("dotted field bracket reference", func(t *testing.T) {
+		src := `
+cluster "prod" {
+  secret "db" {
+    fields = ["db.password"]
+  }
+  service "app" {
+    image       = "nginx"
+    environment = { TOKEN = secret.db["db.password"] }
+  }
+}
+`
+		if _, _, _, err := buildSecretTestContext(t, src); err != nil {
+			t.Fatalf("dotted field should be referenceable with bracket syntax: %v", err)
+		}
+	})
+}
+
+func TestSecretForwardReferenceRejected(t *testing.T) {
+	src := `
+variable "credentials" {
+  sensitive = true
+  default   = "x"
+}
+cluster "prod" {
+  secret "db" { value = var.credentials }
+  service "app" {
+    image       = "nginx"
+    environment = { REF = secret.later.value }
+  }
+  secret "later" {
+    fields = ["value"]
+  }
+}
+`
+	_, _, _, err := buildSecretTestContext(t, src)
+	if err == nil {
+		t.Fatal("expected forward-reference rejection")
+	}
+	if !strings.Contains(err.Error(), "forward secret reference") {
+		t.Fatalf("expected forward-reference error, got %v", err)
 	}
 }

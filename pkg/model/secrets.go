@@ -99,11 +99,22 @@ func validateInlineSecretOwnership(clusterName string, declarations []SecretDecl
 		named[path] = true
 	}
 	for _, ref := range inline {
-		if named[normalizeVaultPath(ref.Path)] {
+		if named[canonicalInlineBackendPath(ref.Path)] {
 			return fmt.Errorf("ambiguous_secret_ownership")
 		}
 	}
 	return nil
+}
+
+// canonicalInlineBackendPath strips the conventional KV-v2 mount prefix
+// (for example secret/data/) so a physical inline path can be compared to the
+// mount-independent named canonical path.
+func canonicalInlineBackendPath(path string) string {
+	path = normalizeVaultPath(path)
+	if before, after, found := strings.Cut(path, "/data/"); found && before != "" && after != "" {
+		return after
+	}
+	return path
 }
 
 func canonicalBackendPath(clusterName, namespace, name string) string {
