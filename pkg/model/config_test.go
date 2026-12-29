@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model/eval"
 )
 
 func TestHConfigIsValid(t *testing.T) {
@@ -366,7 +368,9 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	}
 
 	path := filepath.Join(cwd, "../../bin/helios/local-dev.cluster.hcl")
-	conf, err := ReadManifestFile(path)
+	t.Setenv("HE_VAR_CONSUL_TOKEN", "00000000-0000-0000-0000-000000000001")
+	t.Setenv("HE_VAR_VAULT_TOKEN", "helios-root-token")
+	conf, err := ReadManifestFile(path, eval.CollectEnvVars())
 	if err != nil {
 		t.Fatalf("TestReadLocalDevClusterFile() => %s", err)
 	}
@@ -390,6 +394,7 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 		"test/integration/testdata/local-dev-vault.env":  {"VAULT_DEV_ROOT_TOKEN_ID"},
 		"test/integration/testdata/local-dev-leader.env": {"CONSUL_HTTP_TOKEN", "VAULT_TOKEN"},
 		"test/integration/testdata/local-dev-worker.env": {"CONSUL_HTTP_TOKEN"},
+		"test/integration/testdata/local-dev-otel.env":   {"CONSUL_HTTP_TOKEN"},
 	}
 	for name, keys := range envFixtures {
 		content, err := os.ReadFile(filepath.Join(cwd, "../..", name))
@@ -405,6 +410,7 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 
 	expectedEnvFiles := map[string]string{
 		"vault":           "test/integration/testdata/local-dev-vault.env",
+		"otel-collector":  "test/integration/testdata/local-dev-otel.env",
 		"helios-1":        "test/integration/testdata/local-dev-leader.env",
 		"helios-2":        "test/integration/testdata/local-dev-leader.env",
 		"helios-3":        "test/integration/testdata/local-dev-leader.env",
@@ -428,6 +434,41 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	for name := range expectedEnvFiles {
 		if !seenEnvFiles[name] {
 			t.Errorf("local-dev service %s not found", name)
+		}
+	}
+
+	manifestBody, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read local-dev manifest: %v", err)
+	}
+	for _, declaration := range []string{`variable "consul_token"`, `variable "vault_token"`} {
+		if !strings.Contains(string(manifestBody), declaration) {
+			t.Errorf("local-dev manifest missing %s", declaration)
+		}
+	}
+	for _, legacyDefault := range []string{
+		`default = "00000000-0000-0000-0000-000000000001"`,
+		`default = "helios-root-token"`,
+	} {
+		if strings.Contains(string(manifestBody), legacyDefault) {
+			t.Errorf("local-dev manifest must not contain hardcoded token default %s", legacyDefault)
+		}
+	}
+
+	otelConfigPath := filepath.Join(".helios", "tmp", "otel_cfg")
+	otelConfig, err := os.ReadFile(otelConfigPath)
+	if err != nil {
+		t.Fatalf("read generated otel config: %v", err)
+	}
+	if !strings.Contains(string(otelConfig), `${env:CONSUL_HTTP_TOKEN}`) {
+		t.Errorf("generated otel config must contain literal ${env:CONSUL_HTTP_TOKEN}")
+	}
+	for _, hardcodedCredentials := range []string{
+		`credentials: "00000000-0000-0000-0000-000000000001"`,
+		`credentials: "helios-root-token"`,
+	} {
+		if strings.Contains(string(otelConfig), hardcodedCredentials) {
+			t.Errorf("generated otel config must not contain %s", hardcodedCredentials)
 		}
 	}
 

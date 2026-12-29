@@ -11,11 +11,11 @@ variable "worker_count" {
 }
 
 variable "consul_token" {
-  default = "00000000-0000-0000-0000-000000000001"
+  description = "Consul ACL token for local development"
 }
 
 variable "vault_token" {
-  default = "helios-root-token"
+  description = "Vault token for local development"
 }
 
 locals {
@@ -101,7 +101,7 @@ receivers:
             format: ["prometheus"]
           authorization:
             type: "Bearer"
-            credentials: "${var.consul_token}"
+            credentials: "$${env:CONSUL_HTTP_TOKEN}"
           static_configs:
             - targets:
 %{for name in local.consul_names}
@@ -176,6 +176,7 @@ cluster "local-dev" {
     hostname = "otel-collector"
     restart  = "always"
     command  = "--config=/etc/otelcol/config.yaml"
+    env_file = "test/integration/testdata/local-dev-otel.env"
     volumes = {
       (object.otel_cfg.path) = "/etc/otelcol/config.yaml"
     }
