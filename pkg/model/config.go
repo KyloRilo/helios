@@ -319,6 +319,8 @@ type Build struct {
 	Dockerfile string            `hcl:"dockerfile"`
 	Args       map[string]string `hcl:"args,optional"`
 	Target     string            `hcl:"target,optional"`
+
+	SecretBuildArgRefs map[string]SecretRef `json:"-"`
 }
 
 type Healthcheck struct {

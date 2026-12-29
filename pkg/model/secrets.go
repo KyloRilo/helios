@@ -75,6 +75,23 @@ func secretRefKey(ref SecretRef) string {
 	return ref.Namespace + "/" + ref.Name + "/" + ref.Instance + "/" + ref.Field
 }
 
+func redactMapWithRefs(values map[string]string, refs map[string]SecretRef) map[string]string {
+	if values == nil {
+		return nil
+	}
+	out := secret.RedactMap(values)
+	for key, ref := range refs {
+		value, ok := values[key]
+		if !ok {
+			continue
+		}
+		if ref.ReferenceName() == value {
+			out[key] = value
+		}
+	}
+	return out
+}
+
 func validateInlineSecretOwnership(clusterName string, declarations []SecretDeclaration, inline []eval.InlineReference) error {
 	named := map[string]bool{}
 	for _, decl := range declarations {

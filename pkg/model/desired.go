@@ -100,13 +100,15 @@ type ServiceSpec struct {
 	Networks     []string          `json:"networks,omitempty"`
 	Healthchecks []HealthcheckSpec `json:"healthchecks,omitempty"`
 	Resources    *ResourcesSpec    `json:"resources,omitempty"`
+	SecretEnvRefs map[string]SecretRef `json:"-"`
 }
 
 type BuildSpec struct {
-	Context    string            `json:"context"`
-	Dockerfile string            `json:"dockerfile"`
-	Args       map[string]string `json:"args,omitempty"`
-	Target     string            `json:"target,omitempty"`
+	Context       string                 `json:"context"`
+	Dockerfile    string                 `json:"dockerfile"`
+	Args          map[string]string      `json:"args,omitempty"`
+	Target        string                 `json:"target,omitempty"`
+	SecretArgRefs map[string]SecretRef   `json:"-"`
 }
 
 type HealthcheckSpec struct {
@@ -186,19 +188,21 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 			EnvFile:     svc.EnvFile,
 			Ports:       svc.Ports,
 			Volumes:     svc.Volumes,
-			Environment: secret.RedactMap(svc.Environment),
-			Labels:      svc.Labels,
-			Expose:      svc.Expose,
-			Networks:    svc.Networks,
+			Environment:   redactMapWithRefs(svc.Environment, svc.SecretEnvRefs),
+			Labels:        svc.Labels,
+			Expose:        svc.Expose,
+			Networks:      svc.Networks,
+			SecretEnvRefs: svc.SecretEnvRefs,
 		},
 	}
 
 	if svc.Build != nil {
 		r.Service.Build = &BuildSpec{
-			Context:    svc.Build.Context,
-			Dockerfile: svc.Build.Dockerfile,
-			Args:       secret.RedactMap(svc.Build.Args),
-			Target:     svc.Build.Target,
+			Context:       svc.Build.Context,
+			Dockerfile:    svc.Build.Dockerfile,
+			Args:          redactMapWithRefs(svc.Build.Args, svc.SecretBuildArgRefs),
+			Target:        svc.Build.Target,
+			SecretArgRefs: svc.SecretBuildArgRefs,
 		}
 	}
 
@@ -256,13 +260,12 @@ func (s ServiceSpec) Clone() ServiceSpec {
 	out.Ports = cloneStringMap(s.Ports)
 	out.Volumes = cloneStringMap(s.Volumes)
 	out.Environment = cloneStringMap(s.Environment)
+	out.SecretEnvRefs = cloneSecretRefMap(s.SecretEnvRefs)
 	out.Labels = cloneStringMap(s.Labels)
 	out.Expose = append([]string(nil), s.Expose...)
 	out.Networks = append([]string(nil), s.Networks...)
 	if s.Build != nil {
-		build := *s.Build
-		build.Args = cloneStringMap(s.Build.Args)
-		out.Build = &build
+		out.Build = s.Build.Clone()
 	}
 	if s.Healthchecks != nil {
 		out.Healthchecks = make([]HealthcheckSpec, len(s.Healthchecks))
@@ -274,6 +277,28 @@ func (s ServiceSpec) Clone() ServiceSpec {
 	if s.Resources != nil {
 		resources := *s.Resources
 		out.Resources = &resources
+	}
+	return out
+}
+
+// Clone returns a deep copy of the build spec.
+func (s *BuildSpec) Clone() *BuildSpec {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.Args = cloneStringMap(s.Args)
+	out.SecretArgRefs = cloneSecretRefMap(s.SecretArgRefs)
+	return &out
+}
+
+func cloneSecretRefMap(in map[string]SecretRef) map[string]SecretRef {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]SecretRef, len(in))
+	for k, v := range in {
+		out[k] = v
 	}
 	return out
 }
@@ -481,32 +506,34 @@ func (ds *DesiredState) ToHServices() []HService {
 	svcs := make([]HService, len(ds.Resources))
 	for i, r := range ds.Resources {
 		svc := HService{
-			Name:        r.ID.Name,
-			Provider:    r.Provider,
-			Image:       r.Service.Image,
-			Command:     r.Service.Command,
-			Entrypoint:  r.Service.Entrypoint,
-			WorkingDir:  r.Service.WorkingDir,
-			User:        r.Service.User,
-			Hostname:    r.Service.Hostname,
-			Restart:     r.Service.Restart,
-			Replicas:    r.Service.Replicas,
-			EnvFile:     r.Service.EnvFile,
-			Ports:       r.Service.Ports,
-			Volumes:     r.Service.Volumes,
-			Environment: r.Service.Environment,
-			Labels:      r.Service.Labels,
-			Expose:      r.Service.Expose,
-			Networks:    r.Service.Networks,
-			DependsOn:   r.DependsOn,
+			Name:           r.ID.Name,
+			Provider:       r.Provider,
+			Image:          r.Service.Image,
+			Command:        r.Service.Command,
+			Entrypoint:     r.Service.Entrypoint,
+			WorkingDir:     r.Service.WorkingDir,
+			User:           r.Service.User,
+			Hostname:       r.Service.Hostname,
+			Restart:        r.Service.Restart,
+			Replicas:       r.Service.Replicas,
+			EnvFile:        r.Service.EnvFile,
+			Ports:          r.Service.Ports,
+			Volumes:        r.Service.Volumes,
+			Environment:    r.Service.Environment,
+			Labels:         r.Service.Labels,
+			Expose:         r.Service.Expose,
+			Networks:       r.Service.Networks,
+			DependsOn:      r.DependsOn,
+			SecretEnvRefs:  r.Service.SecretEnvRefs,
 		}
 
 		if r.Service.Build != nil {
 			svc.Build = &Build{
-				Context:    r.Service.Build.Context,
-				Dockerfile: r.Service.Build.Dockerfile,
-				Args:       r.Service.Build.Args,
-				Target:     r.Service.Build.Target,
+				Context:           r.Service.Build.Context,
+				Dockerfile:        r.Service.Build.Dockerfile,
+				Args:              r.Service.Build.Args,
+				Target:            r.Service.Build.Target,
+				SecretBuildArgRefs: r.Service.Build.SecretArgRefs,
 			}
 		}
 
@@ -553,9 +580,9 @@ func (ds *DesiredState) ToHServices() []HService {
 // with the redaction marker. References and non-sensitive values remain intact.
 func (r DesiredResource) RedactedCopy() DesiredResource {
 	out := r.Clone()
-	out.Service.Environment = secret.RedactMap(r.Service.Environment)
+	out.Service.Environment = redactMapWithRefs(r.Service.Environment, r.Service.SecretEnvRefs)
 	if out.Service.Build != nil {
-		out.Service.Build.Args = secret.RedactMap(r.Service.Build.Args)
+		out.Service.Build.Args = redactMapWithRefs(r.Service.Build.Args, r.Service.Build.SecretArgRefs)
 	}
 	out.Properties = secret.RedactAnyMap(r.Properties)
 	return out
@@ -573,9 +600,9 @@ func (r DesiredResource) MarshalJSON() ([]byte, error) {
 func (s ServiceSpec) MarshalJSON() ([]byte, error) {
 	type alias ServiceSpec
 	out := s.Clone()
-	out.Environment = secret.RedactMap(s.Environment)
+	out.Environment = redactMapWithRefs(s.Environment, s.SecretEnvRefs)
 	if out.Build != nil {
-		out.Build.Args = secret.RedactMap(s.Build.Args)
+		out.Build.Args = redactMapWithRefs(s.Build.Args, s.Build.SecretArgRefs)
 	}
 	return json.Marshal(alias(out))
 }

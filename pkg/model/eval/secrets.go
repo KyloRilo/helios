@@ -43,6 +43,11 @@ type SecretRef struct {
 	InstanceIsIndex bool   `json:"-"`
 }
 
+// Format prevents accidental plaintext formatting of sensitive payloads.
+func (s SensitiveInput) Format(state fmt.State, verb rune) {
+	_, _ = fmt.Fprint(state, "SensitiveInput{[REDACTED]}")
+}
+
 // ReferenceName renders the HCL reference syntax used by existing string-map
 // config fields. It is not a parser and cannot establish provenance.
 func (r SecretRef) ReferenceName() string {
@@ -283,6 +288,9 @@ func (b *secretsBuilder) expandSecret(def secretDef) error {
 		return b.resolveSecretInstance(def, &secretInstance{start: def.DefRange.Start.Byte}, def.Name, b.ctx)
 	}
 
+	if name, ok := sensitiveVariableUsed(def.ForEach.Expr, b.sensitive); ok {
+		return fmt.Errorf("sensitive variable %q may only be used in secret.value", name)
+	}
 	forEachVal, diags := def.ForEach.Expr.Value(b.ctx)
 	if diags.HasErrors() {
 		return fmt.Errorf("evaluating for_each in secret %q: %s", def.Name, diags.Error())
@@ -336,6 +344,9 @@ func (b *secretsBuilder) resolveSecretInstance(def secretDef, instance *secretIn
 	}
 	namespace := "default"
 	if def.Namespace != nil {
+		if name, ok := sensitiveVariableUsed(def.Namespace.Expr, b.sensitive); ok {
+			return fmt.Errorf("sensitive variable %q may only be used in secret.value", name)
+		}
 		ns, err := staticSecretString(def.Namespace)
 		if err != nil {
 			return fmt.Errorf("secret %q namespace: %w", def.Name, err)
@@ -352,6 +363,9 @@ func (b *secretsBuilder) resolveSecretInstance(def secretDef, instance *secretIn
 		return fmt.Errorf("secret %q cannot set both field and fields", def.Name)
 	}
 	if def.Field != nil {
+		if name, ok := sensitiveVariableUsed(def.Field.Expr, b.sensitive); ok {
+			return fmt.Errorf("sensitive variable %q may only be used in secret.value", name)
+		}
 		f, err := staticSecretString(def.Field)
 		if err != nil {
 			return fmt.Errorf("secret %q field: %w", def.Name, err)
@@ -363,6 +377,9 @@ func (b *secretsBuilder) resolveSecretInstance(def secretDef, instance *secretIn
 		fields = []string{field}
 	}
 	if def.Fields != nil {
+		if name, ok := sensitiveVariableUsed(def.Fields.Expr, b.sensitive); ok {
+			return fmt.Errorf("sensitive variable %q may only be used in secret.value", name)
+		}
 		fs, err := staticSecretFields(def.Fields)
 		if err != nil {
 			return fmt.Errorf("secret %q fields: %w", def.Name, err)
@@ -472,6 +489,9 @@ func (b *secretsBuilder) resolveSecretValue(def secretDef, instance *secretInsta
 		keys := make([]string, 0, val.LengthInt())
 		for it := val.ElementIterator(); it.Next(); {
 			k, v := it.Element()
+			if !k.IsKnown() || k.IsNull() || k.Type() != cty.String {
+				return nil, fmt.Errorf("secret %q map keys must be valid field names", def.Name)
+			}
 			ks := k.AsString()
 			if !secretFieldRE.MatchString(ks) {
 				return nil, fmt.Errorf("secret %q map keys must be valid field names", def.Name)
@@ -713,6 +733,9 @@ func sensitiveTraversalParts(traversal hcl.Traversal) (string, *cty.Value, bool)
 
 func indexSensitiveValue(val cty.Value, index cty.Value) (cty.Value, error) {
 	if !val.IsKnown() || val.IsNull() || !index.IsKnown() || index.IsNull() {
+		return cty.NilVal, fmt.Errorf("invalid index")
+	}
+	if !(val.Type().IsListType() || val.Type().IsTupleType() || val.Type().IsSetType() || val.Type().IsMapType() || val.Type().IsObjectType()) {
 		return cty.NilVal, fmt.Errorf("invalid index")
 	}
 	if index.Type() == cty.Number {
@@ -1199,7 +1222,7 @@ func referenceFromTraversal(traversal hcl.Traversal) (SecretRef, error) {
 
 func lookupSecretInstance(instances map[string]*secretInstance, ref SecretRef) *secretInstance {
 	for _, inst := range instances {
-		if inst.ref.Name == ref.Name && inst.instance == ref.Instance {
+		if inst.ref.Name == ref.Name && inst.instance == ref.Instance && inst.keyIsIndex == ref.InstanceIsIndex {
 			return inst
 		}
 	}
