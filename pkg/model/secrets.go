@@ -94,7 +94,7 @@ func canonicalBackendPath(clusterName, namespace, name string) string {
 	if cluster == "" {
 		cluster = "default"
 	}
-	return "helios/default/" + cluster + "/" + namespace + "/" + name
+	return "helios/default/" + ClusterID(cluster) + "/" + namespace + "/" + name
 }
 
 func normalizeVaultPath(path string) string {

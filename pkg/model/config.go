@@ -9,6 +9,7 @@ import (
 	"github.com/KyloRilo/helios/pkg/model/eval"
 	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/KyloRilo/helios/pkg/secret"
+	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/gohcl"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -39,7 +40,13 @@ func decodeConfig(src []byte, filename string, target interface{}, overrides ...
 	if err := validateAndBindSecrets(result, target); err != nil {
 		return err
 	}
-	ctx := result.ConfigContextFor(configClusterScope(target))
+	var ctx *hcl.EvalContext
+	switch target.(type) {
+	case *HManifest:
+		ctx = result.ConfigContextAll()
+	default:
+		ctx = result.ConfigContextFor("")
+	}
 	diags := gohcl.DecodeBody(result.Remain, ctx, target)
 	if diags.HasErrors() {
 		return fmt.Errorf("%s", secret.RedactText(diags.Error()))
@@ -49,12 +56,7 @@ func decodeConfig(src []byte, filename string, target interface{}, overrides ...
 }
 
 func configClusterScope(target interface{}) string {
-	switch target.(type) {
-	case *HCluster:
-		return ""
-	default:
-		return ""
-	}
+	return ""
 }
 
 func validateAndBindSecrets(result *eval.EvalResult, target interface{}) error {
@@ -88,6 +90,7 @@ func attachSecretMetadata(result *eval.EvalResult, target interface{}) {
 func applyClusterSecretMetadata(cluster *HCluster, result *eval.EvalResult, scope string) {
 	declarations := result.DeclarationsFor(scope)
 	cluster.Secrets = normalizeReferencesForDeclarations(declarations)
+	cluster.SecretWarnings = result.WarningsFor(scope)
 	cluster.SecretRefs = map[string]ServiceSecretRefs{}
 	for _, svc := range cluster.Services {
 		if refs := result.BindingsFor(scope, svc.Name); len(refs.Environment) > 0 || len(refs.BuildArgs) > 0 {
@@ -130,9 +133,10 @@ type HCluster struct {
 	// Secrets, SecretRefs, and SecretOwnershipError are in-memory evaluator
 	// metadata only. They are intentionally excluded from persistence schemas
 	// until the persistence story defines the versioned format.
-	Secrets              []SecretDeclaration
-	SecretRefs           map[string]ServiceSecretRefs
-	SecretOwnershipError error
+	Secrets              []SecretDeclaration          `json:"-"`
+	SecretRefs           map[string]ServiceSecretRefs `json:"-"`
+	SecretWarnings       []SecretWarning              `json:"-"`
+	SecretOwnershipError error                        `json:"-"`
 }
 
 func (cfg HCluster) IsValid() (bool, error) {

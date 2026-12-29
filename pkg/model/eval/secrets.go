@@ -135,6 +135,7 @@ type Warning struct {
 	Filename string    `json:"filename,omitempty"`
 	Line     int       `json:"line,omitempty"`
 	Column   int       `json:"column,omitempty"`
+	Scope    string    `json:"scope,omitempty"`
 }
 
 // EvalResult is the structured result of one evaluator pass.
@@ -885,9 +886,19 @@ func extractSecretsFromClusterBodies(body hcl.Body, ctx *hcl.EvalContext, sensit
 	instances := map[string]map[string]*secretInstance{}
 	inputs := map[string]*SensitiveInput{}
 
+	hasCluster := false
+	for _, block := range syntaxBody.Blocks {
+		if block.Type == "cluster" {
+			hasCluster = true
+			break
+		}
+	}
 	topInstances, topInputs, err := extractSecretDefinitions(syntaxBody, ctx, sensitive)
 	if err != nil {
 		return nil, nil, err
+	}
+	if hasCluster && len(topInstances) > 0 {
+		return nil, nil, fmt.Errorf("secret blocks must be declared inside a cluster block")
 	}
 	instances[""] = topInstances
 	for k, v := range topInputs {
@@ -1024,6 +1035,34 @@ func (r *EvalResult) ConfigContextFor(cluster string) *hcl.EvalContext {
 	}
 	vars["secret"] = buildSecretNamespace(scoped, true)
 	return &hcl.EvalContext{Variables: vars, Functions: r.Context.Functions}
+}
+
+// ConfigContextAll returns the full merged namespace required when decoding
+// HManifest, whose cluster blocks are decoded together in one pass.
+func (r *EvalResult) ConfigContextAll() *hcl.EvalContext {
+	if r == nil || r.Context == nil {
+		return nil
+	}
+	vars := make(map[string]cty.Value, len(r.Context.Variables))
+	for k, v := range r.Context.Variables {
+		vars[k] = v
+	}
+	vars["secret"] = buildSecretNamespace(r.instances, true)
+	return &hcl.EvalContext{Variables: vars, Functions: r.Context.Functions}
+}
+
+// WarningsFor returns source-located warnings for one cluster scope.
+func (r *EvalResult) WarningsFor(scope string) []Warning {
+	if r == nil {
+		return nil
+	}
+	var out []Warning
+	for _, warning := range r.Warnings {
+		if warning.Scope == scope {
+			out = append(out, warning)
+		}
+	}
+	return out
 }
 
 // PrepareConfigBody rewrites expressions that evaluated to capsule-bearing
@@ -1422,6 +1461,7 @@ func collectLegacySecretWarnings(body hcl.Body) []Warning {
 				Filename: ref.Range.Filename,
 				Line:     ref.Range.Start.Line,
 				Column:   ref.Range.Start.Column,
+				Scope:    scope,
 			})
 		}
 	}
