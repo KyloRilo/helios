@@ -21,6 +21,17 @@ var (
 	secretFieldRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 )
 
+// ValidateSecretName reports whether name is a valid cluster-scoped secret or
+// namespace label.
+func ValidateSecretName(name string) bool {
+	return secretLabelRE.MatchString(name)
+}
+
+// ValidateSecretField reports whether field is a valid secret field name.
+func ValidateSecretField(field string) bool {
+	return secretFieldRE.MatchString(field)
+}
+
 // SecretRef is the structured, evaluator-owned identity of a secret field.
 // It has no string parser; only evaluator-produced capsule values can become a
 // SecretRef.
@@ -255,10 +266,13 @@ func extractSecretDefinitions(body *hclsyntax.Body, ctx *hcl.EvalContext, sensit
 		}
 	}
 
-	if remain, ok := sb.Remain.(*hclsyntax.Body); ok {
-		body.Attributes = remain.Attributes
-		body.Blocks = remain.Blocks
+	filtered := make([]*hclsyntax.Block, 0, len(body.Blocks))
+	for _, block := range body.Blocks {
+		if block.Type != "secret" {
+			filtered = append(filtered, block)
+		}
 	}
+	body.Blocks = filtered
 	return builder.instances, builder.inputs, nil
 }
 
@@ -693,19 +707,26 @@ func indexSensitiveValue(val cty.Value, index cty.Value) (cty.Value, error) {
 	if !val.IsKnown() || val.IsNull() || !index.IsKnown() || index.IsNull() {
 		return cty.NilVal, fmt.Errorf("invalid index")
 	}
-	if index.Type() == cty.Number && (val.Type().IsMapType() || val.Type().IsObjectType()) {
+	if index.Type() == cty.Number {
 		n, acc := index.AsBigFloat().Int64()
-		if acc == 0 {
+		if acc != 0 || n < 0 {
+			return cty.NilVal, fmt.Errorf("invalid index")
+		}
+		if val.Type().IsMapType() || val.Type().IsObjectType() {
 			key := cty.StringVal(fmt.Sprintf("%d", n))
 			if val.HasIndex(key).True() {
 				return val.Index(key), nil
 			}
+			return cty.NilVal, fmt.Errorf("invalid index")
 		}
 	}
-	if val.HasIndex(index).True() {
-		return val.Index(index), nil
+	if (val.Type().IsListType() || val.Type().IsTupleType() || val.Type().IsSetType()) && index.Type() != cty.Number {
+		return cty.NilVal, fmt.Errorf("invalid index")
 	}
-	return cty.NilVal, fmt.Errorf("invalid index")
+	if !val.HasIndex(index).True() {
+		return cty.NilVal, fmt.Errorf("invalid index")
+	}
+	return val.Index(index), nil
 }
 
 type secretCapsuleValue struct {
@@ -910,7 +931,7 @@ func mergeSecretInstance(root map[string]cty.Value, inst *secretInstance, string
 		if stringsOnly {
 			fields[f] = cty.StringVal(ref.ReferenceName())
 		} else {
-			fields[f] = cty.CapsuleVal(secretRefCapsuleType, secretCapsuleValue{Ref: ref})
+			fields[f] = cty.CapsuleVal(secretRefCapsuleType, &secretCapsuleValue{Ref: ref})
 		}
 	}
 	if inst.instance == "" {
@@ -957,10 +978,16 @@ func mergeSecretInstance(root map[string]cty.Value, inst *secretInstance, string
 	root[block] = cty.MapVal(existing)
 }
 
-// ConfigContext returns a context for model decoding. Secret namespace values
-// are reference-shaped strings there only because the model validates and
-// retains capsule provenance separately in EvalResult bindings.
+// ConfigContext returns a context for model decoding with all declarations
+// exposed as reference-shaped strings. Only the model's validated bindings
+// establish provenance for these strings.
 func (r *EvalResult) ConfigContext() *hcl.EvalContext {
+	return r.ConfigContextFor("")
+}
+
+// ConfigContextFor returns a model-decoding context scoped to one cluster.
+// The empty cluster name addresses top-level HCluster declarations.
+func (r *EvalResult) ConfigContextFor(cluster string) *hcl.EvalContext {
 	if r == nil || r.Context == nil {
 		return nil
 	}
@@ -968,7 +995,11 @@ func (r *EvalResult) ConfigContext() *hcl.EvalContext {
 	for k, v := range r.Context.Variables {
 		vars[k] = v
 	}
-	vars["secret"] = buildSecretNamespace(r.instances, true)
+	scoped := map[string]map[string]*secretInstance{}
+	if instances, ok := r.instances[cluster]; ok {
+		scoped[cluster] = instances
+	}
+	vars["secret"] = buildSecretNamespace(scoped, true)
 	return &hcl.EvalContext{Variables: vars, Functions: r.Context.Functions}
 }
 
@@ -1289,10 +1320,9 @@ func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope stri
 }
 
 type inlineVaultRef struct {
-	Path   string
-	Field  string
-	Range  hcl.Range
-	Source string
+	Path  string
+	Field string
+	Range hcl.Range
 }
 
 func collectInlineVaultRefs(body hcl.Body) map[string][]inlineVaultRef {
@@ -1313,10 +1343,9 @@ func walkInlineRefs(body *hclsyntax.Body, scope string, result map[string][]inli
 			}
 			ref, _ := secret.ParseVaultReference(literal)
 			result[scope] = append(result[scope], inlineVaultRef{
-				Path:   normalizeVaultPath(ref.Path),
-				Field:  ref.Field,
-				Range:  attr.Expr.Range(),
-				Source: literal,
+				Path:  normalizeVaultPath(ref.Path),
+				Field: ref.Field,
+				Range: attr.Expr.Range(),
 			})
 		}
 	}
@@ -1385,11 +1414,24 @@ func sortedInlineScopes(inline map[string][]inlineVaultRef) []string {
 	return names
 }
 
-// InlineReferences returns the normalized inline vault references discovered
-// by source location. Values are never exposed.
-func (r *EvalResult) InlineReferences(cluster string) []inlineVaultRef {
+// InlineReference is a source-located inline vault reference. It never
+// carries the original literal.
+type InlineReference struct {
+	Path  string
+	Field string
+	Range hcl.Range
+}
+
+// InlineReferences returns normalized inline vault references for a cluster.
+func (r *EvalResult) InlineReferences(cluster string) []InlineReference {
 	if r == nil {
 		return nil
 	}
-	return nil
+	inline := collectInlineVaultRefs(r.Remain)
+	refs := inline[cluster]
+	out := make([]InlineReference, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, InlineReference{Path: ref.Path, Field: ref.Field, Range: ref.Range})
+	}
+	return out
 }

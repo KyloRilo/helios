@@ -297,16 +297,19 @@ cluster "prod" {
 	// Decode just enough through the cluster path in the model tests; here inspect
 	// the manifest-level decode target that preserves capsule values.
 	var cluster struct {
-		Services []struct {
-			Name        string               `hcl:"name,label"`
-			Environment map[string]cty.Value `hcl:"environment"`
-		} `hcl:"service,block"`
+		Clusters []struct {
+			Name     string `hcl:"name,label"`
+			Services []struct {
+				Name        string               `hcl:"name,label"`
+				Environment map[string]cty.Value `hcl:"environment"`
+			} `hcl:"service,block"`
+		} `hcl:"cluster,block"`
 	}
 	if err := decodeSecretTestBody(t, ctx, body, &cluster); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
 	_ = out
-	ref := secretValueCapsule(t, cluster.Services[0].Environment["PASSWORD"])
+	ref := secretValueCapsule(t, cluster.Clusters[0].Services[0].Environment["PASSWORD"])
 	if ref.CanonicalIdentity() != "shared/existing/default/password" {
 		t.Fatalf("identity = %q", ref.CanonicalIdentity())
 	}
