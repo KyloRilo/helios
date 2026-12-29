@@ -82,33 +82,33 @@ type DesiredResource struct {
 }
 
 type ServiceSpec struct {
-	Image        string            `json:"image,omitempty"`
-	Build        *BuildSpec        `json:"build,omitempty"`
-	Command      string            `json:"command,omitempty"`
-	Entrypoint   string            `json:"entrypoint,omitempty"`
-	WorkingDir   string            `json:"working_dir,omitempty"`
-	User         string            `json:"user,omitempty"`
-	Hostname     string            `json:"hostname,omitempty"`
-	Restart      string            `json:"restart,omitempty"`
-	Replicas     int               `json:"replicas,omitempty"`
-	EnvFile      string            `json:"env_file,omitempty"`
-	Ports        map[string]string `json:"ports,omitempty"`
-	Volumes      map[string]string `json:"volumes,omitempty"`
-	Environment  map[string]string `json:"environment,omitempty"`
-	Labels       map[string]string `json:"labels,omitempty"`
-	Expose       []string          `json:"expose,omitempty"`
-	Networks     []string          `json:"networks,omitempty"`
-	Healthchecks []HealthcheckSpec `json:"healthchecks,omitempty"`
-	Resources    *ResourcesSpec    `json:"resources,omitempty"`
+	Image         string               `json:"image,omitempty"`
+	Build         *BuildSpec           `json:"build,omitempty"`
+	Command       string               `json:"command,omitempty"`
+	Entrypoint    string               `json:"entrypoint,omitempty"`
+	WorkingDir    string               `json:"working_dir,omitempty"`
+	User          string               `json:"user,omitempty"`
+	Hostname      string               `json:"hostname,omitempty"`
+	Restart       string               `json:"restart,omitempty"`
+	Replicas      int                  `json:"replicas,omitempty"`
+	EnvFile       string               `json:"env_file,omitempty"`
+	Ports         map[string]string    `json:"ports,omitempty"`
+	Volumes       map[string]string    `json:"volumes,omitempty"`
+	Environment   map[string]string    `json:"environment,omitempty"`
+	Labels        map[string]string    `json:"labels,omitempty"`
+	Expose        []string             `json:"expose,omitempty"`
+	Networks      []string             `json:"networks,omitempty"`
+	Healthchecks  []HealthcheckSpec    `json:"healthchecks,omitempty"`
+	Resources     *ResourcesSpec       `json:"resources,omitempty"`
 	SecretEnvRefs map[string]SecretRef `json:"-"`
 }
 
 type BuildSpec struct {
-	Context       string                 `json:"context"`
-	Dockerfile    string                 `json:"dockerfile"`
-	Args          map[string]string      `json:"args,omitempty"`
-	Target        string                 `json:"target,omitempty"`
-	SecretArgRefs map[string]SecretRef   `json:"-"`
+	Context       string               `json:"context"`
+	Dockerfile    string               `json:"dockerfile"`
+	Args          map[string]string    `json:"args,omitempty"`
+	Target        string               `json:"target,omitempty"`
+	SecretArgRefs map[string]SecretRef `json:"-"`
 }
 
 type HealthcheckSpec struct {
@@ -177,17 +177,17 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 		Provider:  effectiveProvider(svc.Provider),
 		DependsOn: svc.DependsOn,
 		Service: ServiceSpec{
-			Image:       svc.Image,
-			Command:     svc.Command,
-			Entrypoint:  svc.Entrypoint,
-			WorkingDir:  svc.WorkingDir,
-			User:        svc.User,
-			Hostname:    svc.Hostname,
-			Restart:     svc.Restart,
-			Replicas:    svc.Replicas,
-			EnvFile:     svc.EnvFile,
-			Ports:       svc.Ports,
-			Volumes:     svc.Volumes,
+			Image:         svc.Image,
+			Command:       svc.Command,
+			Entrypoint:    svc.Entrypoint,
+			WorkingDir:    svc.WorkingDir,
+			User:          svc.User,
+			Hostname:      svc.Hostname,
+			Restart:       svc.Restart,
+			Replicas:      svc.Replicas,
+			EnvFile:       svc.EnvFile,
+			Ports:         svc.Ports,
+			Volumes:       svc.Volumes,
 			Environment:   redactMapWithRefs(svc.Environment, svc.SecretEnvRefs),
 			Labels:        svc.Labels,
 			Expose:        svc.Expose,
@@ -506,33 +506,33 @@ func (ds *DesiredState) ToHServices() []HService {
 	svcs := make([]HService, len(ds.Resources))
 	for i, r := range ds.Resources {
 		svc := HService{
-			Name:           r.ID.Name,
-			Provider:       r.Provider,
-			Image:          r.Service.Image,
-			Command:        r.Service.Command,
-			Entrypoint:     r.Service.Entrypoint,
-			WorkingDir:     r.Service.WorkingDir,
-			User:           r.Service.User,
-			Hostname:       r.Service.Hostname,
-			Restart:        r.Service.Restart,
-			Replicas:       r.Service.Replicas,
-			EnvFile:        r.Service.EnvFile,
-			Ports:          r.Service.Ports,
-			Volumes:        r.Service.Volumes,
-			Environment:    r.Service.Environment,
-			Labels:         r.Service.Labels,
-			Expose:         r.Service.Expose,
-			Networks:       r.Service.Networks,
-			DependsOn:      r.DependsOn,
-			SecretEnvRefs:  r.Service.SecretEnvRefs,
+			Name:          r.ID.Name,
+			Provider:      r.Provider,
+			Image:         r.Service.Image,
+			Command:       r.Service.Command,
+			Entrypoint:    r.Service.Entrypoint,
+			WorkingDir:    r.Service.WorkingDir,
+			User:          r.Service.User,
+			Hostname:      r.Service.Hostname,
+			Restart:       r.Service.Restart,
+			Replicas:      r.Service.Replicas,
+			EnvFile:       r.Service.EnvFile,
+			Ports:         r.Service.Ports,
+			Volumes:       r.Service.Volumes,
+			Environment:   r.Service.Environment,
+			Labels:        r.Service.Labels,
+			Expose:        r.Service.Expose,
+			Networks:      r.Service.Networks,
+			DependsOn:     r.DependsOn,
+			SecretEnvRefs: r.Service.SecretEnvRefs,
 		}
 
 		if r.Service.Build != nil {
 			svc.Build = &Build{
-				Context:           r.Service.Build.Context,
-				Dockerfile:        r.Service.Build.Dockerfile,
-				Args:              r.Service.Build.Args,
-				Target:            r.Service.Build.Target,
+				Context:            r.Service.Build.Context,
+				Dockerfile:         r.Service.Build.Dockerfile,
+				Args:               r.Service.Build.Args,
+				Target:             r.Service.Build.Target,
 				SecretBuildArgRefs: r.Service.Build.SecretArgRefs,
 			}
 		}
