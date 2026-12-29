@@ -408,6 +408,57 @@ cluster "prod" {
 	}
 }
 
+func TestBuildOnlyNamedSecretDesiredSnapshotRoundTripSelfValidates(t *testing.T) {
+	cluster, err := model.ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "HELIOS304-BUILD-SNAPSHOT-SENTINEL"
+}
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    value     = var.credentials
+  }
+  service "api" {
+    build {
+      context    = "."
+      dockerfile = "Dockerfile"
+      args = {
+        DB_PASSWORD = secret.db.value
+      }
+    }
+  }
+}
+`)
+	if err != nil {
+		t.Fatalf("ParseClusterConfig: %v", err)
+	}
+
+	desired := model.NewDesiredState(*cluster)
+	data := marshalDesired(t, desired)
+	if strings.Contains(string(data), "HELIOS304-BUILD-SNAPSHOT-SENTINEL") {
+		t.Fatal("desired state persisted sensitive value material")
+	}
+
+	restored, err := model.UnmarshalDesiredState(data)
+	if err != nil {
+		t.Fatalf("UnmarshalDesiredState: %v", err)
+	}
+	if err := validateDesiredSnapshot(restored); err != nil {
+		t.Fatalf("build-only named-secret desired snapshot must self-validate: %v", err)
+	}
+	if restored.Revision != desired.Revision {
+		t.Fatalf("revision changed across round trip: got %q, want %q", restored.Revision, desired.Revision)
+	}
+	rebuilt := restored.ToHCluster()
+	if got := rebuilt.Services[0].SecretBuildArgRefs["DB_PASSWORD"].CanonicalIdentity(); got != "apps/db/default/value" {
+		t.Fatalf("rebuilt service build-arg ref = %q", got)
+	}
+	if got := rebuilt.SecretRefs["api"].BuildArgs["DB_PASSWORD"].CanonicalIdentity(); got != "apps/db/default/value" {
+		t.Fatalf("rebuilt SecretRefs build-arg ref = %q", got)
+	}
+}
+
 func TestPlanAndApplyRejectMismatchedRevision(t *testing.T) {
 	l := newPlanTestLeader(t, genClusterConfig(), newRecordingProvider("docker"))
 	electTestLeader(t, l)

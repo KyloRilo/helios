@@ -575,6 +575,7 @@ func (ds *DesiredState) ToHServices() []HService {
 				Target:             r.Service.Build.Target,
 				SecretBuildArgRefs: r.Service.Build.SecretArgRefs,
 			}
+			svc.SecretBuildArgRefs = r.Service.Build.SecretArgRefs
 		}
 
 		if len(r.Service.Healthchecks) > 0 {

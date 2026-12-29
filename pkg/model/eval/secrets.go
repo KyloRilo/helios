@@ -1597,8 +1597,13 @@ func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope stri
 		if traversal.RootName() != "secret" {
 			continue
 		}
-		if skipDynamic && (len(traversal) < 3 || traversalHasDynamicIndex(traversal)) {
-			continue
+		if skipDynamic {
+			if name, ok := staticSecretTraversalName(traversal); ok {
+				if err := r.validateStaticSecretPrefix(name, scope, expr.Range()); err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		ref, err := referenceFromTraversal(traversal)
 		if err != nil {
@@ -1614,6 +1619,40 @@ func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope stri
 		if expr.Range().Start.Byte < inst.start {
 			return fmt.Errorf("forward secret reference %q", ref.ReferenceName())
 		}
+	}
+	return nil
+}
+
+func staticSecretTraversalName(traversal hcl.Traversal) (string, bool) {
+	if len(traversal) < 2 {
+		return "", false
+	}
+	nameStep, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return "", false
+	}
+	if len(traversal) >= 3 {
+		index, ok := traversal[2].(hcl.TraverseIndex)
+		if !ok || (index.Key.IsKnown() && !index.Key.IsNull()) {
+			return "", false
+		}
+	}
+	return nameStep.Name, true
+}
+
+func (r *EvalResult) validateStaticSecretPrefix(name, scope string, rng hcl.Range) error {
+	found := false
+	for _, inst := range r.instances[scope] {
+		if inst.ref.Name != name {
+			continue
+		}
+		found = true
+		if rng.Start.Byte < inst.start {
+			return fmt.Errorf("forward secret reference %q", inst.ref.ReferenceName())
+		}
+	}
+	if !found {
+		return fmt.Errorf("unknown secret reference %q", "secret."+name)
 	}
 	return nil
 }

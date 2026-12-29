@@ -501,6 +501,27 @@ cluster "prod" {
 	}
 }
 
+func TestLegacyPathWithEmbeddedCanonicalRootIsNotAmbiguous(t *testing.T) {
+	path := "secret/data/foo/data/helios/default/" + ClusterID("prod") + "/apps/db"
+	_, err := ParseClusterConfig(`
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    fields    = ["password"]
+  }
+  service "api" {
+    image = "x"
+    environment = {
+      LEGACY = "vault:` + path + `#password"
+    }
+  }
+}
+`)
+	if err != nil {
+		t.Fatalf("legacy path with embedded canonical-looking directory must not be rewritten: %v", err)
+	}
+}
+
 func TestSecretSyntaxRejectedOutsideClusterScope(t *testing.T) {
 	leader := `
 name  = "leader"

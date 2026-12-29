@@ -848,6 +848,37 @@ cluster "prod" {
 	}
 }
 
+func TestDynamicSecretEachIndexedForwardReferenceRejected(t *testing.T) {
+	src := `
+variable "specs" {
+  default = { app = "example" }
+}
+cluster "prod" {
+  dynamic "service" {
+    for_each = var.specs
+    labels   = [each.key]
+    content {
+      image = "nginx"
+      environment = {
+        TOKEN = secret.later[each.key].token
+      }
+    }
+  }
+  secret "later" {
+    for_each = var.specs
+    fields   = ["token"]
+  }
+}
+`
+	_, _, _, err := buildSecretTestContext(t, src)
+	if err == nil {
+		t.Fatal("expected dynamic each-indexed forward reference rejection")
+	}
+	if !strings.Contains(err.Error(), "forward secret reference") {
+		t.Fatalf("expected forward-reference error, got %v", err)
+	}
+}
+
 func TestSecretForwardReferenceRejected(t *testing.T) {
 	src := `
 variable "credentials" {

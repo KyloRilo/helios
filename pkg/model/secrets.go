@@ -113,12 +113,19 @@ func validateInlineSecretOwnership(clusterName string, declarations []SecretDecl
 func canonicalInlineBackendPath(path string) string {
 	path = normalizeVaultPath(path)
 	const root = "helios/default/"
-	if idx := strings.LastIndex(path, root); idx > 0 {
-		if before := path[:idx]; strings.HasSuffix(before, "/data/") {
-			return path[idx:]
-		}
+	const separator = "/data/" + root
+	if strings.HasPrefix(path, root) {
+		return path
 	}
-	return path
+	idx := strings.Index(path, separator)
+	if idx <= 0 {
+		return path
+	}
+	mount := path[:idx]
+	if strings.Contains(mount, "/") {
+		return path
+	}
+	return root + path[idx+len(separator):]
 }
 
 func canonicalBackendPath(clusterName, namespace, name string) string {
