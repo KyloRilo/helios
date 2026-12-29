@@ -211,6 +211,11 @@ func BuildEvalContextStructured(src []byte, filename string, overrides ...map[st
 		ctx.Variables[nsName] = cty.ObjectVal(safeObject(ns))
 	}
 
+	validationResult := &EvalResult{instances: instances}
+	if err := validationResult.ValidateSecretReferences(remainAfterObjects); err != nil {
+		return nil, err
+	}
+
 	warnings := collectLegacySecretWarnings(remainAfterObjects)
 
 	declarations := []SecretDeclaration{}
