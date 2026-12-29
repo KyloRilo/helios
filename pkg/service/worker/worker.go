@@ -405,8 +405,23 @@ func resultFenceProto(result *infra.TaskResult, template *pb.WorkerFence) *pb.Wo
 	return fence
 }
 
+func (w *WorkerService) signingKeyForID(keyID string) (infra.WorkerCoordinationKey, bool) {
+	current := w.keyring.Current
+	if keyID == "" || keyID == current.ID() {
+		return current, current.ID() != ""
+	}
+	if w.keyring.Previous != nil && keyID == w.keyring.Previous.ID() {
+		return *w.keyring.Previous, true
+	}
+	return infra.WorkerCoordinationKey{}, false
+}
+
 func (w *WorkerService) signFence(kind string, id infra.WorkerFenceIdentity, fence *pb.WorkerFence, resultID string) string {
-	if fence == nil || len(w.keyring.Current.ID()) == 0 {
+	if fence == nil {
+		return ""
+	}
+	signingKey, ok := w.signingKeyForID(fence.KeyId)
+	if !ok {
 		return ""
 	}
 	msg := infra.WorkerAuthMessage{
@@ -423,7 +438,7 @@ func (w *WorkerService) signFence(kind string, id infra.WorkerFenceIdentity, fen
 		HeartbeatSequence:     fence.HeartbeatSequence,
 		ResultID:              resultID,
 	}
-	proof, _ := infra.SignWorkerMessage(w.keyring.Current, msg)
+	proof, _ := infra.SignWorkerMessage(signingKey, msg)
 	return proof
 }
 
@@ -448,7 +463,11 @@ func (w *WorkerService) signResult(id infra.WorkerFenceIdentity, result *infra.T
 		PayloadSHA256:         result.PayloadSHA256,
 		ResultID:              result.ResultID,
 	}
-	proof, _ := infra.SignWorkerMessage(w.keyring.Current, msg)
+	signingKey, ok := w.signingKeyForID(result.KeyID)
+	if !ok {
+		return ""
+	}
+	proof, _ := infra.SignWorkerMessage(signingKey, msg)
 	return proof
 }
 

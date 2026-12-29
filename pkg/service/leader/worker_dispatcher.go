@@ -65,6 +65,7 @@ type WorkerDispatcher struct {
 
 	dispatches    map[string]*workerDispatchRecord
 	established   bool
+	establishMu   sync.Mutex
 	stopHeartbeat chan struct{}
 	heartbeatDone chan struct{}
 }
@@ -111,6 +112,20 @@ func (d *WorkerDispatcher) SetCoordinator(coord infra.WorkerResultCoordinator) {
 	defer d.mu.Unlock()
 	d.coord = coord
 	d.sink = coord
+}
+
+// ResetEstablishment clears process-local dispatch state when leadership is
+// lost. A later promotion must establish the worker again even when the
+// fencing generation is unchanged; the worker may have latched coordinator
+// loss while heartbeats were stopped.
+func (d *WorkerDispatcher) ResetEstablishment() {
+	d.establishMu.Lock()
+	defer d.establishMu.Unlock()
+	d.mu.Lock()
+	d.established = false
+	d.config.WorkerInstance = ""
+	d.dispatches = make(map[string]*workerDispatchRecord)
+	d.mu.Unlock()
 }
 
 func (d *WorkerDispatcher) Config() WorkerDispatcherConfig {
@@ -168,6 +183,12 @@ func (d *WorkerDispatcher) verifyEstablishResponse(resp *pb.CoordinatorEstablish
 }
 
 func (d *WorkerDispatcher) Establish(ctx context.Context) (*pb.CoordinatorEstablishResponse, error) {
+	d.establishMu.Lock()
+	defer d.establishMu.Unlock()
+	return d.establish(ctx)
+}
+
+func (d *WorkerDispatcher) establish(ctx context.Context) (*pb.CoordinatorEstablishResponse, error) {
 	d.mu.Lock()
 	if d.config.Keyring.Current.ID() == "" {
 		d.mu.Unlock()
@@ -240,17 +261,20 @@ func (d *WorkerDispatcher) Establish(ctx context.Context) (*pb.CoordinatorEstabl
 
 func (d *WorkerDispatcher) EnsureEstablished(ctx context.Context) error {
 	d.mu.Lock()
-	established := d.established
+	generation := d.config.Generation
 	d.mu.Unlock()
-	if established {
-		return nil
-	}
-	_, err := d.Establish(ctx)
-	return err
+	return d.EnsureGeneration(ctx, generation)
 }
 
 func (d *WorkerDispatcher) EstablishGeneration(ctx context.Context, generation, establishmentSeq, heartbeatSeq uint64) error {
+	d.establishMu.Lock()
+	defer d.establishMu.Unlock()
+
 	d.mu.Lock()
+	if d.established && generation <= d.config.Generation {
+		d.mu.Unlock()
+		return nil
+	}
 	d.config.Generation = generation
 	d.config.EstablishmentSequence = establishmentSeq
 	d.config.HeartbeatSequence = heartbeatSeq
@@ -258,7 +282,47 @@ func (d *WorkerDispatcher) EstablishGeneration(ctx context.Context, generation, 
 	d.config.WorkerInstance = ""
 	d.dispatches = make(map[string]*workerDispatchRecord)
 	d.mu.Unlock()
-	_, err := d.Establish(ctx)
+	_, err := d.establish(ctx)
+	return err
+}
+
+// EnsureGeneration establishes the exact generation needed by a newly
+// submitted operation. Concurrent lifecycle and dispatch paths serialize on
+// establishMu; a generation that is already current and established is a
+// no-op, while older generations may never replace a newer one.
+func (d *WorkerDispatcher) EnsureGeneration(ctx context.Context, generation uint64) error {
+	d.establishMu.Lock()
+	defer d.establishMu.Unlock()
+
+	d.mu.Lock()
+	if generation < d.config.Generation {
+		current := d.config.Generation
+		d.mu.Unlock()
+		return fmt.Errorf("%w: worker generation %d exceeds operation generation %d", infra.ErrStaleFencingToken, current, generation)
+	}
+	if generation > d.config.Generation {
+		d.config.Generation = generation
+		d.config.EstablishmentSequence++
+		if d.config.EstablishmentSequence == 0 {
+			d.config.EstablishmentSequence = 1
+		}
+		d.config.HeartbeatSequence = 1
+		d.established = false
+		d.config.WorkerInstance = ""
+		d.dispatches = make(map[string]*workerDispatchRecord)
+	}
+	if d.config.EstablishmentSequence == 0 {
+		d.config.EstablishmentSequence = 1
+	}
+	if d.config.HeartbeatSequence == 0 {
+		d.config.HeartbeatSequence = 1
+	}
+	if d.established {
+		d.mu.Unlock()
+		return nil
+	}
+	d.mu.Unlock()
+	_, err := d.establish(ctx)
 	return err
 }
 

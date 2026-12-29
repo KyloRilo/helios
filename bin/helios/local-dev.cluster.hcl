@@ -146,7 +146,7 @@ object "worker_cfg" {
   host                 = "${local.worker_names[each.value]}"
   port                 = 6331
   project_dir          = "/helios/project"
-  allowed_coordinators = local.leader_node_ids
+  allowed_coordinators = ${jsonencode(local.leader_node_ids)}
   heartbeat_interval   = "10s"
   heartbeat_timeout    = "30s"
   EOT
@@ -237,10 +237,12 @@ cluster "local-dev" {
         format("634%d", each.value) = "6331"
         format("222%d", each.value) = "2222"
       }
+      # Synthetic local-test key material only. Production operators must
+      # inject owner/operator-managed coordination keys out of band.
       volumes = {
         object.leader_cfg[each.value].path = "/helios/config/config.hcl"
-        "/var/run/docker.sock"             = "/var/run/docker.sock"
-        "/var/run/helios/secrets"          = "/run/secrets/helios"
+        "/var/run/docker.sock"                         = "/var/run/docker.sock"
+        "test/integration/testdata/local-dev-secrets" = "/run/secrets/helios"
       }
       env_file = "test/integration/testdata/local-dev-leader.env"
       environment = {
@@ -274,10 +276,12 @@ cluster "local-dev" {
       hostname   = local.worker_names[each.value]
       restart    = "always"
       entrypoint = "./worker-entrypoint.sh"
+      # Synthetic local-test key material only. Production operators must
+      # inject owner/operator-managed coordination keys out of band.
       volumes = {
         object.worker_cfg[each.value].path = "/helios/config/config.hcl"
-        "/var/run/docker.sock"             = "/var/run/docker.sock"
-        "/var/run/helios/secrets"          = "/run/secrets/helios"
+        "/var/run/docker.sock"                         = "/var/run/docker.sock"
+        "test/integration/testdata/local-dev-secrets" = "/run/secrets/helios"
       }
       env_file = "test/integration/testdata/local-dev-worker.env"
       environment = {

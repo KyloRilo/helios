@@ -15,10 +15,10 @@ import (
 
 type buildCoordinatorFake struct {
 	mu           sync.Mutex
-	operation     *model.Operation
-	dispatches    []infra.WorkerDispatchRequest
-	results       []infra.WorkerTaskResult
-	observations  []infra.WorkerResultObservation
+	operation    *model.Operation
+	dispatches   []infra.WorkerDispatchRequest
+	results      []infra.WorkerTaskResult
+	observations []infra.WorkerResultObservation
 }
 
 func (f *buildCoordinatorFake) Submit(context.Context, *model.Operation) (*infra.SubmittedOperation, error) {
@@ -271,4 +271,29 @@ func TestWorkerCoordination_StopIsIdempotent(t *testing.T) {
 	}, "initial establishment did not complete")
 	service.stopWorkerCoordination()
 	service.stopWorkerCoordination()
+}
+
+func TestWorkerCoordination_ReacquiresSameGeneration(t *testing.T) {
+	var leader atomic.Bool
+	leader.Store(true)
+	generation := atomic.Uint64{}
+	generation.Store(3)
+	service, fixture := newLifecycleLeader(t, &leader, &generation)
+
+	service.startWorkerCoordination()
+	waitForWorkerCondition(t, time.Second, func() bool {
+		return fixture.client.count("establish") == 1
+	}, "initial establishment did not complete")
+
+	leader.Store(false)
+	waitForWorkerCondition(t, time.Second, func() bool {
+		service.workerMu.Lock()
+		defer service.workerMu.Unlock()
+		return service.workerStop == nil
+	}, "leader loss did not stop coordination loop")
+
+	leader.Store(true)
+	waitForWorkerCondition(t, time.Second, func() bool {
+		return fixture.client.count("establish") >= 2
+	}, "reacquired leader did not re-establish the same generation")
 }
