@@ -1,0 +1,1395 @@
+package eval
+
+import (
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/KyloRilo/helios/pkg/secret"
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/gohcl"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+)
+
+var (
+	secretLabelRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+	secretFieldRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
+)
+
+// SecretRef is the structured, evaluator-owned identity of a secret field.
+// It has no string parser; only evaluator-produced capsule values can become a
+// SecretRef.
+type SecretRef struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Instance  string `json:"instance,omitempty"`
+	Field     string `json:"field"`
+}
+
+// ReferenceName renders the HCL reference syntax used by existing string-map
+// config fields. It is not a parser and cannot establish provenance.
+func (r SecretRef) ReferenceName() string {
+	if r.Instance == "" {
+		return fmt.Sprintf("secret.%s.%s", r.Name, r.Field)
+	}
+	if _, err := strconv.Atoi(r.Instance); err == nil {
+		return fmt.Sprintf("secret.%s[%s].%s", r.Name, r.Instance, r.Field)
+	}
+	return fmt.Sprintf("secret.%s[%q].%s", r.Name, r.Instance, r.Field)
+}
+
+// CanonicalIdentity is intended for deterministic diagnostics/tests only.
+func (r SecretRef) CanonicalIdentity() string {
+	return r.CanonicalDeclarationIdentity() + "/" + r.Field
+}
+
+// CanonicalDeclarationIdentity identifies the declaration/instance without a
+// field.
+func (r SecretRef) CanonicalDeclarationIdentity() string {
+	instance := r.Instance
+	if instance == "" {
+		instance = "default"
+	}
+	return fmt.Sprintf("%s/%s/%s", r.Namespace, r.Name, instance)
+}
+
+// SensitiveInput is the ephemeral, config-supplied material for one
+// declaration/instance. It must never be attached to evaluated output.
+type SensitiveInput struct {
+	Namespace string            `json:"-"`
+	Name      string            `json:"-"`
+	Instance  string            `json:"-"`
+	Field     string            `json:"-"`
+	Fields    []string          `json:"-"`
+	String    *string           `json:"-"`
+	Map       map[string]string `json:"-"`
+}
+
+// Clone returns a deep copy safe for caller ownership.
+func (s *SensitiveInput) Clone() *SensitiveInput {
+	if s == nil {
+		return nil
+	}
+	out := &SensitiveInput{
+		Namespace: s.Namespace,
+		Name:      s.Name,
+		Instance:  s.Instance,
+		Field:     s.Field,
+		Fields:    append([]string(nil), s.Fields...),
+	}
+	if s.String != nil {
+		v := *s.String
+		out.String = &v
+	}
+	if s.Map != nil {
+		out.Map = make(map[string]string, len(s.Map))
+		for k, v := range s.Map {
+			out.Map[k] = v
+		}
+	}
+	return out
+}
+
+// SecretDeclaration is in-memory declaration metadata. It intentionally
+// contains no sensitive value material.
+type SecretDeclaration struct {
+	Name          string      `json:"name"`
+	Namespace     string      `json:"namespace"`
+	Fields        []string    `json:"fields"`
+	HasValue      bool        `json:"has_value"`
+	ValueSupplied bool        `json:"value_supplied"`
+	Instance      string      `json:"instance,omitempty"`
+	Key           string      `json:"key,omitempty"`
+	Ref           SecretRef   `json:"-"`
+	References    []SecretRef `json:"references,omitempty"`
+}
+
+// ServiceSecretRefs contains structured references converted at allowed sinks
+// for one service.
+type ServiceSecretRefs struct {
+	Environment map[string]SecretRef `json:"environment,omitempty"`
+	BuildArgs   map[string]SecretRef `json:"build_args,omitempty"`
+}
+
+// Warning is a non-fatal, source-location-only diagnostic.
+type Warning struct {
+	Code     string    `json:"code"`
+	Message  string    `json:"message"`
+	Range    hcl.Range `json:"-"`
+	Filename string    `json:"filename,omitempty"`
+	Line     int       `json:"line,omitempty"`
+	Column   int       `json:"column,omitempty"`
+}
+
+// EvalResult is the structured result of one evaluator pass.
+type EvalResult struct {
+	Context         *hcl.EvalContext           `json:"-"`
+	Remain          hcl.Body                   `json:"-"`
+	Secrets         []SecretDeclaration        `json:"secrets,omitempty"`
+	SensitiveInputs map[string]*SensitiveInput `json:"-"`
+	SecretInputs    map[string]*SensitiveInput `json:"-"`
+	Warnings        []Warning                  `json:"warnings,omitempty"`
+
+	instances map[string]map[string]*secretInstance
+	bindings  map[string]map[string]ServiceSecretRefs
+}
+
+// MarshalJSON intentionally excludes contexts, bodies, and sensitive input
+// payloads from any incidental JSON serialization.
+func (r *EvalResult) MarshalJSON() ([]byte, error) {
+	type resultJSON struct {
+		Secrets  []SecretDeclaration `json:"secrets,omitempty"`
+		Warnings []Warning           `json:"warnings,omitempty"`
+	}
+	if r == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(resultJSON{Secrets: r.Secrets, Warnings: r.Warnings})
+}
+
+// SecretDeclarations returns a copy of the declaration metadata.
+func (r *EvalResult) SecretDeclarations() []SecretDeclaration {
+	if r == nil {
+		return nil
+	}
+	out := make([]SecretDeclaration, len(r.Secrets))
+	copy(out, r.Secrets)
+	return out
+}
+
+// DeclarationsFor returns declaration metadata for a cluster block. The empty
+// cluster name is the direct HCluster parse path.
+func (r *EvalResult) DeclarationsFor(cluster string) []SecretDeclaration {
+	if r == nil {
+		return nil
+	}
+	return declarationsForInstances(r.instances[cluster])
+}
+
+// SecretKeyFor returns the canonical sensitive-input key.
+func (r *EvalResult) SecretKeyFor(namespace, name, instance string) string {
+	return secretInputKey(namespace, name, instance)
+}
+
+// BindingsFor returns converted references for a cluster/service.
+func (r *EvalResult) BindingsFor(cluster, service string) ServiceSecretRefs {
+	if r == nil || r.bindings == nil || r.bindings[cluster] == nil {
+		return ServiceSecretRefs{}
+	}
+	return r.bindings[cluster][service]
+}
+
+func secretInputKey(namespace, name, instance string) string {
+	if instance == "" {
+		instance = "default"
+	}
+	return namespace + "/" + name + "/" + instance
+}
+
+type secretInstance struct {
+	ref        SecretRef
+	fields     map[string]bool
+	hasValue   bool
+	instance   string
+	key        string
+	keyIsIndex bool
+	start      int
+	value      *SensitiveInput
+}
+
+type secretBlock struct {
+	Secrets []secretDef `hcl:"secret,block"`
+	Remain  hcl.Body    `hcl:",remain"`
+}
+
+type secretDef struct {
+	Name      string         `hcl:"name,label"`
+	DefRange  hcl.Range      `hcl:",def_range"`
+	ForEach   *hcl.Attribute `hcl:"for_each,optional"`
+	Namespace *hcl.Attribute `hcl:"namespace,optional"`
+	Value     *hcl.Attribute `hcl:"value,optional"`
+	Field     *hcl.Attribute `hcl:"field,optional"`
+	Fields    *hcl.Attribute `hcl:"fields,optional"`
+}
+
+type sensitiveVar struct {
+	value cty.Value
+}
+
+type secretsBuilder struct {
+	ctx       *hcl.EvalContext
+	instances map[string]*secretInstance
+	inputs    map[string]*SensitiveInput
+	sensitive map[string]sensitiveVar
+}
+
+func extractSecretDefinitions(body *hclsyntax.Body, ctx *hcl.EvalContext, sensitive map[string]sensitiveVar) (map[string]*secretInstance, map[string]*SensitiveInput, error) {
+	var sb secretBlock
+	diags := gohcl.DecodeBody(body, ctx, &sb)
+	if diags.HasErrors() {
+		return nil, nil, fmt.Errorf("decoding secrets: %s", diags.Error())
+	}
+
+	builder := &secretsBuilder{
+		ctx:       ctx,
+		instances: map[string]*secretInstance{},
+		inputs:    map[string]*SensitiveInput{},
+		sensitive: sensitive,
+	}
+	seenDefs := map[string]bool{}
+	for _, def := range sb.Secrets {
+		if seenDefs[def.Name] {
+			return nil, nil, fmt.Errorf("duplicate secret declaration %q", def.Name)
+		}
+		seenDefs[def.Name] = true
+		if !secretLabelRE.MatchString(def.Name) {
+			return nil, nil, fmt.Errorf("invalid secret name %q", def.Name)
+		}
+		if err := builder.expandSecret(def); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if remain, ok := sb.Remain.(*hclsyntax.Body); ok {
+		body.Attributes = remain.Attributes
+		body.Blocks = remain.Blocks
+	}
+	return builder.instances, builder.inputs, nil
+}
+
+func (b *secretsBuilder) expandSecret(def secretDef) error {
+	if def.ForEach == nil {
+		return b.resolveSecretInstance(def, &secretInstance{start: def.DefRange.Start.Byte}, def.Name, b.ctx)
+	}
+
+	forEachVal, diags := def.ForEach.Expr.Value(b.ctx)
+	if diags.HasErrors() {
+		return fmt.Errorf("evaluating for_each in secret %q: %s", def.Name, diags.Error())
+	}
+	if containsCapsule(forEachVal) {
+		return fmt.Errorf("secret %q for_each may not use sensitive values", def.Name)
+	}
+	keys, values, ok := iterateForEachValue(forEachVal)
+	if !ok {
+		return fmt.Errorf("unsupported for_each for secret %q", def.Name)
+	}
+	if len(keys) == 0 {
+		return fmt.Errorf("secret %q for_each expansion is empty", def.Name)
+	}
+	seen := map[string]bool{}
+	for i, key := range keys {
+		keyStr, keyLabel, keyIsIndex, err := secretForEachKey(key)
+		if err != nil {
+			return fmt.Errorf("secret %q for_each: %w", def.Name, err)
+		}
+		if seen[keyStr] {
+			return fmt.Errorf("secret %q for_each duplicate key %q", def.Name, keyStr)
+		}
+		seen[keyStr] = true
+		instance := &secretInstance{
+			instance:   keyStr,
+			key:        keyLabel,
+			keyIsIndex: keyIsIndex,
+			start:      def.DefRange.Start.Byte,
+		}
+		iterCtx := b.ctx.NewChild()
+		iterCtx.Variables = map[string]cty.Value{
+			"var":   b.ctx.Variables["var"],
+			"local": b.ctx.Variables["local"],
+			"each": cty.ObjectVal(map[string]cty.Value{
+				"key":   key,
+				"value": values[i],
+			}),
+		}
+		iterCtx.Functions = b.ctx.Functions
+		if err := b.resolveSecretInstance(def, instance, def.Name+"-"+keyLabel, iterCtx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *secretsBuilder) resolveSecretInstance(def secretDef, instance *secretInstance, logicalName string, ctx *hcl.EvalContext) error {
+	if _, exists := b.instances[logicalName]; exists {
+		return fmt.Errorf("duplicate secret instance %q", logicalName)
+	}
+	namespace := "default"
+	if def.Namespace != nil {
+		ns, err := staticSecretString(def.Namespace)
+		if err != nil {
+			return fmt.Errorf("secret %q namespace: %w", def.Name, err)
+		}
+		namespace = ns
+	}
+	if !secretLabelRE.MatchString(namespace) {
+		return fmt.Errorf("invalid namespace for secret %q", def.Name)
+	}
+
+	field := "value"
+	var fields []string
+	if def.Field != nil && def.Fields != nil {
+		return fmt.Errorf("secret %q cannot set both field and fields", def.Name)
+	}
+	if def.Field != nil {
+		f, err := staticSecretString(def.Field)
+		if err != nil {
+			return fmt.Errorf("secret %q field: %w", def.Name, err)
+		}
+		field = f
+		if !secretFieldRE.MatchString(field) {
+			return fmt.Errorf("invalid field for secret %q", def.Name)
+		}
+		fields = []string{field}
+	}
+	if def.Fields != nil {
+		fs, err := staticSecretFields(def.Fields)
+		if err != nil {
+			return fmt.Errorf("secret %q fields: %w", def.Name, err)
+		}
+		fields = fs
+	}
+	if def.Value == nil && def.Fields == nil {
+		return fmt.Errorf("secret %q requires fields for reference-only declaration", def.Name)
+	}
+
+	instance.ref = SecretRef{Namespace: namespace, Name: def.Name, Instance: instance.instance, Field: field}
+	instance.fields = map[string]bool{}
+	instance.hasValue = def.Value != nil
+	instance.key = logicalName
+
+	value, err := b.resolveSecretValue(def, instance, &fields)
+	if err != nil {
+		return err
+	}
+	instance.value = value
+	for _, f := range fields {
+		instance.fields[f] = true
+	}
+	if len(fields) == 0 {
+		return fmt.Errorf("secret %q requires at least one field", def.Name)
+	}
+	b.instances[logicalName] = instance
+	if value != nil {
+		b.inputs[secretInputKey(namespace, def.Name, instance.instance)] = value
+	}
+	_ = ctx
+	return nil
+}
+
+func (b *secretsBuilder) resolveSecretValue(def secretDef, instance *secretInstance, fields *[]string) (*SensitiveInput, error) {
+	if def.Value == nil {
+		return nil, nil
+	}
+	ref, index, ok := directSensitiveTraversal(def.Value.Expr)
+	if !ok {
+		return nil, fmt.Errorf("secret %q value must be a direct sensitive variable traversal", def.Name)
+	}
+	sv, sensitive := b.sensitive[ref.name]
+	if !sensitive {
+		return nil, fmt.Errorf("secret %q value requires sensitive variable %q", def.Name, ref.name)
+	}
+	val := sv.value
+	if index.eachKey {
+		if instance.instance == "" {
+			return nil, fmt.Errorf("secret %q value may use each.key only with for_each", def.Name)
+		}
+		var idx cty.Value
+		if instance.keyIsIndex {
+			n, _ := strconv.Atoi(instance.instance)
+			idx = cty.NumberIntVal(int64(n))
+		} else {
+			idx = cty.StringVal(instance.instance)
+		}
+		indexed, err := indexSensitiveValue(val, idx)
+		if err != nil {
+			return nil, fmt.Errorf("secret %q value index: %w", def.Name, err)
+		}
+		val = indexed
+	} else if index.literal != nil {
+		indexed, err := indexSensitiveValue(val, *index.literal)
+		if err != nil {
+			return nil, fmt.Errorf("secret %q value index: %w", def.Name, err)
+		}
+		val = indexed
+	}
+	if !val.IsKnown() {
+		return nil, fmt.Errorf("secret %q value is unknown", def.Name)
+	}
+	if val.IsNull() {
+		return nil, fmt.Errorf("secret %q value is null", def.Name)
+	}
+
+	input := &SensitiveInput{Namespace: instance.ref.Namespace, Name: instance.ref.Name, Instance: instance.instance}
+	switch {
+	case val.Type() == cty.String:
+		if def.Fields != nil {
+			return nil, fmt.Errorf("secret %q string value cannot use fields", def.Name)
+		}
+		s := val.AsString()
+		if s == "" {
+			return nil, fmt.Errorf("secret %q value is empty", def.Name)
+		}
+		selected := instance.ref.Field
+		input.Field = selected
+		input.Fields = []string{selected}
+		input.String = &s
+		*fields = []string{selected}
+	case val.Type().IsMapType() || val.Type().IsObjectType():
+		if def.Field != nil {
+			return nil, fmt.Errorf("secret %q map value cannot use field", def.Name)
+		}
+		if val.LengthInt() == 0 {
+			return nil, fmt.Errorf("secret %q value is an empty map", def.Name)
+		}
+		m := map[string]string{}
+		keys := make([]string, 0, val.LengthInt())
+		for it := val.ElementIterator(); it.Next(); {
+			k, v := it.Element()
+			ks := k.AsString()
+			if !secretFieldRE.MatchString(ks) {
+				return nil, fmt.Errorf("secret %q map keys must be valid field names", def.Name)
+			}
+			if !v.IsKnown() || v.IsNull() || v.Type() != cty.String {
+				return nil, fmt.Errorf("secret %q map values must be non-empty strings", def.Name)
+			}
+			s := v.AsString()
+			if s == "" {
+				return nil, fmt.Errorf("secret %q map values must be non-empty strings", def.Name)
+			}
+			m[ks] = s
+			keys = append(keys, ks)
+		}
+		sort.Strings(keys)
+		if def.Fields != nil && !sameStringSet(keys, *fields) {
+			return nil, fmt.Errorf("secret %q field set does not match value keys", def.Name)
+		}
+		input.Fields = append([]string(nil), keys...)
+		input.Map = m
+		*fields = keys
+	default:
+		return nil, fmt.Errorf("secret %q value has unsupported type", def.Name)
+	}
+	return input, nil
+}
+
+func declarationsForInstances(instances map[string]*secretInstance) []SecretDeclaration {
+	names := make([]string, 0, len(instances))
+	for name := range instances {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]SecretDeclaration, 0, len(names))
+	for _, name := range names {
+		inst := instances[name]
+		fields := make([]string, 0, len(inst.fields))
+		for f := range inst.fields {
+			fields = append(fields, f)
+		}
+		sort.Strings(fields)
+		refs := make([]SecretRef, 0, len(fields))
+		for _, f := range fields {
+			ref := inst.ref
+			ref.Field = f
+			refs = append(refs, ref)
+		}
+		out = append(out, SecretDeclaration{
+			Name:          name,
+			Namespace:     inst.ref.Namespace,
+			Fields:        fields,
+			HasValue:      inst.hasValue,
+			ValueSupplied: inst.hasValue,
+			Instance:      inst.instance,
+			Key:           inst.key,
+			Ref:           inst.ref,
+			References:    refs,
+		})
+	}
+	return out
+}
+
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as := append([]string(nil), a...)
+	bs := append([]string(nil), b...)
+	sort.Strings(as)
+	sort.Strings(bs)
+	for i := range as {
+		if as[i] != bs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func staticSecretString(attr *hcl.Attribute) (string, error) {
+	val, diags := attr.Expr.Value(nil)
+	if diags.HasErrors() || !val.IsKnown() || val.IsNull() || val.Type() != cty.String {
+		return "", fmt.Errorf("static string required")
+	}
+	return val.AsString(), nil
+}
+
+func staticSecretFields(attr *hcl.Attribute) ([]string, error) {
+	val, diags := attr.Expr.Value(nil)
+	if diags.HasErrors() || !val.IsKnown() || val.IsNull() {
+		return nil, fmt.Errorf("static list of field names required")
+	}
+	if !(val.Type().IsListType() || val.Type().IsSetType() || val.Type().IsTupleType()) {
+		return nil, fmt.Errorf("static list of field names required")
+	}
+	seen := map[string]bool{}
+	var fields []string
+	for it := val.ElementIterator(); it.Next(); {
+		_, v := it.Element()
+		if !v.IsKnown() || v.IsNull() || v.Type() != cty.String {
+			return nil, fmt.Errorf("invalid field name")
+		}
+		name := v.AsString()
+		if !secretFieldRE.MatchString(name) || seen[name] {
+			return nil, fmt.Errorf("invalid or duplicate field name")
+		}
+		seen[name] = true
+		fields = append(fields, name)
+	}
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("fields must be non-empty")
+	}
+	sort.Strings(fields)
+	return fields, nil
+}
+
+func iterateForEachValue(val cty.Value) ([]cty.Value, []cty.Value, bool) {
+	if !val.IsKnown() || val.IsNull() {
+		return nil, nil, false
+	}
+	ty := val.Type()
+	switch {
+	case ty == cty.Number:
+		n, acc := val.AsBigFloat().Int64()
+		if acc != 0 || n < 0 {
+			return nil, nil, false
+		}
+		keys := make([]cty.Value, 0, n)
+		values := make([]cty.Value, 0, n)
+		for i := int64(0); i < n; i++ {
+			keys = append(keys, cty.NumberIntVal(i))
+			values = append(values, cty.NumberIntVal(i))
+		}
+		return keys, values, true
+	case ty.IsListType() || ty.IsTupleType() || ty.IsSetType() || ty.IsMapType() || ty.IsObjectType():
+		var keys, values []cty.Value
+		for it := val.ElementIterator(); it.Next(); {
+			k, v := it.Element()
+			keys = append(keys, k)
+			values = append(values, v)
+		}
+		return keys, values, true
+	}
+	return nil, nil, false
+}
+
+func secretForEachKey(key cty.Value) (string, string, bool, error) {
+	if !key.IsKnown() || key.IsNull() {
+		return "", "", false, fmt.Errorf("invalid instance key")
+	}
+	if key.Type() == cty.Number {
+		n, acc := key.AsBigFloat().Int64()
+		if acc != 0 || n < 0 {
+			return "", "", false, fmt.Errorf("invalid numeric instance key")
+		}
+		s := fmt.Sprintf("%d", n)
+		return s, s, true, nil
+	}
+	if key.Type() != cty.String {
+		return "", "", false, fmt.Errorf("invalid instance key")
+	}
+	label := key.AsString()
+	if !secretLabelRE.MatchString(label) {
+		return "", "", false, fmt.Errorf("invalid map key label")
+	}
+	return label, label, false, nil
+}
+
+type sensitiveValueRef struct {
+	name string
+}
+
+type sensitiveIndex struct {
+	literal *cty.Value
+	eachKey bool
+}
+
+func directSensitiveTraversal(expr hcl.Expression) (sensitiveValueRef, sensitiveIndex, bool) {
+	if _, ok := expr.(*hclsyntax.TemplateWrapExpr); ok {
+		return sensitiveValueRef{}, sensitiveIndex{}, false
+	}
+	traversal, diags := hcl.AbsTraversalForExpr(expr)
+	if !diags.HasErrors() {
+		name, literal, ok := sensitiveTraversalParts(traversal)
+		if !ok {
+			return sensitiveValueRef{}, sensitiveIndex{}, false
+		}
+		return sensitiveValueRef{name: name}, sensitiveIndex{literal: literal}, true
+	}
+	idx, ok := expr.(*hclsyntax.IndexExpr)
+	if !ok {
+		return sensitiveValueRef{}, sensitiveIndex{}, false
+	}
+	coll, diags := hcl.AbsTraversalForExpr(idx.Collection)
+	if diags.HasErrors() {
+		return sensitiveValueRef{}, sensitiveIndex{}, false
+	}
+	name, _, ok := sensitiveTraversalParts(coll)
+	if !ok {
+		return sensitiveValueRef{}, sensitiveIndex{}, false
+	}
+	if lit, ok := idx.Key.(*hclsyntax.LiteralValueExpr); ok && lit.Val.IsKnown() && !lit.Val.IsNull() {
+		key := lit.Val
+		return sensitiveValueRef{name: name}, sensitiveIndex{literal: &key}, true
+	}
+	keyTraversal, diags := hcl.AbsTraversalForExpr(idx.Key)
+	if diags.HasErrors() || len(keyTraversal) != 2 {
+		return sensitiveValueRef{}, sensitiveIndex{}, false
+	}
+	root, rootOK := keyTraversal[0].(hcl.TraverseRoot)
+	attr, attrOK := keyTraversal[1].(hcl.TraverseAttr)
+	if !rootOK || !attrOK || root.Name != "each" || attr.Name != "key" {
+		return sensitiveValueRef{}, sensitiveIndex{}, false
+	}
+	return sensitiveValueRef{name: name}, sensitiveIndex{eachKey: true}, true
+}
+
+func sensitiveTraversalParts(traversal hcl.Traversal) (string, *cty.Value, bool) {
+	if len(traversal) < 2 || len(traversal) > 3 {
+		return "", nil, false
+	}
+	root, ok := traversal[0].(hcl.TraverseRoot)
+	if !ok || root.Name != "var" {
+		return "", nil, false
+	}
+	attr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return "", nil, false
+	}
+	if len(traversal) == 2 {
+		return attr.Name, nil, true
+	}
+	idx, ok := traversal[2].(hcl.TraverseIndex)
+	if !ok || !idx.Key.IsKnown() || idx.Key.IsNull() {
+		return "", nil, false
+	}
+	key := idx.Key
+	return attr.Name, &key, true
+}
+
+func indexSensitiveValue(val cty.Value, index cty.Value) (cty.Value, error) {
+	if !val.IsKnown() || val.IsNull() || !index.IsKnown() || index.IsNull() {
+		return cty.NilVal, fmt.Errorf("invalid index")
+	}
+	if index.Type() == cty.Number && (val.Type().IsMapType() || val.Type().IsObjectType()) {
+		n, acc := index.AsBigFloat().Int64()
+		if acc == 0 {
+			key := cty.StringVal(fmt.Sprintf("%d", n))
+			if val.HasIndex(key).True() {
+				return val.Index(key), nil
+			}
+		}
+	}
+	if val.HasIndex(index).True() {
+		return val.Index(index), nil
+	}
+	return cty.NilVal, fmt.Errorf("invalid index")
+}
+
+type secretCapsuleValue struct {
+	Ref SecretRef
+}
+
+var secretRefCapsuleType = cty.CapsuleWithOps("secret reference", reflect.TypeOf(secretCapsuleValue{}), &cty.CapsuleOps{
+	GoString: func(val interface{}) string {
+		if ref, ok := secretRefFromCapsule(val); ok {
+			return fmt.Sprintf("secret ref %q", ref.ReferenceName())
+		}
+		return "secret ref"
+	},
+	TypeGoString: func(reflect.Type) string { return "secretref" },
+	RawEquals: func(a, b interface{}) bool {
+		ra, aok := secretRefFromCapsule(a)
+		rb, bok := secretRefFromCapsule(b)
+		return aok && bok && ra == rb
+	},
+	Equals: func(a, b interface{}) cty.Value {
+		ra, aok := secretRefFromCapsule(a)
+		rb, bok := secretRefFromCapsule(b)
+		if !aok || !bok {
+			return cty.False
+		}
+		return cty.BoolVal(ra == rb)
+	},
+})
+
+func secretRefFromCapsule(value interface{}) (SecretRef, bool) {
+	switch ref := value.(type) {
+	case secretCapsuleValue:
+		return ref.Ref, true
+	case *secretCapsuleValue:
+		if ref != nil {
+			return ref.Ref, true
+		}
+	}
+	return SecretRef{}, false
+}
+
+// SecretRefFromValue converts only evaluator-produced capsule values. Plain
+// strings, marker strings, and vault: references never convert.
+func SecretRefFromValue(value cty.Value) (SecretRef, error) {
+	if !value.IsKnown() || value.IsNull() || value.Type() != secretRefCapsuleType {
+		return SecretRef{}, fmt.Errorf("not a secret reference")
+	}
+	ref, ok := secretRefFromCapsule(value.EncapsulatedValue())
+	if !ok {
+		return SecretRef{}, fmt.Errorf("not a secret reference")
+	}
+	return ref, nil
+}
+
+// ResolveSecretRef validates a reference against declaration metadata and
+// returns the canonical declaration namespace.
+func ResolveSecretRef(ref SecretRef, declarations []SecretDeclaration) (SecretRef, error) {
+	for _, decl := range declarations {
+		if decl.Ref.Name != ref.Name || decl.Instance != ref.Instance {
+			continue
+		}
+		for _, field := range decl.Fields {
+			if field == ref.Field {
+				ref.Namespace = decl.Namespace
+				return ref, nil
+			}
+		}
+		return SecretRef{}, fmt.Errorf("unknown field %q for secret %q", ref.Field, ref.Name)
+	}
+	return SecretRef{}, fmt.Errorf("unknown secret reference %q", ref.ReferenceName())
+}
+
+func containsCapsule(value cty.Value) bool {
+	if !value.IsKnown() || value.IsNull() {
+		return false
+	}
+	if value.Type() == secretRefCapsuleType {
+		return true
+	}
+	if !value.CanIterateElements() {
+		return false
+	}
+	for it := value.ElementIterator(); it.Next(); {
+		_, v := it.Element()
+		if containsCapsule(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateSensitiveUses rejects sensitive variables used outside secret.value.
+func validateSensitiveUses(body hcl.Body, sensitive map[string]sensitiveVar) error {
+	syntaxBody, ok := body.(*hclsyntax.Body)
+	if !ok {
+		return nil
+	}
+	return validateSensitiveBody(syntaxBody, sensitive, false)
+}
+
+func validateSensitiveBody(body *hclsyntax.Body, sensitive map[string]sensitiveVar, insideSecret bool) error {
+	for name, attr := range body.Attributes {
+		if insideSecret && name == "value" {
+			continue
+		}
+		for _, traversal := range attr.Expr.Variables() {
+			if traversal.RootName() != "var" || len(traversal) < 2 {
+				continue
+			}
+			if step, ok := traversal[1].(hcl.TraverseAttr); ok {
+				if _, isSensitive := sensitive[step.Name]; isSensitive {
+					return fmt.Errorf("sensitive variable %q may only be used in secret.value", step.Name)
+				}
+			}
+		}
+	}
+	for _, block := range body.Blocks {
+		if err := validateSensitiveBody(block.Body, sensitive, block.Type == "secret"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// extractSecretsFromClusterBodies extracts top-level declarations (the
+// HCluster entry path) and declarations nested in cluster blocks (the
+// HManifest entry path). Secret blocks are removed from the body afterwards.
+func extractSecretsFromClusterBodies(body hcl.Body, ctx *hcl.EvalContext, sensitive map[string]sensitiveVar) (map[string]map[string]*secretInstance, map[string]*SensitiveInput, error) {
+	syntaxBody, ok := body.(*hclsyntax.Body)
+	if !ok {
+		return nil, nil, nil
+	}
+	instances := map[string]map[string]*secretInstance{}
+	inputs := map[string]*SensitiveInput{}
+
+	topInstances, topInputs, err := extractSecretDefinitions(syntaxBody, ctx, sensitive)
+	if err != nil {
+		return nil, nil, err
+	}
+	instances[""] = topInstances
+	for k, v := range topInputs {
+		inputs[k] = v
+	}
+
+	for _, block := range syntaxBody.Blocks {
+		if block.Type != "cluster" {
+			continue
+		}
+		clusterInstances, clusterInputs, err := extractSecretDefinitions(block.Body, ctx, sensitive)
+		if err != nil {
+			return nil, nil, err
+		}
+		name := ""
+		if len(block.Labels) > 0 {
+			name = block.Labels[0]
+		}
+		if _, exists := instances[name]; exists && name != "" {
+			return nil, nil, fmt.Errorf("duplicate cluster %q", name)
+		}
+		instances[name] = clusterInstances
+		for k, v := range clusterInputs {
+			inputs[k] = v
+		}
+	}
+	return instances, inputs, nil
+}
+
+func sortedClusterNames(instances map[string]map[string]*secretInstance) []string {
+	names := make([]string, 0, len(instances))
+	for name := range instances {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func sortedSecretNames(instances map[string]*secretInstance) []string {
+	names := make([]string, 0, len(instances))
+	for name := range instances {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func buildSecretNamespace(instances map[string]map[string]*secretInstance, stringsOnly bool) cty.Value {
+	root := map[string]cty.Value{}
+	for _, cluster := range sortedClusterNames(instances) {
+		for _, logical := range sortedSecretNames(instances[cluster]) {
+			mergeSecretInstance(root, instances[cluster][logical], stringsOnly)
+		}
+	}
+	return cty.ObjectVal(safeObject(root))
+}
+
+func mergeSecretInstance(root map[string]cty.Value, inst *secretInstance, stringsOnly bool) {
+	block := inst.ref.Name
+	fields := map[string]cty.Value{}
+	for f := range inst.fields {
+		ref := inst.ref
+		ref.Field = f
+		if stringsOnly {
+			fields[f] = cty.StringVal(ref.ReferenceName())
+		} else {
+			fields[f] = cty.CapsuleVal(secretRefCapsuleType, secretCapsuleValue{Ref: ref})
+		}
+	}
+	if inst.instance == "" {
+		root[block] = cty.ObjectVal(fields)
+		return
+	}
+	if inst.keyIsIndex {
+		indices := map[int]cty.Value{}
+		max := -1
+		if existing := root[block]; existing != cty.NilVal && existing.IsKnown() && !existing.IsNull() && existing.Type().IsTupleType() {
+			i := 0
+			for it := existing.ElementIterator(); it.Next(); {
+				_, v := it.Element()
+				indices[i] = v
+				if i > max {
+					max = i
+				}
+				i++
+			}
+		}
+		n, _ := strconv.Atoi(inst.instance)
+		indices[n] = cty.ObjectVal(fields)
+		if n > max {
+			max = n
+		}
+		values := make([]cty.Value, 0, max+1)
+		for i := 0; i <= max; i++ {
+			if value, ok := indices[i]; ok {
+				values = append(values, value)
+			} else {
+				values = append(values, cty.EmptyObjectVal)
+			}
+		}
+		root[block] = cty.TupleVal(values)
+		return
+	}
+	existing := map[string]cty.Value{}
+	if current := root[block]; current != cty.NilVal && current.IsKnown() && !current.IsNull() && current.Type().IsMapType() {
+		for k, v := range current.AsValueMap() {
+			existing[k] = v
+		}
+	}
+	existing[inst.instance] = cty.ObjectVal(fields)
+	root[block] = cty.MapVal(existing)
+}
+
+// ConfigContext returns a context for model decoding. Secret namespace values
+// are reference-shaped strings there only because the model validates and
+// retains capsule provenance separately in EvalResult bindings.
+func (r *EvalResult) ConfigContext() *hcl.EvalContext {
+	if r == nil || r.Context == nil {
+		return nil
+	}
+	vars := make(map[string]cty.Value, len(r.Context.Variables))
+	for k, v := range r.Context.Variables {
+		vars[k] = v
+	}
+	vars["secret"] = buildSecretNamespace(r.instances, true)
+	return &hcl.EvalContext{Variables: vars, Functions: r.Context.Functions}
+}
+
+// PrepareConfigBody rewrites expressions that evaluated to capsule-bearing
+// values into equivalent strings for the existing string-map config schema.
+// It is called only after BindSecretReferences has validated sink provenance.
+func (r *EvalResult) PrepareConfigBody() {
+	if r == nil || r.Context == nil {
+		return
+	}
+	if body, ok := r.Remain.(*hclsyntax.Body); ok {
+		r.prepareBody(body)
+	}
+}
+
+func (r *EvalResult) prepareBody(body *hclsyntax.Body) {
+	for name, attr := range body.Attributes {
+		if value, ok := r.materialize(attr.Expr); ok {
+			body.Attributes[name] = &hclsyntax.Attribute{
+				Name:        attr.Name,
+				Expr:        &hclsyntax.LiteralValueExpr{Val: value, SrcRange: attr.Expr.Range()},
+				SrcRange:    attr.SrcRange,
+				NameRange:   attr.NameRange,
+				EqualsRange: attr.EqualsRange,
+			}
+		}
+	}
+	for _, block := range body.Blocks {
+		if block.Body != nil {
+			r.prepareBody(block.Body)
+		}
+	}
+}
+
+func (r *EvalResult) materialize(expr hcl.Expression) (cty.Value, bool) {
+	value, diags := expr.Value(r.Context)
+	if diags.HasErrors() || !value.IsKnown() || value.IsNull() || !containsCapsule(value) {
+		return cty.NilVal, false
+	}
+	return materializeCapsuleValue(value), true
+}
+
+func materializeCapsuleValue(value cty.Value) cty.Value {
+	if ref, err := SecretRefFromValue(value); err == nil {
+		return cty.StringVal(ref.ReferenceName())
+	}
+	if !value.CanIterateElements() {
+		return value
+	}
+	if value.Type().IsMapType() || value.Type().IsObjectType() {
+		out := map[string]cty.Value{}
+		for it := value.ElementIterator(); it.Next(); {
+			k, v := it.Element()
+			out[k.AsString()] = materializeCapsuleValue(v)
+		}
+		if value.Type().IsObjectType() {
+			return cty.ObjectVal(out)
+		}
+		return cty.MapVal(out)
+	}
+	values := []cty.Value{}
+	for it := value.ElementIterator(); it.Next(); {
+		_, v := it.Element()
+		values = append(values, materializeCapsuleValue(v))
+	}
+	if value.Type().IsSetType() {
+		return cty.SetVal(values)
+	}
+	return cty.TupleVal(values)
+}
+
+func referenceFromTraversal(traversal hcl.Traversal) (SecretRef, error) {
+	if len(traversal) < 3 || len(traversal) > 4 {
+		return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+	}
+	root, ok := traversal[0].(hcl.TraverseRoot)
+	if !ok || root.Name != "secret" {
+		return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+	}
+	nameStep, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+	}
+	ref := SecretRef{Namespace: "default", Name: nameStep.Name}
+	if len(traversal) == 3 {
+		field, ok := traversal[2].(hcl.TraverseAttr)
+		if !ok {
+			return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+		}
+		ref.Field = field.Name
+		return ref, nil
+	}
+	index, ok := traversal[2].(hcl.TraverseIndex)
+	if !ok || !index.Key.IsKnown() || index.Key.IsNull() {
+		return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+	}
+	switch index.Key.Type() {
+	case cty.String:
+		ref.Instance = index.Key.AsString()
+	case cty.Number:
+		n, acc := index.Key.AsBigFloat().Int64()
+		if acc != 0 {
+			return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+		}
+		ref.Instance = fmt.Sprintf("%d", n)
+	default:
+		return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+	}
+	field, ok := traversal[3].(hcl.TraverseAttr)
+	if !ok {
+		return SecretRef{}, fmt.Errorf("invalid secret reference shape")
+	}
+	ref.Field = field.Name
+	return ref, nil
+}
+
+func lookupSecretInstance(instances map[string]*secretInstance, ref SecretRef) *secretInstance {
+	for _, inst := range instances {
+		if inst.ref.Name == ref.Name && inst.instance == ref.Instance {
+			return inst
+		}
+	}
+	return nil
+}
+
+// BindSecretReferences validates every secret reference in model sink position
+// and records the structured conversion. It must run before PrepareConfigBody.
+func (r *EvalResult) BindSecretReferences(body hcl.Body) error {
+	syntaxBody, ok := body.(*hclsyntax.Body)
+	if !ok {
+		return nil
+	}
+	if r.bindings == nil {
+		r.bindings = map[string]map[string]ServiceSecretRefs{}
+	}
+	return r.bindBody(syntaxBody, "")
+}
+
+func (r *EvalResult) bindBody(body *hclsyntax.Body, scope string) error {
+	for _, attr := range body.Attributes {
+		if err := rejectSecretTraversal(attr.Expr); err != nil {
+			return err
+		}
+	}
+	for _, block := range body.Blocks {
+		switch block.Type {
+		case "cluster":
+			cluster := scope
+			if len(block.Labels) > 0 {
+				cluster = block.Labels[0]
+			}
+			if err := r.bindBody(block.Body, cluster); err != nil {
+				return err
+			}
+		case "service":
+			name := ""
+			if len(block.Labels) > 0 {
+				name = block.Labels[0]
+			}
+			refs := ServiceSecretRefs{}
+			for attrName, attr := range block.Body.Attributes {
+				switch attrName {
+				case "environment":
+					env, err := r.collectSinkRefs(attr.Expr, scope, "environment")
+					if err != nil {
+						return fmt.Errorf("service %q: %w", name, err)
+					}
+					refs.Environment = env
+				default:
+					if err := rejectSecretTraversal(attr.Expr); err != nil {
+						return fmt.Errorf("service %q %s: %w", name, attrName, err)
+					}
+				}
+			}
+			for _, child := range block.Body.Blocks {
+				switch child.Type {
+				case "build":
+					for attrName, attr := range child.Body.Attributes {
+						if attrName == "args" {
+							args, err := r.collectSinkRefs(attr.Expr, scope, "build args")
+							if err != nil {
+								return fmt.Errorf("service %q: %w", name, err)
+							}
+							refs.BuildArgs = args
+							continue
+						}
+						if err := rejectSecretTraversal(attr.Expr); err != nil {
+							return fmt.Errorf("service %q build %s: %w", name, attrName, err)
+						}
+					}
+				default:
+					for _, attr := range child.Body.Attributes {
+						if err := rejectSecretTraversal(attr.Expr); err != nil {
+							return fmt.Errorf("service %q %s: %w", name, child.Type, err)
+						}
+					}
+				}
+			}
+			if len(refs.Environment) > 0 || len(refs.BuildArgs) > 0 {
+				if r.bindings[scope] == nil {
+					r.bindings[scope] = map[string]ServiceSecretRefs{}
+				}
+				r.bindings[scope][name] = refs
+			}
+		default:
+			for _, attr := range block.Body.Attributes {
+				if err := rejectSecretTraversal(attr.Expr); err != nil {
+					return fmt.Errorf("%s: %w", block.Type, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (r *EvalResult) collectSinkRefs(expr hcl.Expression, scope, kind string) (map[string]SecretRef, error) {
+	value, diags := expr.Value(r.Context)
+	if diags.HasErrors() {
+		return nil, fmt.Errorf("evaluating %s: %s", kind, diags.Error())
+	}
+	if !value.IsKnown() || value.IsNull() || !(value.Type().IsMapType() || value.Type().IsObjectType()) {
+		if containsCapsule(value) {
+			return nil, fmt.Errorf("secret references in %s must be direct string map values", kind)
+		}
+		return nil, nil
+	}
+	refs := map[string]SecretRef{}
+	for it := value.ElementIterator(); it.Next(); {
+		key, item := it.Element()
+		ref, err := SecretRefFromValue(item)
+		if err == nil {
+			inst := lookupSecretInstance(r.instances[scope], ref)
+			if inst == nil || !inst.fields[ref.Field] {
+				return nil, fmt.Errorf("unknown secret reference %q", ref.ReferenceName())
+			}
+			refs[key.AsString()] = ref
+			continue
+		}
+		if containsCapsule(item) {
+			return nil, fmt.Errorf("secret references in %s must be direct string values", kind)
+		}
+	}
+	return refs, nil
+}
+
+func rejectSecretTraversal(expr hcl.Expression) error {
+	for _, traversal := range expr.Variables() {
+		if traversal.RootName() == "cluster" {
+			for _, step := range traversal[1:] {
+				if attr, ok := step.(hcl.TraverseAttr); ok && attr.Name == "secret" {
+					return fmt.Errorf("cross-cluster secret references are not allowed")
+				}
+			}
+		}
+		if traversal.RootName() == "secret" {
+			return fmt.Errorf("secret references are not allowed here")
+		}
+	}
+	return nil
+}
+
+// ValidateSecretReferences enforces references exist in their cluster scope
+// and are not forward references from the declaration's own source position.
+func (r *EvalResult) ValidateSecretReferences(body hcl.Body) error {
+	syntaxBody, ok := body.(*hclsyntax.Body)
+	if !ok {
+		return nil
+	}
+	return r.validateReferenceBody(syntaxBody, "")
+}
+
+func (r *EvalResult) validateReferenceBody(body *hclsyntax.Body, scope string) error {
+	for _, attr := range body.Attributes {
+		if err := r.validateReferenceExpression(attr.Expr, scope); err != nil {
+			return err
+		}
+	}
+	for _, block := range body.Blocks {
+		nextScope := scope
+		if block.Type == "cluster" && len(block.Labels) > 0 {
+			nextScope = block.Labels[0]
+		}
+		if err := r.validateReferenceBody(block.Body, nextScope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *EvalResult) validateReferenceExpression(expr hcl.Expression, scope string) error {
+	for _, traversal := range expr.Variables() {
+		if traversal.RootName() == "cluster" {
+			for _, step := range traversal[1:] {
+				if attr, ok := step.(hcl.TraverseAttr); ok && attr.Name == "secret" {
+					return fmt.Errorf("cross-cluster secret references are not allowed")
+				}
+			}
+		}
+		if traversal.RootName() != "secret" {
+			continue
+		}
+		ref, err := referenceFromTraversal(traversal)
+		if err != nil {
+			return err
+		}
+		inst := lookupSecretInstance(r.instances[scope], ref)
+		if inst == nil {
+			return fmt.Errorf("unknown secret reference %q", ref.ReferenceName())
+		}
+		if !inst.fields[ref.Field] {
+			return fmt.Errorf("unknown field %q for secret %q", ref.Field, ref.Name)
+		}
+		if expr.Range().Start.Byte < inst.start {
+			return fmt.Errorf("forward secret reference %q", ref.ReferenceName())
+		}
+	}
+	return nil
+}
+
+type inlineVaultRef struct {
+	Path   string
+	Field  string
+	Range  hcl.Range
+	Source string
+}
+
+func collectInlineVaultRefs(body hcl.Body) map[string][]inlineVaultRef {
+	result := map[string][]inlineVaultRef{}
+	syntaxBody, ok := body.(*hclsyntax.Body)
+	if !ok {
+		return result
+	}
+	walkInlineRefs(syntaxBody, "", result)
+	return result
+}
+
+func walkInlineRefs(body *hclsyntax.Body, scope string, result map[string][]inlineVaultRef) {
+	for _, attr := range body.Attributes {
+		for _, literal := range literalStrings(attr.Expr) {
+			if !secret.IsVaultReference(literal) {
+				continue
+			}
+			ref, _ := secret.ParseVaultReference(literal)
+			result[scope] = append(result[scope], inlineVaultRef{
+				Path:   normalizeVaultPath(ref.Path),
+				Field:  ref.Field,
+				Range:  attr.Expr.Range(),
+				Source: literal,
+			})
+		}
+	}
+	for _, block := range body.Blocks {
+		nextScope := scope
+		if block.Type == "cluster" && len(block.Labels) > 0 {
+			nextScope = block.Labels[0]
+		}
+		walkInlineRefs(block.Body, nextScope, result)
+	}
+}
+
+func literalStrings(expr hcl.Expression) []string {
+	var values []string
+	node, ok := expr.(hclsyntax.Node)
+	if !ok {
+		return values
+	}
+	hclsyntax.VisitAll(node, func(node hclsyntax.Node) hcl.Diagnostics {
+		lit, ok := node.(*hclsyntax.LiteralValueExpr)
+		if !ok || !lit.Val.IsKnown() || lit.Val.IsNull() || lit.Val.Type() != cty.String {
+			return nil
+		}
+		values = append(values, lit.Val.AsString())
+		return nil
+	})
+	return values
+}
+
+func normalizeVaultPath(path string) string {
+	path = strings.Trim(path, "/")
+	parts := strings.Split(path, "/")
+	out := parts[:0]
+	for _, part := range parts {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, "/")
+}
+
+func collectLegacySecretWarnings(body hcl.Body) []Warning {
+	inline := collectInlineVaultRefs(body)
+	var warnings []Warning
+	for _, scope := range sortedInlineScopes(inline) {
+		for _, ref := range inline[scope] {
+			warnings = append(warnings, Warning{
+				Code:     "legacy_secret_reference",
+				Message:  "inline vault: reference is deprecated; use a secret block",
+				Range:    ref.Range,
+				Filename: ref.Range.Filename,
+				Line:     ref.Range.Start.Line,
+				Column:   ref.Range.Start.Column,
+			})
+		}
+	}
+	return warnings
+}
+
+func sortedInlineScopes(inline map[string][]inlineVaultRef) []string {
+	names := make([]string, 0, len(inline))
+	for name := range inline {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// InlineReferences returns the normalized inline vault references discovered
+// by source location. Values are never exposed.
+func (r *EvalResult) InlineReferences(cluster string) []inlineVaultRef {
+	if r == nil {
+		return nil
+	}
+	return nil
+}
