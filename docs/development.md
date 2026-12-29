@@ -197,7 +197,7 @@ This tests that the dependency graph correctly orders operations (level 0: redis
 
 `test/integration/local_dev_cluster_test.go` (`TestLocalDevClusterLifecycle`) performs a full end-to-end test of the local-dev cluster bootstrap:
 
-1. Builds the CLI binary and removes local `.helios` state from the project root, manifest, and integration-test working directories so repeated runs cannot reuse durable operations
+1. Builds the CLI binary, removes stale local-dev containers (including the short-lived `helios-bootstrap` container), and removes local `.helios` state from the project root, manifest, and integration-test working directories so repeated runs cannot reuse durable operations
 2. Runs the bootstrap manifest with `host_dir` and `cluster_manifest` pointing at the local-dev fixture. Synthetic test-only Vault/Consul tokens live in `test/integration/testdata/*.env` and are attached with `env_file`; do not replace them with real credentials or inline sensitive literals
 3. Waits up to 5 minutes for all 10 containers to come up (vault, otel, 3 consul, 3 leaders, 2 workers)
 4. Runs post-startup validators:
@@ -207,8 +207,10 @@ This tests that the dependency graph correctly orders operations (level 0: redis
    - **VaultHealthy** — vault responds 200 on health endpoint
    - **BootstrapLeaderAlive** — helios-1 is running without excessive restarts
    - **StateFileExists** — cluster state exists in file or consul KV
-5. Runs `helios down` and verifies all containers are removed
+5. Runs `helios down` and verifies all containers, including the exited bootstrap container, are removed
 
-The `env_file` paths resolve relative to the invoking project root and must remain mounted at `/helios/project` inside the bootstrap leader; running the manifest from an unrelated working directory requires equivalent path remapping. The lifecycle currently reaches all startup validators; teardown is blocked by the pre-existing Proto.Actor `Gossiper.SetState` nil-pointer panic after `helios down` starts an actor client (`pkg/controller/actor/actor.go:65`).
+The `env_file` paths resolve relative to the invoking project root and must remain mounted at `/helios/project` inside the bootstrap leader; running the manifest from an unrelated working directory requires equivalent path remapping.
+
+`TestDockerfilesBuildFromRepositoryContext` builds both `bin/docker/leader.Dockerfile` and `bin/docker/worker.Dockerfile` from the repository root. The Dockerfiles copy `internal/` into the build context because package tests under `pkg/` import `internal/testutil/httpfake`; without it, `go mod tidy` treats the local module path as an external dependency and the image build fails. Keeping the copy in both images makes the regression surface before the longer lifecycle and metrics-smoke tests.
 
 Skipped in `-short` mode. Requires Docker daemon access. Run via `make integration`.
