@@ -52,15 +52,15 @@ variable "db_password" {
   default   = "` + evalStringSentinel + `"
 }
 
+secret "db" {
+  value = var.db_password
+}
+
 direct       = secret.db.value
 string_form  = "secret.db.value"
 vault_form   = "vault:secret/data/db#password"
 marker_form  = "[REDACTED]"
 object_form  = { ref = "secret.db.value" }
-
-secret "db" {
-  value = var.db_password
-}
 `
 	ctx, body, result, err := buildSecretTestContext(t, src)
 	if err != nil {
