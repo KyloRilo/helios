@@ -168,12 +168,16 @@ func BuildEvalContextStructured(src []byte, filename string, overrides ...map[st
 		if v.Sensitive {
 			sensitive[v.Name] = sensitiveVar{value: val}
 		}
-		// Sensitive values are only placed into the var namespace when
-		// there is no safer path; the secret extraction path reads the
-		// original value directly and validation rejects other uses.
+		// Sensitive values are only placed into the var namespace so
+		// secret.value can use them. All other uses are rejected before
+		// locals/objects/dynamic blocks are evaluated.
 		varNamespace[v.Name] = val
 	}
 	ctx.Variables["var"] = cty.ObjectVal(safeObject(varNamespace))
+
+	if err := validateSensitiveUses(remainAfterVars, sensitive); err != nil {
+		return nil, err
+	}
 
 	locals, remainAfterLocals, err := extractLocals(remainAfterVars, ctx)
 	if err != nil {
