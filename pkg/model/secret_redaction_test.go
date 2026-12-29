@@ -391,4 +391,39 @@ func TestSecretRedaction_RecordObservationKeepsLiveProviderID(t *testing.T) {
 	}
 }
 
+func TestSecretRedaction_NamedReferencesPreserveValidatedRefs(t *testing.T) {
+	cluster := HCluster{
+		Name: "prod",
+		Secrets: []SecretDeclaration{{
+			Name:      "db",
+			Namespace: "apps",
+			Fields:    []string{"password"},
+			Ref:       SecretRef{Namespace: "apps", Name: "db", Field: "password"},
+		}},
+		Services: []HService{{
+			Name:  "app",
+			Image: "nginx",
+			Environment: map[string]string{
+				"DB_PASSWORD_REF": "secret.db.password",
+				"DB_PASSWORD":     modelSecretSentinel,
+			},
+			SecretEnvRefs: map[string]SecretRef{
+				"DB_PASSWORD_REF": {Namespace: "apps", Name: "db", Field: "password"},
+			},
+		}},
+	}
+	desired := NewDesiredState(cluster)
+	data, err := json.Marshal(desired)
+	if err != nil {
+		t.Fatalf("marshal desired: %v", err)
+	}
+	assertModelNoSecret(t, string(data), modelSecretSentinel)
+	if !strings.Contains(string(data), "secret.db.password") {
+		t.Fatal("validated reference was not preserved")
+	}
+	if env := desired.ResourceMap()["app"].Service.Environment; env["DB_PASSWORD"] != secret.Marker {
+		t.Fatal("sensitive literal was not redacted")
+	}
+}
+
 func testTime() (t time.Time) { return time.Unix(1, 0).UTC() }

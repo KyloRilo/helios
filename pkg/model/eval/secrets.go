@@ -872,6 +872,20 @@ func containsCapsule(value cty.Value) bool {
 	return false
 }
 
+func sensitiveVariableUsed(expr hcl.Expression, sensitive map[string]sensitiveVar) (string, bool) {
+	for _, traversal := range expr.Variables() {
+		if traversal.RootName() != "var" || len(traversal) < 2 {
+			continue
+		}
+		if step, ok := traversal[1].(hcl.TraverseAttr); ok {
+			if _, isSensitive := sensitive[step.Name]; isSensitive {
+				return step.Name, true
+			}
+		}
+	}
+	return "", false
+}
+
 // validateSensitiveUses rejects sensitive variables used outside secret.value.
 func validateSensitiveUses(body hcl.Body, sensitive map[string]sensitiveVar) error {
 	syntaxBody, ok := body.(*hclsyntax.Body)

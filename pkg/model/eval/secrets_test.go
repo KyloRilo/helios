@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	evalStringSentinel = "HELIOS304-SYNTHETIC-STRING-7f3a91c2"
-	evalMapSentinel    = "HELIOS304-SYNTHETIC-MAP-41bd72e9"
+	evalStringSentinel   = "HELIOS304-SYNTHETIC-STRING-7f3a91c2"
+	evalMapSentinel      = "HELIOS304-SYNTHETIC-MAP-41bd72e9"
 	evalOverrideSentinel = "HELIOS304-SYNTHETIC-OVERRIDE-8c14aa51"
 )
 
@@ -68,11 +68,11 @@ object_form  = { ref = "secret.db.value" }
 	}
 
 	var out struct {
-		Direct     cty.Value          `hcl:"direct"`
-		StringForm string             `hcl:"string_form"`
-		VaultForm  string             `hcl:"vault_form"`
-		MarkerForm string             `hcl:"marker_form"`
-		ObjectForm map[string]string  `hcl:"object_form"`
+		Direct     cty.Value         `hcl:"direct"`
+		StringForm string            `hcl:"string_form"`
+		VaultForm  string            `hcl:"vault_form"`
+		MarkerForm string            `hcl:"marker_form"`
+		ObjectForm map[string]string `hcl:"object_form"`
 		Clusters   []struct {
 			Name string `hcl:"name,label"`
 		} `hcl:"cluster,block"`
@@ -225,6 +225,8 @@ func TestSensitiveVariableDirectUseRejected(t *testing.T) {
 		{"service env", `cluster "prod" { service "app" { image = "nginx" environment = { TOKEN = var.credentials } } }`},
 		{"namespace", `cluster "prod" { secret "db" { namespace = var.credentials fields = ["value"] } }`},
 		{"field", `cluster "prod" { secret "db" { field = var.credentials fields = [] } }`},
+		{"fields", `cluster "prod" { secret "db" { fields = [var.credentials] } }`},
+		{"for_each", `cluster "prod" { secret "db" { for_each = [var.credentials] value = var.credentials } }`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,11 +533,11 @@ cluster "prod" {
 		t.Fatalf("map sensitive input not isolated: %#v", input)
 	}
 	for name, value := range map[string]string{
-		"raw":         evalMapSentinel,
-		"base64":      base64.StdEncoding.EncodeToString([]byte(evalMapSentinel)),
-		"base64url":   base64.RawURLEncoding.EncodeToString([]byte(evalMapSentinel)),
-		"urlquery":    url.QueryEscape(evalMapSentinel),
-		"urlpath":     url.PathEscape(evalMapSentinel),
+		"raw":       evalMapSentinel,
+		"base64":    base64.StdEncoding.EncodeToString([]byte(evalMapSentinel)),
+		"base64url": base64.RawURLEncoding.EncodeToString([]byte(evalMapSentinel)),
+		"urlquery":  url.QueryEscape(evalMapSentinel),
+		"urlpath":   url.PathEscape(evalMapSentinel),
 	} {
 		data, err := json.Marshal(result)
 		if err != nil {
