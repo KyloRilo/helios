@@ -93,6 +93,69 @@ func TestReview_NonSensitiveNamedRefsNeverReachProvider(t *testing.T) {
 	}
 }
 
+func TestReview_MixedLegacyAndNamedRefsNeverCallResolver(t *testing.T) {
+	const legacyRef = "vault:secret/data/db#password"
+	cases := []struct {
+		name    string
+		desired func() *model.DesiredState
+	}{
+		{
+			name: "environment",
+			desired: func() *model.DesiredState {
+				ds := reviewNonSensitiveNamedEnvDesired()
+				ds.Resources[0].Service.Environment["DB_PASSWORD"] = legacyRef
+				ds.Revision = model.ConfigRevision(ds.ToHCluster())
+				return ds
+			},
+		},
+		{
+			name: "build arg",
+			desired: func() *model.DesiredState {
+				ds := reviewNonSensitiveNamedBuildDesired()
+				ds.Resources[0].Service.Build.Args["DB_PASSWORD"] = legacyRef
+				ds.Revision = model.ConfigRevision(ds.ToHCluster())
+				return ds
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 100; i++ {
+				resolver := &countingResolver{values: map[string]string{
+					legacyRef: execSecretSentinel,
+				}}
+				var providerCalls atomic.Int32
+				provider := &execProvider{
+					name:  "docker",
+					types: []compute.ResourceType{compute.ResContainer},
+					createFn: func(_ context.Context, _ *compute.Node) (string, error) {
+						providerCalls.Add(1)
+						return "id-app", nil
+					},
+				}
+				executor := NewPlanExecutor(newExecRC(provider), WithSecretResolver(resolver))
+				state := &model.ClusterResourceState{ClusterName: "prod"}
+				plan := NewInfraPlanner().Plan(tc.desired(), state, nil)
+				if plan.Err != nil {
+					t.Fatalf("mixed refs must remain plannable until #306: %v", plan.Err)
+				}
+
+				result := executor.Execute(t.Context(), plan, state)
+
+				if resolver.calls.Load() != 0 {
+					t.Fatalf("iteration %d: legacy resolver called before named-ref rejection", i)
+				}
+				if providerCalls.Load() != 0 {
+					t.Fatalf("iteration %d: provider called for a mixed legacy/named map", i)
+				}
+				if !result.HasFailures() {
+					t.Fatalf("iteration %d: mixed named refs must fail closed", i)
+				}
+			}
+		})
+	}
+}
+
 func reviewInvalidPlan() *InfraPlan {
 	desired := reviewNonSensitiveNamedEnvDesired()
 	desired.Resources[0].Service.Environment["PUBLIC"] = execSecretSentinel
