@@ -1009,6 +1009,51 @@ func TestRunPlanRejectsDifferentCurrentCluster(t *testing.T) {
 	}
 }
 
+func TestCLIPlanAndApplyNamedSecretSnapshotEndToEnd(t *testing.T) {
+	manifest := helios305CLIManifest(t, "HELIOS305-ENV-7f3a91", "HELIOS305-BUILD-9c4e28")
+
+	var planReq *pb.PlanUpdateRequest
+	var applyReq *pb.ApplyPlanRequest
+	base := &fakeApplyClient{apply: &pb.OperationResponse{Success: true}}
+	client := &recordingApplyClient{
+		fake: base,
+		onPlan: func(req *pb.PlanUpdateRequest) {
+			planReq = req
+			base.plan = boundPlanResponse(req, true,
+				"create 1, update 0, replace 0, delete 0, noop 0, unknown 0",
+				&pb.PlanAction{Name: "api", Op: "create", Reason: "new resource", Level: 0})
+		},
+		onApply: func(req *pb.ApplyPlanRequest) {
+			applyReq = req
+			base.apply.DesiredRevision = req.DesiredRevision
+			base.apply.SnapshotSha256 = req.SnapshotSha256
+		},
+	}
+	withFakeApply(t, client)
+
+	output, err := captureStdout(t, func() error {
+		return runApply([]string{manifest}, nil, nil)
+	})
+	if err != nil {
+		t.Fatalf("runApply: %v", err)
+	}
+	assertCLINoSecretForms(t, output, "HELIOS305-ENV-7f3a91", "HELIOS305-BUILD-9c4e28")
+	if planReq == nil || applyReq == nil {
+		t.Fatalf("missing plan/apply requests: %#v / %#v", planReq, applyReq)
+	}
+	if string(planReq.DesiredState) != string(applyReq.DesiredState) ||
+		planReq.DesiredRevision != applyReq.DesiredRevision ||
+		planReq.SnapshotSha256 != applyReq.SnapshotSha256 {
+		t.Fatal("plan and apply did not share the exact snapshot")
+	}
+	if planReq.SnapshotSha256 != snapshotDigest(planReq.DesiredState) {
+		t.Fatal("snapshot digest is not bound to the exact bytes")
+	}
+	if !strings.Contains(output, "Applying changes") || !strings.Contains(output, "updated successfully") {
+		t.Fatalf("expected apply success output:\n%s", output)
+	}
+}
+
 func TestPlanAndApplyShareSnapshotAndPlanRendering(t *testing.T) {
 	manifest := writePlanTestManifest(t, `variable "tag" {
   default = "default"

@@ -405,7 +405,6 @@ func TestSecretRedaction_NamedReferencesPreserveValidatedRefs(t *testing.T) {
 			Image: "nginx",
 			Environment: map[string]string{
 				"DB_PASSWORD_REF": "secret.db.password",
-				"DB_PASSWORD":     modelSecretSentinel,
 			},
 			SecretEnvRefs: map[string]SecretRef{
 				"DB_PASSWORD_REF": {Namespace: "apps", Name: "db", Field: "password"},
@@ -421,9 +420,200 @@ func TestSecretRedaction_NamedReferencesPreserveValidatedRefs(t *testing.T) {
 	if !strings.Contains(string(data), "secret.db.password") {
 		t.Fatal("validated reference was not preserved")
 	}
-	if env := desired.ResourceMap()["app"].Service.Environment; env["DB_PASSWORD"] != secret.Marker {
-		t.Fatal("sensitive literal was not redacted")
+	if env := desired.ResourceMap()["app"].Service.Environment; env["DB_PASSWORD_REF"] != "secret.db.password" {
+		t.Fatal("validated named reference was not preserved")
 	}
+}
+
+func helios305FailClosedDesired(t *testing.T) *DesiredState {
+	t.Helper()
+	cluster, err := ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "HELIOS305-ENV-7f3a91"
+}
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    fields    = ["password", "token"]
+  }
+  service "api" {
+    image = "example/api:1"
+    environment = {
+      DB_PASSWORD = secret.db.password
+      PUBLIC      = "ok"
+    }
+  }
+}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	return NewDesiredState(*cluster)
+}
+
+func helios305BuildDesired(t *testing.T) *DesiredState {
+	t.Helper()
+	cluster, err := ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "HELIOS305-BUILD-9c4e28"
+}
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    value     = var.credentials
+  }
+  service "api" {
+    build {
+      context    = "."
+      dockerfile = "Dockerfile"
+      args       = { API_TOKEN = secret.db.value }
+    }
+  }
+}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	return NewDesiredState(*cluster)
+}
+
+func TestSecretFailClosed_ProgrammaticDesiredState(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*DesiredState)
+	}{
+		{"literal env", func(ds *DesiredState) {
+			ds.Resources[0].Service.Environment["DB_PASSWORD"] = "HELIOS305-ENV-7f3a91"
+		}},
+		{"redacted marker env", func(ds *DesiredState) {
+			ds.Resources[0].Service.Environment["DB_PASSWORD"] = secret.Marker
+		}},
+		{"malformed vault env", func(ds *DesiredState) {
+			delete(ds.Resources[0].Service.SecretEnvRefs, "DB_PASSWORD")
+			ds.Resources[0].Service.Environment["DB_PASSWORD"] = "vault:broken"
+		}},
+		{"named-looking env without ref", func(ds *DesiredState) {
+			delete(ds.Resources[0].Service.SecretEnvRefs, "DB_PASSWORD")
+			ds.Resources[0].Service.Environment["DB_PASSWORD"] = "secret.db.password"
+		}},
+		{"ref map value mismatch", func(ds *DesiredState) {
+			ds.Resources[0].Service.Environment["DB_PASSWORD"] = "secret.db.token"
+		}},
+		{"undeclared ref", func(ds *DesiredState) {
+			ds.Resources[0].Service.SecretEnvRefs["DB_PASSWORD"] = SecretRef{Namespace: "apps", Name: "missing", Field: "password"}
+		}},
+		{"ref map without string", func(ds *DesiredState) {
+			delete(ds.Resources[0].Service.Environment, "DB_PASSWORD")
+		}},
+		{"string without ref map", func(ds *DesiredState) {
+			delete(ds.Resources[0].Service.SecretEnvRefs, "DB_PASSWORD")
+			ds.Resources[0].Service.Environment["DB_PASSWORD"] = "secret.db.password"
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := helios305FailClosedDesired(t)
+			tc.mutate(ds)
+			if err := ds.Validate(); err == nil {
+				t.Fatal("Validate accepted invalid secret state")
+			}
+			if _, err := ds.Marshal(); err == nil {
+				t.Fatal("Marshal accepted invalid secret state")
+			}
+			if _, err := json.Marshal(ds); err == nil {
+				t.Fatal("direct MarshalJSON accepted invalid secret state")
+			}
+		})
+	}
+}
+
+func TestSecretFailClosed_BuildAndSnapshot(t *testing.T) {
+	ds := helios305BuildDesired(t)
+	ds.Resources[0].Service.Build.Args["API_TOKEN"] = "HELIOS305-BUILD-9c4e28"
+	if _, err := ds.Marshal(); err == nil {
+		t.Fatal("marshal accepted build literal")
+	}
+	assertModelNoSecret(t, errString(ds.Marshal()), "HELIOS305-BUILD-9c4e28")
+
+	snapshot := NewLeaderConfigSnapshot(ds.ToHCluster(), ds.Revision)
+	snapshot.Cluster.Services[0].Build.Args["API_TOKEN"] = "HELIOS305-BUILD-9c4e28"
+	if err := snapshot.Validate("prod"); err == nil {
+		t.Fatal("Validate accepted directly constructed literal snapshot")
+	}
+	if _, err := snapshot.Marshal(); err == nil {
+		t.Fatal("Marshal accepted directly constructed literal snapshot")
+	} else {
+		assertModelNoSecret(t, err.Error(), "HELIOS305-BUILD-9c4e28")
+	}
+}
+
+func TestSecretFailClosed_DecodedDesiredState(t *testing.T) {
+	ds := helios305FailClosedDesired(t)
+	data, err := ds.Marshal()
+	if err != nil {
+		t.Fatalf("marshal valid desired: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	resources := raw["resources"].([]any)
+	service := resources[0].(map[string]any)["service"].(map[string]any)
+	env := service["environment"].(map[string]any)
+	env["DB_PASSWORD"] = "HELIOS305-ENV-7f3a91"
+	mutated, _ := json.Marshal(raw)
+	if _, err := UnmarshalDesiredState(mutated); err == nil {
+		t.Fatal("unmarshal accepted literal env")
+	} else {
+		assertModelNoSecret(t, err.Error(), "HELIOS305-ENV-7f3a91")
+	}
+
+	raw["resources"] = resources
+	service = resources[0].(map[string]any)["service"].(map[string]any)
+	service["secret_env_refs"] = map[string]any{"DB_PASSWORD": map[string]any{}}
+	mutated, _ = json.Marshal(raw)
+	if _, err := UnmarshalDesiredState(mutated); err == nil {
+		t.Fatal("unmarshal accepted empty ref object")
+	}
+}
+
+func TestSecretFailClosed_ProviderPropertyContainers(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"marker map", map[string]any{"password": map[string]any{"value": secret.Marker}}},
+		{"malformed vault slice", map[string]any{"credentials": []any{map[string]any{"value": "vault:broken"}}}},
+		{"named-looking map", map[string]any{"auth": map[string]string{"value": "secret.db.password"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := helios305FailClosedDesired(t)
+			ds.Resources[0].Properties = tc.value.(map[string]any)
+			if err := ds.Validate(); err == nil {
+				t.Fatal("Validate accepted invalid provider properties")
+			}
+			if _, err := ds.Marshal(); err == nil {
+				t.Fatal("Marshal accepted invalid provider properties")
+			}
+		})
+	}
+
+	ds := helios305FailClosedDesired(t)
+	ds.Resources[0].Properties = map[string]any{
+		"credentials": []any{"HELIOS305-MAP-2d71f4", map[string]any{"value": "HELIOS305-MAP-2d71f4"}},
+	}
+	data, err := ds.Marshal()
+	if err != nil {
+		t.Fatalf("literal nested properties should be defensively redacted: %v", err)
+	}
+	assertModelNoSecret(t, string(data), "HELIOS305-MAP-2d71f4")
+}
+
+func errString(value []byte, err error) string {
+	if err != nil {
+		return err.Error()
+	}
+	return string(value)
 }
 
 func testTime() (t time.Time) { return time.Unix(1, 0).UTC() }

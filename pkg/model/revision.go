@@ -42,9 +42,18 @@ type normalizedSecret struct {
 	InstanceIsIndex bool     `json:"instance_is_index,omitempty"`
 	Fields          []string `json:"fields"`
 	HasValue        bool     `json:"has_value"`
+	References      []string `json:"references,omitempty"`
 }
 
 type normalizedSecretRef struct {
+	Key             string `json:"key"`
+	Identity        string `json:"identity"`
+	ReferenceType   string `json:"reference_type"`
+	InstanceIsIndex bool   `json:"instance_is_index"`
+}
+
+type normalizedResourceSecretRef struct {
+	Sink            string `json:"sink"`
 	Key             string `json:"key"`
 	Identity        string `json:"identity"`
 	ReferenceType   string `json:"reference_type"`
@@ -138,13 +147,23 @@ func normalizedSecrets(secrets []SecretDeclaration) []normalizedSecret {
 		if decl.Ref.Name != "" {
 			name = decl.Ref.Name
 		}
+		references := make([]string, 0, len(decl.References))
+		for _, ref := range decl.References {
+			references = append(references, canonicalSecretRefIdentity(ref))
+		}
+		sort.Strings(references)
+		instance := decl.Instance
+		if instance == "" {
+			instance = "default"
+		}
 		out = append(out, normalizedSecret{
 			Namespace:       decl.Namespace,
 			Name:            name,
-			Instance:        decl.Instance,
+			Instance:        instance,
 			InstanceIsIndex: decl.Ref.InstanceIsIndex,
 			Fields:          fields,
 			HasValue:        decl.HasValue,
+			References:      references,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -173,12 +192,24 @@ func normalizedSecretRefs(refs map[string]SecretRef) []normalizedSecretRef {
 		ref := refs[key]
 		out = append(out, normalizedSecretRef{
 			Key:             key,
-			Identity:        ref.Namespace + "/" + ref.Name + "/" + ref.Instance + "/" + ref.Field,
+			Identity:        canonicalSecretRefIdentity(ref),
 			ReferenceType:   "named",
 			InstanceIsIndex: ref.InstanceIsIndex,
 		})
 	}
 	return out
+}
+
+func canonicalSecretRefIdentity(ref SecretRef) string {
+	instance := ref.Instance
+	if instance == "" {
+		instance = "default"
+	}
+	indexMode := "key"
+	if ref.InstanceIsIndex {
+		indexMode = "index"
+	}
+	return ref.Namespace + "/" + ref.Name + "/" + instance + "/" + indexMode + "/" + ref.Field
 }
 
 func normalizeService(s HService) normalizedService {
@@ -211,7 +242,14 @@ func normalizeService(s HService) normalizedService {
 			Args:       sortedMap(secret.RedactMap(s.Build.Args)),
 			Target:     s.Build.Target,
 		}
-		ns.SecretArgs = normalizedSecretRefs(s.SecretBuildArgRefs)
+		mergedBuildRefs := make(map[string]SecretRef, len(s.SecretBuildArgRefs)+len(s.Build.SecretBuildArgRefs))
+		for key, ref := range s.SecretBuildArgRefs {
+			mergedBuildRefs[key] = ref
+		}
+		for key, ref := range s.Build.SecretBuildArgRefs {
+			mergedBuildRefs[key] = ref
+		}
+		ns.SecretArgs = normalizedSecretRefs(mergedBuildRefs)
 	}
 
 	if len(s.Healthchecks) > 0 {
@@ -406,8 +444,9 @@ func ResourceRevision(n *compute.Node) string {
 }
 
 type normalizedDesiredResource struct {
-	Provider string         `json:"provider,omitempty"`
-	Node     normalizedNode `json:"node"`
+	Provider string                        `json:"provider,omitempty"`
+	Node     normalizedNode                `json:"node"`
+	Refs     []normalizedResourceSecretRef `json:"secret_refs,omitempty"`
 }
 
 // hashProvider returns the provider token that changes a revision hash. The
@@ -430,7 +469,8 @@ func hashProvider(provider string) string {
 func ResourceRevisionForDesired(r DesiredResource) string {
 	provider := hashProvider(r.Provider)
 	node := normalizeNode(r.CanonicalNode())
-	if provider == "" {
+	refs := normalizedDesiredRefs(r)
+	if provider == "" && len(refs) == 0 {
 		data, _ := json.Marshal(node)
 		sum := sha256.Sum256(data)
 		return fmt.Sprintf("sha256:%x", sum)
@@ -438,8 +478,47 @@ func ResourceRevisionForDesired(r DesiredResource) string {
 	norm := normalizedDesiredResource{
 		Provider: provider,
 		Node:     node,
+		Refs:     refs,
 	}
 	data, _ := json.Marshal(norm)
 	sum := sha256.Sum256(data)
 	return fmt.Sprintf("sha256:%x", sum)
+}
+
+// normalizedDesiredRefs is an additive per-resource revision component. It is
+// omitted entirely for legacy resources so their historical hashes remain
+// byte-compatible. The compatibility env/build strings are redacted before
+// hashing, making the structured reference the only meaningful difference.
+func normalizedDesiredRefs(r DesiredResource) []normalizedResourceSecretRef {
+	var refs []normalizedResourceSecretRef
+	for key, ref := range r.Service.SecretEnvRefs {
+		refs = append(refs, normalizedResourceSecretRef{
+			Sink:            "environment",
+			Key:             key,
+			Identity:        canonicalSecretRefIdentity(ref),
+			ReferenceType:   "named",
+			InstanceIsIndex: ref.InstanceIsIndex,
+		})
+	}
+	if r.Service.Build != nil {
+		for key, ref := range r.Service.Build.SecretArgRefs {
+			refs = append(refs, normalizedResourceSecretRef{
+				Sink:            "build_args",
+				Key:             key,
+				Identity:        canonicalSecretRefIdentity(ref),
+				ReferenceType:   "named",
+				InstanceIsIndex: ref.InstanceIsIndex,
+			})
+		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].Sink != refs[j].Sink {
+			return refs[i].Sink < refs[j].Sink
+		}
+		if refs[i].Key != refs[j].Key {
+			return refs[i].Key < refs[j].Key
+		}
+		return refs[i].Identity < refs[j].Identity
+	})
+	return refs
 }

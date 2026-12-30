@@ -232,6 +232,13 @@ func (r *Reconciler) Reconcile(
 	plan := r.planner.Plan(desired, clusterState, obsResult.Observed)
 	result.Plan = plan
 
+	if plan.Err != nil {
+		result.Status = ReconcileFailed
+		result.Error = plan.Err.Error()
+		r.recordFailure(desired.ClusterName, result)
+		return result
+	}
+
 	if !plan.HasChanges() {
 		result.Status = ReconcileConverged
 		r.consecutiveFails[desired.ClusterName] = 0

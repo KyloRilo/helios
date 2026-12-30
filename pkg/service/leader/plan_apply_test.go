@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -668,5 +669,212 @@ func TestPlanManifestOnlyResponseOmitsSnapshotDigest(t *testing.T) {
 	}
 	if resp.SnapshotSha256 != "" {
 		t.Fatalf("manifest-only plan must not claim a snapshot digest, got %q", resp.SnapshotSha256)
+	}
+}
+
+func helios305LeaderCluster(t *testing.T) *model.HCluster {
+	t.Helper()
+	return helios305LeaderClusterNamed(t, "prod")
+}
+
+func helios305LeaderClusterNamed(t *testing.T, clusterName string) *model.HCluster {
+	t.Helper()
+	cluster, err := model.ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "HELIOS305-ENV-7f3a91"
+}
+cluster "` + clusterName + `" {
+  secret "db" {
+    namespace = "apps"
+    value     = var.credentials
+  }
+  service "api" {
+    build {
+      context    = "."
+      dockerfile = "Dockerfile"
+      args = {
+        BUILD_TOKEN = secret.db.value
+      }
+    }
+    environment = {
+      DB_PASSWORD = secret.db.value
+    }
+  }
+}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	return cluster
+}
+
+func newNamedSecretLeaderWithStore(t *testing.T, cluster *model.HCluster, provider *recordingProvider) (*LeaderService, *leaderHydrationStore, *model.DesiredState) {
+	t.Helper()
+	reg := infra.NewRegistry()
+	if err := reg.Register(provider); err != nil {
+		t.Fatalf("register provider: %v", err)
+	}
+	store := &leaderHydrationStore{}
+	l, err := NewLeader(t.Context(), LeaderArgs{
+		Stub: true,
+		Conf: &model.LeaderConfig{Name: "leader-1", ClusterName: cluster.Name},
+		CoreArgs: core.CoreArgs{
+			Registry:           reg,
+			StateStore:         store,
+			ResourceStateStore: store,
+			LeaderConfigStore:  store,
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLeader: %v", err)
+	}
+	desired := model.NewDesiredState(*cluster)
+	store.desired = desired
+	store.resources = &model.ClusterResourceState{
+		ClusterID:   model.ClusterID(cluster.Name),
+		ClusterName: cluster.Name,
+	}
+	store.config = model.NewLeaderConfigSnapshot(*cluster, desired.Revision)
+	if err := l.Hydrate(t.Context()); err != nil {
+		t.Fatalf("Hydrate: %v", err)
+	}
+	electTestLeader(t, l)
+	l.core.SetOperationCoordinator(heliosRaft.NewOperationCoordinator(l.raft))
+	return l, store, desired
+}
+
+func TestLeaderNamedSecretSnapshotPlanApplyFailsClosedBeforeProvider(t *testing.T) {
+	cluster := helios305LeaderClusterNamed(t, "test-cluster")
+	provider := newRecordingProvider("docker")
+	l, store, desired := newNamedSecretLeaderWithStore(t, cluster, provider)
+	snapshot := marshalDesired(t, desired)
+	assertLeaderNoSecret(t, string(snapshot), "HELIOS305-ENV-7f3a91")
+
+	planResp := l.handlePlanUpdate(&pb.PlanUpdateRequest{
+		DesiredState:    snapshot,
+		DesiredRevision: desired.Revision,
+		SnapshotSha256:  snapshotDigest(snapshot),
+	})
+	if planResp.Error != "" {
+		t.Fatalf("plan failed: %s", planResp.Error)
+	}
+	if !planResp.HasChanges || planResp.DesiredRevision != desired.Revision || planResp.SnapshotSha256 != snapshotDigest(snapshot) {
+		t.Fatalf("plan binding = %#v", planResp)
+	}
+	if len(planResp.Actions) != 1 || planResp.Actions[0].Name != "api" || planResp.Actions[0].Op != "create" {
+		t.Fatalf("plan actions = %#v", planResp.Actions)
+	}
+
+	applyResp := l.handleApplyPlan(&pb.ApplyPlanRequest{
+		DesiredState:    snapshot,
+		DesiredRevision: desired.Revision,
+		SnapshotSha256:  snapshotDigest(snapshot),
+	})
+	if applyResp.Success || !strings.Contains(applyResp.Error, "applying plan") {
+		t.Fatalf("named refs must fail before provider mutation: %#v", applyResp)
+	}
+	assertLeaderNoSecret(t, applyResp.Error, "HELIOS305-ENV-7f3a91")
+	if provider.createdNode("api") != nil {
+		t.Fatal("provider mutated before named-ref rejection")
+	}
+
+	ops := l.handleListOperations(&pb.ListOperationsRequest{ClusterName: "test-cluster"}).Operations
+	apply := operationByType(ops, model.OpTypeApply)
+	if apply == nil {
+		t.Fatalf("apply operation missing from history: %#v", ops)
+	}
+	if apply.Revision != desired.Revision {
+		t.Fatalf("operation revision = %q, want %q", apply.Revision, desired.Revision)
+	}
+	detail := l.handleGetOperation(&pb.GetOperationRequest{OperationId: apply.Id})
+	if detail.Error != "" {
+		t.Fatalf("GetOperation: %s", detail.Error)
+	}
+	encoded, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal operation detail: %v", err)
+	}
+	assertLeaderNoSecretForms(t, string(encoded), "HELIOS305-ENV-7f3a91")
+	if len(detail.Operation.Tasks) != 1 || detail.Operation.Tasks[0].Status != string(model.TaskFailed) {
+		t.Fatalf("operation tasks = %#v", detail.Operation.Tasks)
+	}
+
+	if store.config == nil || store.desired == nil {
+		t.Fatal("apply did not persist desired/leader config")
+	}
+	configData, err := store.config.Marshal()
+	if err != nil {
+		t.Fatalf("marshal leader config snapshot: %v", err)
+	}
+	assertLeaderNoSecretForms(t, string(configData), "HELIOS305-ENV-7f3a91")
+	restoredConfig, err := model.UnmarshalLeaderConfigSnapshot(configData)
+	if err != nil {
+		t.Fatalf("round-trip leader config snapshot: %v", err)
+	}
+	if err := restoredConfig.Validate("test-cluster"); err != nil {
+		t.Fatalf("persisted leader config is invalid: %v", err)
+	}
+	if len(restoredConfig.Secrets) != 1 || restoredConfig.Secrets[0].Name != "db" {
+		t.Fatalf("leader config declarations = %#v", restoredConfig.Secrets)
+	}
+	if restoredConfig.SecretRefs["api"].Environment["DB_PASSWORD"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatalf("leader config env refs = %#v", restoredConfig.SecretRefs)
+	}
+	if restoredConfig.SecretRefs["api"].BuildArgs["BUILD_TOKEN"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatalf("leader config build refs = %#v", restoredConfig.SecretRefs)
+	}
+	if store.desired == nil || store.desired.Resources[0].Service.SecretEnvRefs["DB_PASSWORD"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatal("saved desired lost env ref")
+	}
+	if store.desired.Resources[0].Service.Build.SecretArgRefs["BUILD_TOKEN"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatal("saved desired lost build ref")
+	}
+}
+
+func TestLeaderNamedSecretSnapshotPreservesDeclarationsAndRevision(t *testing.T) {
+	cluster := helios305LeaderCluster(t)
+	desired := model.NewDesiredState(*cluster)
+	data, err := desired.Marshal()
+	if err != nil {
+		t.Fatalf("marshal desired: %v", err)
+	}
+	if strings.Contains(string(data), "HELIOS305-ENV-7f3a91") {
+		t.Fatal("desired state persisted sensitive value")
+	}
+	restored, err := model.UnmarshalDesiredState(data)
+	if err != nil {
+		t.Fatalf("unmarshal desired: %v", err)
+	}
+	if err := validateDesiredSnapshot(restored); err != nil {
+		t.Fatalf("validate desired: %v", err)
+	}
+
+	snapshot := model.NewLeaderConfigSnapshot(restored.ToHCluster(), restored.Revision)
+	configData, err := snapshot.Marshal()
+	if err != nil {
+		t.Fatalf("marshal config snapshot: %v", err)
+	}
+	assertLeaderNoSecret(t, string(configData), "HELIOS305-ENV-7f3a91")
+	configRestored, err := model.UnmarshalLeaderConfigSnapshot(configData)
+	if err != nil {
+		t.Fatalf("unmarshal config snapshot: %v", err)
+	}
+	if err := configRestored.Validate("prod"); err != nil {
+		t.Fatalf("validate config snapshot: %v", err)
+	}
+	rebuilt := configRestored.Cluster
+	rebuilt.Secrets = append([]model.SecretDeclaration(nil), configRestored.Secrets...)
+	rebuilt.SecretRefs = map[string]model.ServiceSecretRefs{}
+	for name, refs := range configRestored.SecretRefs {
+		rebuilt.SecretRefs[name] = refs
+	}
+	if model.ConfigRevision(rebuilt) != desired.Revision {
+		t.Fatal("restored leader config revision does not match desired")
+	}
+	if rebuilt.Services[0].SecretEnvRefs["DB_PASSWORD"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatal("restored env ref missing")
+	}
+	if rebuilt.Services[0].Build.SecretBuildArgRefs["BUILD_TOKEN"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatal("restored build ref missing")
 	}
 }

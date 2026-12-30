@@ -2,12 +2,96 @@ package infra
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model"
 	"github.com/KyloRilo/helios/pkg/model/compute"
+	"github.com/KyloRilo/helios/pkg/secret"
 )
+
+func TestOperationExecutor_NamedRefPlanOperationHasNoSecretPayload(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	cluster := model.HCluster{
+		Name: "prod",
+		Secrets: []model.SecretDeclaration{{
+			Name: "db", Namespace: "apps", Fields: []string{"password"},
+			Ref: model.SecretRef{Namespace: "apps", Name: "db", Field: "password"},
+		}},
+		Services: []model.HService{{
+			Name: "api", Image: "example/api:1",
+			Environment:   map[string]string{"DB_PASSWORD": "secret.db.password"},
+			SecretEnvRefs: map[string]model.SecretRef{"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"}},
+		}},
+		SecretRefs: map[string]model.ServiceSecretRefs{
+			"api": {Environment: map[string]model.SecretRef{"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"}}},
+		},
+	}
+	desired := model.NewDesiredState(cluster)
+	desired.Resources[0].Properties = map[string]any{
+		"credentials": []any{"HELIOS305-MAP-2d71f4", map[string]any{"value": "HELIOS305-MAP-2d71f4"}},
+	}
+	plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+	if plan.Err != nil {
+		t.Fatalf("plan: %v", plan.Err)
+	}
+
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(_ context.Context, n *compute.Node) (string, error) {
+			return "provider-" + sentinel, nil
+		},
+	}
+	executor := NewPlanExecutor(newExecRC(provider), WithSecretRedactor(sentinel))
+	opExec := NewOperationExecutor(executor)
+	state := &model.ClusterResourceState{ClusterName: "prod"}
+
+	invalid := *desired
+	invalid.Resources = append([]model.DesiredResource(nil), desired.Resources...)
+	invalid.Resources[0].Service.Environment = map[string]string{"DB_PASSWORD": sentinel}
+	invalidPlan := NewInfraPlanner().Plan(&invalid, state, nil)
+	if invalidPlan.Err == nil {
+		t.Fatal("planner accepted a literal secret")
+	}
+	result := executor.Execute(context.Background(), invalidPlan, state)
+	if len(result.Results) != 0 {
+		t.Fatalf("invalid plan executed: %#v", result.Results)
+	}
+	if provider.createFn == nil {
+		t.Fatal("provider callback missing")
+	}
+	if len(state.Resources) != 0 {
+		t.Fatalf("invalid plan mutated resource state: %#v", state.Resources)
+	}
+
+	invalidOp := model.NewOperation("prod", model.OpTypeApply, plan.DesiredRev)
+	invalidOp.SetRedactor(secret.NewRedactor(sentinel))
+	_, resumed := opExec.ResumeOperation(context.Background(), invalidOp, invalidPlan, state)
+	if resumed.Revision != plan.DesiredRev {
+		t.Fatalf("resumed revision = %q, want %q", resumed.Revision, plan.DesiredRev)
+	}
+	resumedData, err := json.Marshal(resumed)
+	if err != nil {
+		t.Fatalf("marshal resumed: %v", err)
+	}
+	assertExecNoSecretForms(t, string(resumedData), sentinel)
+	for name, value := range map[string]any{
+		"result": result,
+		"state":  state,
+	} {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		assertExecNoSecretForms(t, string(data), sentinel)
+		if strings.Contains(string(data), "secret_env_refs") || strings.Contains(string(data), "secret_arg_refs") || strings.Contains(string(data), "secret_refs") {
+			t.Fatalf("%s gained a secret payload: %s", name, data)
+		}
+	}
+}
 
 func TestOperationExecutor_CreatesOperationAndTasks(t *testing.T) {
 	prov := &execProvider{

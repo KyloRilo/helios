@@ -246,6 +246,20 @@ func (oe *OperationExecutor) ExecuteDurable(
 	if err := op.Transition(model.OpRunning); err != nil {
 		return result, op, coordinatorErrorWithRedactor("start operation", err, redactor)
 	}
+	if plan.Err != nil {
+		op.SetErrorWithRedactor(plan.Err.Error(), redactor)
+		if err := op.Transition(model.OpFailed); err != nil {
+			return result, op, coordinatorErrorWithRedactor("complete operation", err, redactor)
+		}
+		completionCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), durableCompletionTimeout)
+		defer cancel()
+		if err := coordinator.Complete(completionCtx, submitted.Lease, op.Status, redactor.Redact(op.Error)); err != nil {
+			return result, op, oe.releaseAfterPersistenceFailure(ctx, coordinator, submitted.Lease,
+				coordinatorErrorWithRedactor("complete operation", err, redactor), redactor)
+		}
+		return result, op, coordinatorErrorWithRedactor("execute operation",
+			fmt.Errorf("%w: %s", ErrOperationFailed, redactor.Redact(op.Error)), redactor)
+	}
 	ensurePlanResources(plan, clusterState)
 
 	opCtx := &operationContext{
@@ -362,6 +376,12 @@ func (oe *OperationExecutor) ExecuteWithOperation(
 	op.Transition(model.OpAccepted)
 	op.Transition(model.OpRunning)
 
+	if plan.Err != nil {
+		op.SetErrorWithRedactor(plan.Err.Error(), redactor)
+		_ = op.Transition(model.OpFailed)
+		return &ExecutionResult{ClusterName: plan.ClusterName}, op
+	}
+
 	opCtx := &operationContext{id: op.ID, opType: op.Type, revision: op.Revision, redactor: redactor}
 	result := oe.executor.execute(ctx, plan, clusterState, opCtx)
 
@@ -403,6 +423,17 @@ func (oe *OperationExecutor) ResumeOperation(
 	plan *InfraPlan,
 	clusterState *model.ClusterResourceState,
 ) (*ExecutionResult, *model.Operation) {
+	if plan.Err != nil {
+		redactor := oe.redactorForPlan(plan)
+		op.SetErrorWithRedactor(plan.Err.Error(), redactor)
+		for _, status := range model.OpTransitionPath(op.Status, model.OpFailed) {
+			if err := op.Transition(status); err != nil {
+				break
+			}
+		}
+		return &ExecutionResult{ClusterName: plan.ClusterName}, op
+	}
+
 	succeededTasks := make(map[string]bool)
 	for _, t := range op.Tasks {
 		if t.Status == model.TaskSucceeded {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model/eval"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -702,6 +703,150 @@ cluster "prod" {
 	}
 	if ConfigRevision(*baseline) == ConfigRevision(*parse(t, "apps", "token")) {
 		t.Fatal("declaration field change did not alter revision")
+	}
+}
+
+func helios305Declaration() SecretDeclaration {
+	return SecretDeclaration{
+		Name:          "db",
+		Namespace:     "apps",
+		Fields:        []string{"password", "token"},
+		HasValue:      true,
+		ValueSupplied: true,
+		Key:           "db",
+		Ref:           SecretRef{Namespace: "apps", Name: "db", Field: "value"},
+		References: []SecretRef{
+			{Namespace: "apps", Name: "db", Field: "password"},
+			{Namespace: "apps", Name: "db", Field: "token"},
+		},
+	}
+}
+
+func helios305NamedCluster() HCluster {
+	return HCluster{
+		Name:    "prod",
+		Secrets: []SecretDeclaration{helios305Declaration()},
+		Services: []HService{{
+			Name: "api",
+			Environment: map[string]string{
+				"DB_PASSWORD": "secret.db.password",
+			},
+			SecretEnvRefs: map[string]SecretRef{
+				"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"},
+			},
+			SecretBuildArgRefs: map[string]SecretRef{
+				"BUILD_TOKEN": {Namespace: "apps", Name: "db", Field: "token"},
+			},
+			Build: &Build{
+				Context:    ".",
+				Dockerfile: "Dockerfile",
+				Args:       map[string]string{"BUILD_TOKEN": "secret.db.token"},
+				SecretBuildArgRefs: map[string]SecretRef{
+					"BUILD_TOKEN": {Namespace: "apps", Name: "db", Field: "token"},
+				},
+			},
+		}},
+		SecretRefs: map[string]ServiceSecretRefs{
+			"api": {
+				Environment: map[string]SecretRef{
+					"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"},
+				},
+				BuildArgs: map[string]SecretRef{
+					"BUILD_TOKEN": {Namespace: "apps", Name: "db", Field: "token"},
+				},
+			},
+		},
+	}
+}
+
+func TestSecretPersistenceValidationRejectsMalformedReferences(t *testing.T) {
+	const sentinel = "HELIOS305-ENV-7f3a91"
+	cases := []struct {
+		name   string
+		mutate func(*HCluster)
+	}{
+		{"declaration name", func(c *HCluster) { c.Secrets[0].Name = "Bad" }},
+		{"declaration namespace", func(c *HCluster) { c.Secrets[0].Namespace = "../bad" }},
+		{"declaration field", func(c *HCluster) { c.Secrets[0].Fields[0] = "bad/field" }},
+		{"ref references mismatch", func(c *HCluster) { c.Secrets[0].References[0].Name = "other" }},
+		{"instance index mismatch", func(c *HCluster) {
+			c.Secrets[0].Name = "tenant-alpha"
+			c.Secrets[0].Key = "alpha"
+			c.Secrets[0].Instance = "alpha"
+			c.Secrets[0].Ref = SecretRef{Namespace: "apps", Name: "tenant", Instance: "alpha", Field: "token", InstanceIsIndex: true}
+			c.Secrets[0].References = []SecretRef{{Namespace: "apps", Name: "tenant", Instance: "alpha", Field: "password", InstanceIsIndex: true}}
+			c.Secrets[0].Fields = []string{"password"}
+		}},
+		{"undeclared service ref", func(c *HCluster) {
+			ref := SecretRef{Namespace: "apps", Name: "missing", Field: "password"}
+			c.Services[0].SecretEnvRefs["DB_PASSWORD"] = ref
+			c.Services[0].Environment["DB_PASSWORD"] = ref.ReferenceName()
+		}},
+		{"ref map value mismatch", func(c *HCluster) {
+			c.Services[0].Environment["DB_PASSWORD"] = "secret.db.token"
+		}},
+		{"literal under ref map", func(c *HCluster) {
+			c.Services[0].Environment["DB_PASSWORD"] = sentinel
+		}},
+		{"direct marker", func(c *HCluster) {
+			c.Services[0].Environment["DB_PASSWORD"] = secret.Marker
+		}},
+		{"malformed vault", func(c *HCluster) {
+			c.Services[0].Environment["DB_PASSWORD"] = "vault:broken"
+		}},
+		{"malformed named", func(c *HCluster) {
+			delete(c.Services[0].SecretEnvRefs, "DB_PASSWORD")
+			c.Services[0].Environment["DB_PASSWORD"] = "secret.db.password"
+		}},
+		{"empty sensitive value", func(c *HCluster) {
+			delete(c.Services[0].SecretEnvRefs, "DB_PASSWORD")
+			c.Services[0].Environment["DB_PASSWORD"] = ""
+		}},
+		{"missing ref map string", func(c *HCluster) {
+			delete(c.Services[0].Environment, "DB_PASSWORD")
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := helios305NamedCluster()
+			tc.mutate(&cluster)
+			_, err := NewDesiredState(cluster).Marshal()
+			if err == nil {
+				t.Fatal("expected validation failure")
+			}
+			assertNoModelSentinel(t, err.Error(), sentinel)
+		})
+	}
+}
+
+func TestSecretPersistenceRejectsNamedRefsInLegacySchema(t *testing.T) {
+	cluster := helios305NamedCluster()
+	desired := NewDesiredState(cluster)
+	desired.SchemaVersion = 1
+	if _, err := desired.Marshal(); err == nil {
+		t.Fatal("marshal accepted named refs in schema 1")
+	}
+
+	data, err := NewDesiredState(cluster).Marshal()
+	if err != nil {
+		t.Fatalf("marshal schema 2: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["schema_version"] = 1
+	downgraded, _ := json.Marshal(raw)
+	if _, err := UnmarshalDesiredState(downgraded); err == nil {
+		t.Fatal("unmarshal accepted named refs in schema 1")
+	}
+}
+
+func TestSecretPersistenceRejectsUnknownRefJSON(t *testing.T) {
+	raw := []byte(`{"schema_version":2,"cluster_id":"x","cluster_name":"prod","revision":"rev1","resources":[{"id":{"cluster":"prod","name":"api"},"provider":"docker","service":{"image":"x","environment":{"DB_PASSWORD":"secret.db.password"},"secret_env_refs":{"DB_PASSWORD":{}}}}]}`)
+	if _, err := UnmarshalDesiredState(raw); err == nil {
+		t.Fatal("unmarshal accepted an empty ref object")
 	}
 }
 

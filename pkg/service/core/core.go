@@ -480,10 +480,8 @@ func (cs *CoreService) PersistLeaderConfigSnapshotForDesired(desired *model.Desi
 		return nil
 	}
 	cs.mutex().Lock()
-	cs.conf = &model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}
+	cluster := cloneClusterSecretMetadata(desired.ToHCluster(), desired)
+	cs.conf = &cluster
 	cs.desiredSnapshot = cloneDesiredState(desired)
 	cs.mutex().Unlock()
 
@@ -524,10 +522,7 @@ func (cs *CoreService) PersistLeaderConfigHandoff(desired *model.DesiredState, d
 		return nil
 	}
 
-	snapshot := model.NewLeaderConfigSnapshot(model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}, desired.Revision)
+	snapshot := model.NewLeaderConfigSnapshot(desired.ToHCluster(), desired.Revision)
 
 	if handoff, ok := desiredStore.(model.LeaderConfigHandoffStore); ok {
 		if err := handoff.SaveDesiredStateWithLeaderConfig(desired, snapshot); err != nil {
@@ -649,12 +644,61 @@ func (cs *CoreService) persistLeaderConfigHandoffSequential(desired *model.Desir
 
 func (cs *CoreService) setLeaderConfigForDesired(desired *model.DesiredState) {
 	cs.mutex().Lock()
-	cs.conf = &model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}
+	cluster := desired.ToHCluster()
+	cs.conf = &cluster
 	cs.desiredSnapshot = cloneDesiredState(desired)
 	cs.mutex().Unlock()
+}
+
+func cloneClusterSecretMetadata(cluster model.HCluster, desired *model.DesiredState) model.HCluster {
+	cluster.Secrets = cloneSecretDeclarationsCore(desired.Secrets)
+	// ToHCluster derives per-service aggregate refs from resources. Respect
+	// an explicitly empty desired.SecretRefs rather than replacing derived
+	// refs with an empty map.
+	if len(desired.SecretRefs) == 0 {
+		cluster.SecretRefs = cloneServiceSecretRefsMapCore(cluster.SecretRefs)
+	} else {
+		cluster.SecretRefs = cloneServiceSecretRefsMapCore(desired.SecretRefs)
+	}
+	return cluster
+}
+
+func cloneSecretRefMapCore(in map[string]model.SecretRef) map[string]model.SecretRef {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]model.SecretRef, len(in))
+	for key, ref := range in {
+		out[key] = ref
+	}
+	return out
+}
+
+func cloneSecretDeclarationsCore(in []model.SecretDeclaration) []model.SecretDeclaration {
+	if in == nil {
+		return nil
+	}
+	out := make([]model.SecretDeclaration, len(in))
+	for i, decl := range in {
+		out[i] = decl
+		out[i].Fields = append([]string(nil), decl.Fields...)
+		out[i].References = append([]model.SecretRef(nil), decl.References...)
+	}
+	return out
+}
+
+func cloneServiceSecretRefsMapCore(in map[string]model.ServiceSecretRefs) map[string]model.ServiceSecretRefs {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]model.ServiceSecretRefs, len(in))
+	for name, refs := range in {
+		out[name] = model.ServiceSecretRefs{
+			Environment: cloneSecretRefMapCore(refs.Environment),
+			BuildArgs:   cloneSecretRefMapCore(refs.BuildArgs),
+		}
+	}
+	return out
 }
 
 func isLeaderConfigNotFound(err error) bool {
@@ -1023,6 +1067,14 @@ func cloneDesiredState(desired *model.DesiredState) *model.DesiredState {
 		return nil
 	}
 	clone := *desired
+	clone.Secrets = cloneSecretDeclarationsCore(desired.Secrets)
+	clone.SecretRefs = cloneServiceSecretRefsMapCore(desired.SecretRefs)
+	if desired.Outputs != nil {
+		clone.Outputs = make(map[string]model.PublicOutput, len(desired.Outputs))
+		for key, output := range desired.Outputs {
+			clone.Outputs[key] = output
+		}
+	}
 	clone.Resources = make([]model.DesiredResource, len(desired.Resources))
 	for i := range desired.Resources {
 		clone.Resources[i] = desired.Resources[i].Clone()
@@ -1353,12 +1405,11 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 	if _, err := cs.expandAndPrepare(desired); err != nil {
 		return fmt.Errorf("expanding desired state: %w", err)
 	}
-	// Preserve the caller's service-level configuration; expanded infrastructure
-	// belongs only in desired/runtime state.
-	cs.conf = &model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}
+	// Preserve the caller's service-level configuration and its non-secret
+	// declaration/ref metadata; expanded infrastructure belongs only in
+	// desired/runtime state.
+	cluster := desired.ToHCluster()
+	cs.conf = &cluster
 
 	// Persist desired intent before any provider mutation so convergence sees
 	// the requested revision and a leader crash cannot lose it.

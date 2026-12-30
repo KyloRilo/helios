@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -239,7 +240,13 @@ func (e *PlanExecutor) execute(
 	clusterState *model.ClusterResourceState,
 	opCtx *operationContext,
 ) *ExecutionResult {
+	if plan == nil {
+		return &ExecutionResult{}
+	}
 	result := &ExecutionResult{ClusterName: plan.ClusterName}
+	if plan.Err != nil {
+		return result
+	}
 	if opCtx == nil {
 		opCtx = &operationContext{}
 	}
@@ -615,6 +622,17 @@ func ResolveNodeSecrets(ctx context.Context, resolver secret.Resolver, node *com
 		nodeContext.Args = cloneSecretMap(node.Context.Args)
 		node.Context = &nodeContext
 	}
+	// Scan both maps before resolving either. A legacy reference in one
+	// map must never trigger a resolver call before a named ref in the
+	// other map is rejected.
+	if err := rejectNamedSecretMap("environment", node.Env); err != nil {
+		return err
+	}
+	if node.Context != nil {
+		if err := rejectNamedSecretMap("build arg", node.Context.Args); err != nil {
+			return err
+		}
+	}
 	if err := resolveSecretMap(ctx, resolver, "environment", node.Env, redactor); err != nil {
 		return err
 	}
@@ -635,6 +653,18 @@ func cloneSecretMap(values map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
+}
+
+func rejectNamedSecretMap(kind string, values map[string]string) error {
+	for key, value := range values {
+		// Named references are persistence-only until the execution-time
+		// resolver lands (#306). They must never be passed to a provider or
+		// mistaken for legacy vault references, regardless of key name.
+		if strings.HasPrefix(value, "secret.") || strings.HasPrefix(value, "secret[") {
+			return fmt.Errorf("resolving %s key %q: named secret references are not executable until #306", kind, key)
+		}
+	}
+	return nil
 }
 
 func resolveSecretMap(ctx context.Context, resolver secret.Resolver, kind string, values map[string]string, redactor *secret.Redactor) error {

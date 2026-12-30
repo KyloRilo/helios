@@ -3,14 +3,17 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
+	"unsafe"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
 	"github.com/KyloRilo/helios/pkg/secret"
 )
 
-const desiredStateSchemaVersion = 1
+const desiredStateLegacySchemaVersion = 1
+const desiredStateSchemaVersion = 2
 
 type PublicOutput struct {
 	ResourceID ResourceID `json:"resource_id"`
@@ -19,14 +22,15 @@ type PublicOutput struct {
 }
 
 type DesiredState struct {
-	SchemaVersion int                     `json:"schema_version"`
-	ClusterID     string                  `json:"cluster_id"`
-	ClusterName   string                  `json:"cluster_name"`
-	Revision      string                  `json:"revision"`
-	Resources     []DesiredResource       `json:"resources"`
-	Secrets       []SecretDeclaration     `json:"secrets,omitempty"`
-	Outputs       map[string]PublicOutput `json:"outputs,omitempty"`
-	Expanded      bool                    `json:"expanded,omitempty"`
+	SchemaVersion int                          `json:"schema_version"`
+	ClusterID     string                       `json:"cluster_id"`
+	ClusterName   string                       `json:"cluster_name"`
+	Revision      string                       `json:"revision"`
+	Resources     []DesiredResource            `json:"resources"`
+	Secrets       []SecretDeclaration          `json:"secrets,omitempty"`
+	SecretRefs    map[string]ServiceSecretRefs `json:"secret_refs,omitempty"`
+	Outputs       map[string]PublicOutput      `json:"outputs,omitempty"`
+	Expanded      bool                         `json:"expanded,omitempty"`
 }
 
 type ResourceID struct {
@@ -146,13 +150,18 @@ type ResourcesSpec struct {
 // NewDesiredState produces a normalized desired-state from an evaluated HCluster.
 // Resources are sorted by name for deterministic ordering.
 func NewDesiredState(cluster HCluster) *DesiredState {
+	schemaVersion := desiredStateLegacySchemaVersion
+	if len(cluster.Secrets) > 0 || hasNamedServiceRefs(cluster.Services) {
+		schemaVersion = desiredStateSchemaVersion
+	}
 	ds := &DesiredState{
-		SchemaVersion: desiredStateSchemaVersion,
+		SchemaVersion: schemaVersion,
 		ClusterID:     ClusterID(cluster.Name),
 		ClusterName:   cluster.Name,
 		Revision:      ConfigRevision(cluster),
 		Resources:     make([]DesiredResource, len(cluster.Services)),
 		Secrets:       cloneSecretDeclarations(cluster.Secrets),
+		SecretRefs:    cloneServiceSecretRefsMap(cluster.SecretRefs),
 	}
 
 	for i, svc := range cluster.Services {
@@ -194,17 +203,21 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 			Labels:        svc.Labels,
 			Expose:        svc.Expose,
 			Networks:      svc.Networks,
-			SecretEnvRefs: svc.SecretEnvRefs,
+			SecretEnvRefs: cloneSecretRefMap(svc.SecretEnvRefs),
 		},
 	}
 
 	if svc.Build != nil {
+		buildRefs := svc.SecretBuildArgRefs
+		if len(buildRefs) == 0 {
+			buildRefs = svc.Build.SecretBuildArgRefs
+		}
 		r.Service.Build = &BuildSpec{
 			Context:       svc.Build.Context,
 			Dockerfile:    svc.Build.Dockerfile,
-			Args:          redactMapWithRefs(svc.Build.Args, svc.SecretBuildArgRefs),
+			Args:          redactMapWithRefs(svc.Build.Args, buildRefs),
 			Target:        svc.Build.Target,
-			SecretArgRefs: svc.SecretBuildArgRefs,
+			SecretArgRefs: cloneSecretRefMap(buildRefs),
 		}
 	}
 
@@ -318,6 +331,20 @@ func cloneSecretRefMap(in map[string]SecretRef) map[string]SecretRef {
 	return out
 }
 
+func cloneServiceSecretRefsMap(in map[string]ServiceSecretRefs) map[string]ServiceSecretRefs {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]ServiceSecretRefs, len(in))
+	for name, refs := range in {
+		out[name] = ServiceSecretRefs{
+			Environment: cloneSecretRefMap(refs.Environment),
+			BuildArgs:   cloneSecretRefMap(refs.BuildArgs),
+		}
+	}
+	return out
+}
+
 func cloneStringMap(in map[string]string) map[string]string {
 	if in == nil {
 		return nil
@@ -341,33 +368,127 @@ func cloneStringAnyMap(in map[string]any) map[string]any {
 }
 
 func cloneAny(v any) any {
-	switch value := v.(type) {
-	case map[string]any:
-		return cloneStringAnyMap(value)
-	case map[string]string:
-		return cloneStringMap(value)
-	case []any:
-		out := make([]any, len(value))
-		for i, item := range value {
-			out[i] = cloneAny(item)
+	if v == nil {
+		return nil
+	}
+	return cloneReflectValue(reflect.ValueOf(v)).Interface()
+}
+
+func cloneReflectValue(value reflect.Value) reflect.Value {
+	return cloneReflectValueDepth(value, 0)
+}
+
+func cloneReflectValueDepth(value reflect.Value, depth int) reflect.Value {
+	if !value.IsValid() {
+		return value
+	}
+	if depth > maxClonePropertyDepth {
+		return reflect.Zero(value.Type())
+	}
+	switch value.Kind() {
+	case reflect.Interface:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		cloned := cloneReflectValueDepth(value.Elem(), depth+1)
+		out := reflect.New(value.Type()).Elem()
+		out.Set(cloned)
+		return out
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		out := reflect.MakeMapWithSize(value.Type(), value.Len())
+		iter := value.MapRange()
+		for iter.Next() {
+			out.SetMapIndex(iter.Key(), cloneReflectValueDepth(iter.Value(), depth+1))
 		}
 		return out
-	case []string:
-		return append([]string(nil), value...)
-	case []map[string]any:
-		out := make([]map[string]any, len(value))
-		for i, item := range value {
-			out[i] = cloneStringAnyMap(item)
+	case reflect.Slice:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(cloneReflectValueDepth(value.Index(i), depth+1))
 		}
 		return out
-	case map[string][]string:
-		out := make(map[string][]string, len(value))
-		for key, item := range value {
-			out[key] = append([]string(nil), item...)
+	case reflect.Array:
+		out := reflect.New(value.Type()).Elem()
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(cloneReflectValueDepth(value.Index(i), depth+1))
 		}
+		return out
+	case reflect.Struct:
+		out := reflect.New(value.Type()).Elem()
+		source := cloneSourceValue(value)
+		if source.CanInterface() {
+			out.Set(source)
+		}
+		cloneExportedFields(out, source, depth+1)
+		return out
+	case reflect.Pointer:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		out := reflect.New(value.Type().Elem())
+		out.Elem().Set(cloneReflectValueDepth(cloneSourceValue(value.Elem()), depth+1))
 		return out
 	default:
-		return v
+		return cloneSourceValue(value)
+	}
+}
+
+func cloneSourceValue(value reflect.Value) reflect.Value {
+	if !value.IsValid() || value.CanInterface() {
+		return value
+	}
+	if value.CanAddr() {
+		return reflect.NewAt(value.Type(), unsafe.Pointer(value.UnsafeAddr())).Elem()
+	}
+	return value
+}
+
+const maxClonePropertyDepth = 100
+
+func cloneExportedFields(dst, src reflect.Value, depth int) {
+	typeInfo := dst.Type()
+	for i := 0; i < dst.NumField(); i++ {
+		field := typeInfo.Field(i)
+		dstField := dst.Field(i)
+		srcField := src.Field(i)
+		if field.Anonymous {
+			fieldType := field.Type
+			if fieldType.Kind() == reflect.Pointer {
+				if srcField.IsNil() {
+					continue
+				}
+				cloned := cloneReflectValueDepth(srcField, depth+1)
+				setCloneValue(dstField, cloned)
+				continue
+			}
+			if fieldType.Kind() == reflect.Struct {
+				cloneExportedFields(dstField, srcField, depth+1)
+				continue
+			}
+		}
+		if field.PkgPath != "" {
+			continue
+		}
+		setCloneValue(dstField, cloneReflectValueDepth(srcField, depth+1))
+	}
+}
+
+func setCloneValue(dst, src reflect.Value) {
+	if !src.IsValid() {
+		return
+	}
+	if src.Type().AssignableTo(dst.Type()) && dst.CanSet() {
+		dst.Set(src)
+		return
+	}
+	if dst.CanAddr() {
+		reflect.NewAt(dst.Type(), unsafe.Pointer(dst.UnsafeAddr())).Elem().Set(src)
 	}
 }
 
@@ -537,6 +658,9 @@ func (ds *DesiredState) ToHCluster() HCluster {
 	if len(refs) > 0 {
 		cluster.SecretRefs = refs
 	}
+	if len(ds.SecretRefs) > 0 {
+		cluster.SecretRefs = cloneServiceSecretRefsMap(ds.SecretRefs)
+	}
 	return cluster
 }
 
@@ -557,25 +681,25 @@ func (ds *DesiredState) ToHServices() []HService {
 			Restart:       r.Service.Restart,
 			Replicas:      r.Service.Replicas,
 			EnvFile:       r.Service.EnvFile,
-			Ports:         r.Service.Ports,
-			Volumes:       r.Service.Volumes,
-			Environment:   r.Service.Environment,
-			Labels:        r.Service.Labels,
-			Expose:        r.Service.Expose,
-			Networks:      r.Service.Networks,
-			DependsOn:     r.DependsOn,
-			SecretEnvRefs: r.Service.SecretEnvRefs,
+			Ports:         cloneStringMap(r.Service.Ports),
+			Volumes:       cloneStringMap(r.Service.Volumes),
+			Environment:   cloneStringMap(r.Service.Environment),
+			Labels:        cloneStringMap(r.Service.Labels),
+			Expose:        append([]string(nil), r.Service.Expose...),
+			Networks:      append([]string(nil), r.Service.Networks...),
+			DependsOn:     append([]string(nil), r.DependsOn...),
+			SecretEnvRefs: cloneSecretRefMap(r.Service.SecretEnvRefs),
 		}
 
 		if r.Service.Build != nil {
 			svc.Build = &Build{
 				Context:            r.Service.Build.Context,
 				Dockerfile:         r.Service.Build.Dockerfile,
-				Args:               r.Service.Build.Args,
+				Args:               cloneStringMap(r.Service.Build.Args),
 				Target:             r.Service.Build.Target,
-				SecretBuildArgRefs: r.Service.Build.SecretArgRefs,
+				SecretBuildArgRefs: cloneSecretRefMap(r.Service.Build.SecretArgRefs),
 			}
-			svc.SecretBuildArgRefs = r.Service.Build.SecretArgRefs
+			svc.SecretBuildArgRefs = cloneSecretRefMap(r.Service.Build.SecretArgRefs)
 		}
 
 		if len(r.Service.Healthchecks) > 0 {
@@ -653,15 +777,63 @@ func (ds *DesiredState) Marshal() ([]byte, error) {
 	return json.Marshal(ds)
 }
 
+// MarshalJSON validates the persistence contract before producing bytes so
+// direct struct construction cannot bypass named-reference or redaction rules.
+func (ds DesiredState) MarshalJSON() ([]byte, error) {
+	if err := ds.validatePersistence(); err != nil {
+		return nil, err
+	}
+	type alias DesiredState
+	return json.Marshal(alias(ds))
+}
+
+// UnmarshalJSON validates the complete envelope after decoding.
+func (ds *DesiredState) UnmarshalJSON(data []byte) error {
+	type alias DesiredState
+	if err := json.Unmarshal(data, (*alias)(ds)); err != nil {
+		return err
+	}
+	return ds.validatePersistence()
+}
+
+// Validate checks the complete persistence contract without serializing.
+// It is the shared gate used by planning and leader snapshot acceptance.
+func (ds *DesiredState) Validate() error {
+	return ds.validatePersistence()
+}
+
+func (ds *DesiredState) validatePersistence() error {
+	if ds.SchemaVersion > desiredStateSchemaVersion {
+		return fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
+	}
+	legacy := ds.SchemaVersion < desiredStateSchemaVersion
+	named := len(ds.Secrets) > 0 || len(ds.SecretRefs) > 0 || hasNamedDesiredResources(ds.Resources)
+	if named && legacy {
+		return fmt.Errorf("desired state schema version %d cannot carry named secret references", ds.SchemaVersion)
+	}
+	if err := validateClusterSecretPersistence(ds.ToHCluster(), legacy); err != nil {
+		return err
+	}
+	for _, resource := range ds.Resources {
+		if err := validateSecretProperties(resource.Properties, legacy); err != nil {
+			return fmt.Errorf("resource %s: %w", resource.ID.Key(), err)
+		}
+	}
+	if !legacy && !ds.Expanded {
+		expected := ConfigRevision(ds.ToHCluster())
+		if ds.Revision != expected {
+			return fmt.Errorf("desired state revision mismatch: contents hash to %q, not %q", expected, ds.Revision)
+		}
+	}
+	return nil
+}
+
 // UnmarshalDesiredState restores a DesiredState from JSON.
 // Returns an error if the schema version is newer than supported.
 func UnmarshalDesiredState(data []byte) (*DesiredState, error) {
 	ds := &DesiredState{}
 	if err := json.Unmarshal(data, ds); err != nil {
 		return nil, err
-	}
-	if ds.SchemaVersion > desiredStateSchemaVersion {
-		return nil, fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
 	}
 	return ds, nil
 }

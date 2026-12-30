@@ -2,10 +2,12 @@ package infra
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,80 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
+
+func assertExecNoSecretForms(t *testing.T, text string, secrets ...string) {
+	t.Helper()
+	forms := map[string]bool{}
+	for _, value := range secrets {
+		if value == "" {
+			continue
+		}
+		forms[value] = true
+		forms[base64.StdEncoding.EncodeToString([]byte(value))] = true
+		forms[base64.RawURLEncoding.EncodeToString([]byte(value))] = true
+		forms[url.QueryEscape(value)] = true
+		forms[url.PathEscape(value)] = true
+		encoded, _ := json.Marshal(value)
+		forms[string(encoded)] = true
+		forms[strings.Trim(string(encoded), `"`)] = true
+	}
+	for form := range forms {
+		if form != "" && strings.Contains(text, form) {
+			t.Fatalf("secret leaked in form %q", form)
+		}
+	}
+}
+
+func TestSecretRedaction_RecoveryRecordAndOperationPayloads(t *testing.T) {
+	const sentinel = "HELIOS305-BUILD-9c4e28"
+	redactor := secret.NewRedactor(sentinel)
+
+	op := model.NewOperation("prod", model.OpTypeApply, "sha256:named-ref-revision")
+	op.SetRedactor(redactor)
+	op.Recovery = &model.OperationRecovery{
+		ClusterName: "prod",
+		Action:      "resume",
+		Reason:      "reason " + sentinel,
+		Error:       "error " + sentinel,
+	}
+	task := model.NewTask(op.ID, "api", "create")
+	task.SetRedactor(redactor)
+	task.ProviderID = "provider-" + sentinel
+	task.Error = "task error " + sentinel
+	op.AddTasks(task)
+
+	data, err := json.Marshal(op)
+	if err != nil {
+		t.Fatalf("marshal operation: %v", err)
+	}
+	assertExecNoSecretForms(t, string(data), sentinel)
+	if !strings.Contains(string(data), secret.Marker) {
+		t.Fatalf("expected marker in %s", data)
+	}
+	if strings.Contains(string(data), "secret_env_refs") || strings.Contains(string(data), "secret_arg_refs") {
+		t.Fatalf("operation gained a secret payload: %s", data)
+	}
+
+	record := model.RecoveryRecord{
+		ClusterName: "prod",
+		Errors:      []string{"recovery failed " + sentinel},
+		RecoveredOperations: []model.RecoveryOperationRecord{{
+			OperationID: op.ID,
+			Action:      "resume",
+			Reason:      "reason " + sentinel,
+			Error:       "error " + sentinel,
+		}},
+	}
+	record.SetRedactor(redactor)
+	recordData, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshal recovery record: %v", err)
+	}
+	assertExecNoSecretForms(t, string(recordData), sentinel)
+	if !strings.Contains(string(recordData), secret.Marker) {
+		t.Fatalf("expected recovery marker in %s", recordData)
+	}
+}
 
 func TestSecretRedaction_OperationHistory(t *testing.T) {
 	t.Run("ExecuteWithOperation success and failure", func(t *testing.T) {
@@ -146,27 +222,24 @@ func (c *capturingCoordinator) Complete(_ context.Context, _ OperationLease, _ m
 func (c *capturingCoordinator) Clear(context.Context, OperationLease) error { return nil }
 
 func TestSecretRedaction_InfraPlan(t *testing.T) {
-	desired := &model.DesiredState{
-		ClusterName: "prod",
-		Revision:    "rev1",
-		Resources: []model.DesiredResource{{
-			ID:       model.ResourceID{Cluster: "prod", Name: "app"},
-			Provider: "docker",
-			Service: model.ServiceSpec{
-				Image: "nginx",
-				Environment: map[string]string{
-					"APP_ENV":     "prod",
-					"DB_PASSWORD": execSecretSentinel,
-					"DB_REF":      "vault:secret/data/db#password",
-				},
-				Build: &model.BuildSpec{
-					Context: ".", Dockerfile: "Dockerfile",
-					Args: map[string]string{"API_TOKEN": execSecretSentinel},
-				},
-			},
-		}},
+	cluster, err := model.ParseClusterConfig(`
+cluster "prod" {
+  service "app" {
+    image = "nginx"
+    environment = {
+      APP_ENV     = "prod"
+      DB_PASSWORD = "vault:secret/data/db#password"
+    }
+  }
+}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
 	}
+	desired := model.NewDesiredState(*cluster)
 	plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+	if plan.Err != nil {
+		t.Fatalf("plan error: %v", plan.Err)
+	}
 	if len(plan.Actions) != 1 || plan.Actions[0].Desired == nil {
 		t.Fatal("expected a create action with desired resource")
 	}
@@ -174,14 +247,8 @@ func TestSecretRedaction_InfraPlan(t *testing.T) {
 	if env["APP_ENV"] != "prod" {
 		t.Fatal("ordinary env changed")
 	}
-	if env["DB_PASSWORD"] != secret.Marker {
-		t.Fatal("plan did not redact sensitive literal")
-	}
-	if env["DB_REF"] != "vault:secret/data/db#password" {
+	if env["DB_PASSWORD"] != "vault:secret/data/db#password" {
 		t.Fatal("plan did not preserve reference")
-	}
-	if plan.Actions[0].Desired.Service.Build.Args["API_TOKEN"] != secret.Marker {
-		t.Fatal("plan did not redact build arg")
 	}
 	assertExecNoSecret(t, mustJSON(t, plan), execSecretSentinel)
 	if !strings.Contains(mustJSON(t, plan), "vault:secret/data/db#password") {

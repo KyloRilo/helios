@@ -3,6 +3,8 @@
 package secret
 
 import (
+	"fmt"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -123,6 +125,21 @@ func RedactAnyMap(values map[string]any) map[string]any {
 	if values == nil {
 		return nil
 	}
+	if PropertyNeedsCanonicalization(values) {
+		canonical, err := CanonicalizeProperty(values)
+		if err != nil {
+			return map[string]any{}
+		}
+		canonicalValues, ok := canonical.(map[string]any)
+		if !ok {
+			return map[string]any{}
+		}
+		out := make(map[string]any, len(canonicalValues))
+		for key, value := range canonicalValues {
+			out[key] = redactCanonicalValue(key, value)
+		}
+		return out
+	}
 	out := make(map[string]any, len(values))
 	for key, value := range values {
 		out[key] = redactAnyValue(key, value)
@@ -144,6 +161,66 @@ func redactMapValue(key, value string) string {
 }
 
 func redactAnyValue(key string, value any) any {
+	if value == nil {
+		return nil
+	}
+	if PropertyNeedsCanonicalization(value) {
+		canonical, err := CanonicalizeProperty(value)
+		if err != nil {
+			return Marker
+		}
+		return redactCanonicalValue(key, canonical)
+	}
+	return redactReflectValue(key, reflect.ValueOf(value)).Interface()
+}
+
+func redactCanonicalValue(key string, value any) any {
+	switch typed := value.(type) {
+	case string:
+		return redactMapValue(key, typed)
+	case []byte:
+		return Marker
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		parentSensitive := IsSensitiveKey(key)
+		for nested, item := range typed {
+			child := nested
+			if parentSensitive {
+				child = key
+			}
+			out[nested] = redactCanonicalValue(child, item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = redactCanonicalValue(key, item)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+func redactReflectValue(key string, value reflect.Value) reflect.Value {
+	if !value.IsValid() {
+		return value
+	}
+	if value.Kind() == reflect.Interface {
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		redacted := redactReflectValue(key, value.Elem())
+		out := reflect.New(value.Type()).Elem()
+		if redacted.IsValid() && redacted.Type().AssignableTo(value.Type()) {
+			out.Set(redacted)
+		} else if redacted.IsValid() && redacted.Type().AssignableTo(value.Elem().Type()) {
+			out.Set(redacted)
+		} else {
+			out.Set(value)
+		}
+		return out
+	}
 	parentSensitive := IsSensitiveKey(key)
 	childKey := func(nested string) string {
 		if parentSensitive {
@@ -151,58 +228,75 @@ func redactAnyValue(key string, value any) any {
 		}
 		return nested
 	}
-	switch typed := value.(type) {
-	case string:
-		return redactMapValue(key, typed)
-	case map[string]string:
-		out := make(map[string]string, len(typed))
-		for nested, item := range typed {
-			out[nested] = redactMapValue(childKey(nested), item)
+	switch value.Kind() {
+	case reflect.String:
+		out := reflect.New(value.Type()).Elem()
+		out.SetString(redactMapValue(key, value.String()))
+		return out
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		if value.Type().Key().Kind() != reflect.String {
+			out := make(map[string]any, value.Len())
+			iter := value.MapRange()
+			for iter.Next() {
+				nestedKey := fmt.Sprint(iter.Key().Interface())
+				out[nestedKey] = redactAnyValue(childKey(nestedKey), iter.Value().Interface())
+			}
+			return reflect.ValueOf(out)
+		}
+		out := reflect.MakeMapWithSize(value.Type(), value.Len())
+		iter := value.MapRange()
+		for iter.Next() {
+			nested := iter.Key()
+			nestedKey := nested.String()
+			out.SetMapIndex(nested, redactReflectValue(childKey(nestedKey), iter.Value()))
 		}
 		return out
-	case map[string][]string:
-		out := make(map[string][]string, len(typed))
-		for nested, items := range typed {
-			out[nested] = redactStringSlice(childKey(nested), items)
+	case reflect.Slice:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		if value.Type().Elem().Kind() == reflect.Uint8 {
+			// Byte slices are opaque binary to JSON (base64). Replace them
+			// rather than allowing an encoded secret to bypass redaction.
+			out := reflect.New(value.Type()).Elem()
+			out.SetBytes([]byte(Marker))
+			return out
+		}
+		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(redactReflectValue(key, value.Index(i)))
 		}
 		return out
-	case map[string]map[string]string:
-		out := make(map[string]map[string]string, len(typed))
-		for nested, items := range typed {
-			out[nested] = redactAnyValue(childKey(nested), items).(map[string]string)
+	case reflect.Array:
+		out := reflect.New(value.Type()).Elem()
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(redactReflectValue(key, value.Index(i)))
 		}
 		return out
-	case map[string]any:
-		out := make(map[string]any, len(typed))
-		for nested, item := range typed {
-			out[nested] = redactAnyValue(childKey(nested), item)
+	case reflect.Struct:
+		out := reflect.New(value.Type()).Elem()
+		out.Set(value)
+		typeInfo := value.Type()
+		for i := 0; i < value.NumField(); i++ {
+			if typeInfo.Field(i).PkgPath != "" || !out.Field(i).CanSet() {
+				continue
+			}
+			out.Field(i).Set(redactReflectValue(childKey(typeInfo.Field(i).Name), value.Field(i)))
 		}
 		return out
-	case []map[string]any:
-		out := make([]map[string]any, len(typed))
-		for i, item := range typed {
-			out[i] = redactAnyValue(key, item).(map[string]any)
+	case reflect.Pointer:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
 		}
+		out := reflect.New(value.Type().Elem())
+		out.Elem().Set(redactReflectValue(key, value.Elem()))
 		return out
-	case []any:
-		out := make([]any, len(typed))
-		for i, item := range typed {
-			out[i] = redactAnyValue(key, item)
-		}
-		return out
-	case []string:
-		return redactStringSlice(key, typed)
 	default:
 		return value
 	}
-}
-
-func redactStringSlice(key string, values []string) []string {
-	out := make([]string, len(values))
-	for i, value := range values {
-		out[i] = redactMapValue(key, value)
-	}
-	return out
 }
 
 // SafeError preserves the original error for errors.Is/errors.As while

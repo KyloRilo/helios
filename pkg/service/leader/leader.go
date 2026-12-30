@@ -371,7 +371,14 @@ func (l *LeaderService) PlanUpdate(desired *model.DesiredState) (*infra.InfraPla
 	}
 	l.mtx.RLock()
 	defer l.mtx.RUnlock()
-	return l.core.PlanUpdate(desired)
+	plan, err := l.core.PlanUpdate(desired)
+	if err != nil {
+		return nil, err
+	}
+	if plan != nil && plan.Err != nil {
+		return nil, plan.Err
+	}
+	return plan, nil
 }
 
 func (l *LeaderService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, desired *model.DesiredState) error {
@@ -380,6 +387,12 @@ func (l *LeaderService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, de
 	}
 	if err := l.requireReady(); err != nil {
 		return err
+	}
+	if plan == nil {
+		return fmt.Errorf("plan is nil")
+	}
+	if plan.Err != nil {
+		return plan.Err
 	}
 	l.mtx.Lock()
 	defer l.mtx.Unlock()
