@@ -188,6 +188,7 @@ func mergeRuntimeConfig(stored model.HCluster, desired *model.DesiredState) mode
 		if !ok {
 			continue
 		}
+		current.Image = service.Image
 		current.Environment = cloneStringMap(service.Environment)
 		current.SecretEnvRefs = cloneSecretRefMapCore(service.SecretEnvRefs)
 		current.SecretBuildArgRefs = cloneSecretRefMapCore(service.SecretBuildArgRefs)
@@ -196,6 +197,8 @@ func mergeRuntimeConfig(stored model.HCluster, desired *model.DesiredState) mode
 			build.Args = cloneStringMap(service.Build.Args)
 			build.SecretBuildArgRefs = cloneSecretRefMapCore(service.SecretBuildArgRefs)
 			current.Build = &build
+		} else {
+			current.Build = nil
 		}
 		byName[service.Name] = current
 	}
