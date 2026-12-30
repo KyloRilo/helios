@@ -51,9 +51,13 @@ type InfraPlan struct {
 	IdempotencyKey string                        `json:"idempotency_key,omitempty"`
 	Actions        []InfraAction                 `json:"actions"`
 	Outputs        map[string]model.PublicOutput `json:"outputs,omitempty"`
+	Err            error                         `json:"-"`
 }
 
 func (p *InfraPlan) HasChanges() bool {
+	if p == nil || p.Err != nil {
+		return false
+	}
 	for _, a := range p.Actions {
 		if a.Op.IsMutating() {
 			return true
@@ -171,10 +175,17 @@ func (ip *InfraPlanner) Plan(
 	current *model.ClusterResourceState,
 	observed *model.ObservedState,
 ) *InfraPlan {
+	if desired == nil {
+		return &InfraPlan{Err: fmt.Errorf("desired state is nil")}
+	}
 	plan := &InfraPlan{
 		ClusterName: desired.ClusterName,
 		DesiredRev:  desired.Revision,
 		Outputs:     desired.Outputs,
+	}
+	if err := desired.Validate(); err != nil {
+		plan.Err = fmt.Errorf("invalid desired state: %w", err)
+		return plan
 	}
 
 	mu := stateMutex(current)

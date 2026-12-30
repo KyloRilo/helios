@@ -17,6 +17,9 @@ func TestPlanner_NamedRefOnlyChangeProducesUpdate(t *testing.T) {
 			Environment:   map[string]string{"DB_PASSWORD": "secret.db.password"},
 			SecretEnvRefs: map[string]model.SecretRef{"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"}},
 		}},
+		SecretRefs: map[string]model.ServiceSecretRefs{
+			"api": {Environment: map[string]model.SecretRef{"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"}}},
+		},
 	}
 	before := model.NewDesiredState(cluster)
 	beforeJSON, err := before.Marshal()
@@ -28,6 +31,14 @@ func TestPlanner_NamedRefOnlyChangeProducesUpdate(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 	after.Resources[0].Service.SecretEnvRefs["DB_PASSWORD"] = model.SecretRef{Namespace: "other", Name: "db", Field: "password"}
+	after.Secrets[0].Namespace = "other"
+	after.Secrets[0].Ref.Namespace = "other"
+	for i := range after.Secrets[0].References {
+		after.Secrets[0].References[i].Namespace = "other"
+	}
+	aggregate := after.SecretRefs["api"]
+	aggregate.Environment["DB_PASSWORD"] = model.SecretRef{Namespace: "other", Name: "db", Field: "password"}
+	after.SecretRefs["api"] = aggregate
 
 	if before.Resources[0].Service.Environment["DB_PASSWORD"] != after.Resources[0].Service.Environment["DB_PASSWORD"] {
 		t.Fatal("redacted rendering must stay identical for this test")

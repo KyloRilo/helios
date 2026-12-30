@@ -700,15 +700,46 @@ func (ds *DesiredState) UnmarshalJSON(data []byte) error {
 	return ds.validatePersistence()
 }
 
+// Validate checks the complete persistence contract without serializing.
+// It is the shared gate used by planning and leader snapshot acceptance.
+func (ds *DesiredState) Validate() error {
+	return ds.validatePersistence()
+}
+
+// ValidateDesiredResourceSecretSinks validates env/build/property sinks on a
+// standalone desired resource without declaration context.
+func ValidateDesiredResourceSecretSinks(resource DesiredResource) error {
+	validRefs := validRefsForDeclarations(nil)
+	if err := validateSecretSink("environment", resource.Service.Environment, resource.Service.SecretEnvRefs, validRefs, false, false); err != nil {
+		return err
+	}
+	if resource.Service.Build != nil {
+		refs := resource.Service.Build.SecretArgRefs
+		if err := validateSecretSink("build args", resource.Service.Build.Args, refs, validRefs, false, false); err != nil {
+			return err
+		}
+	}
+	return validateSecretProperties(resource.Properties)
+}
+
 func (ds *DesiredState) validatePersistence() error {
 	if ds.SchemaVersion > desiredStateSchemaVersion {
 		return fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
 	}
+	legacy := ds.SchemaVersion < desiredStateSchemaVersion
 	named := len(ds.Secrets) > 0 || len(ds.SecretRefs) > 0 || hasNamedDesiredResources(ds.Resources)
-	if named && ds.SchemaVersion < desiredStateSchemaVersion {
+	if named && legacy {
 		return fmt.Errorf("desired state schema version %d cannot carry named secret references", ds.SchemaVersion)
 	}
-	return validateClusterSecretPersistence(ds.ToHCluster(), ds.SchemaVersion < desiredStateSchemaVersion)
+	if err := validateClusterSecretPersistence(ds.ToHCluster(), legacy); err != nil {
+		return err
+	}
+	for _, resource := range ds.Resources {
+		if err := validateSecretProperties(resource.Properties); err != nil {
+			return fmt.Errorf("resource %s: %w", resource.ID.Key(), err)
+		}
+	}
+	return nil
 }
 
 // UnmarshalDesiredState restores a DesiredState from JSON.

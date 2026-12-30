@@ -239,7 +239,13 @@ func (e *PlanExecutor) execute(
 	clusterState *model.ClusterResourceState,
 	opCtx *operationContext,
 ) *ExecutionResult {
+	if plan == nil {
+		return &ExecutionResult{}
+	}
 	result := &ExecutionResult{ClusterName: plan.ClusterName}
+	if plan.Err != nil {
+		return result
+	}
 	if opCtx == nil {
 		opCtx = &operationContext{}
 	}

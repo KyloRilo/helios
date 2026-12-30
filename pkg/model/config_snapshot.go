@@ -220,10 +220,14 @@ func (s *LeaderConfigSnapshot) Validate(clusterName string) error {
 	if s.Revision == "" {
 		return fmt.Errorf("leader config snapshot for %q has no revision", s.Cluster.Name)
 	}
+	if err := s.validatePersistence(); err != nil {
+		return err
+	}
+	legacy := s.SchemaVersion < leaderConfigSnapshotSchemaVersion || len(s.Secrets) == 0
 	cluster := s.Cluster
 	cluster.Secrets = cloneSecretDeclarations(s.Secrets)
 	cluster.SecretRefs = cloneServiceSecretRefsMap(s.SecretRefs)
-	if ok, err := cluster.IsValid(); !ok {
+	if ok, err := cluster.isValid(legacy); !ok {
 		return fmt.Errorf("leader config snapshot for %q is invalid: %w", s.Cluster.Name, err)
 	}
 	return nil

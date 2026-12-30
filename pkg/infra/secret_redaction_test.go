@@ -146,27 +146,24 @@ func (c *capturingCoordinator) Complete(_ context.Context, _ OperationLease, _ m
 func (c *capturingCoordinator) Clear(context.Context, OperationLease) error { return nil }
 
 func TestSecretRedaction_InfraPlan(t *testing.T) {
-	desired := &model.DesiredState{
-		ClusterName: "prod",
-		Revision:    "rev1",
-		Resources: []model.DesiredResource{{
-			ID:       model.ResourceID{Cluster: "prod", Name: "app"},
-			Provider: "docker",
-			Service: model.ServiceSpec{
-				Image: "nginx",
-				Environment: map[string]string{
-					"APP_ENV":     "prod",
-					"DB_PASSWORD": execSecretSentinel,
-					"DB_REF":      "vault:secret/data/db#password",
-				},
-				Build: &model.BuildSpec{
-					Context: ".", Dockerfile: "Dockerfile",
-					Args: map[string]string{"API_TOKEN": execSecretSentinel},
-				},
-			},
-		}},
+	cluster, err := model.ParseClusterConfig(`
+cluster "prod" {
+  service "app" {
+    image = "nginx"
+    environment = {
+      APP_ENV     = "prod"
+      DB_PASSWORD = "vault:secret/data/db#password"
+    }
+  }
+}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
 	}
+	desired := model.NewDesiredState(*cluster)
 	plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+	if plan.Err != nil {
+		t.Fatalf("plan error: %v", plan.Err)
+	}
 	if len(plan.Actions) != 1 || plan.Actions[0].Desired == nil {
 		t.Fatal("expected a create action with desired resource")
 	}
@@ -174,14 +171,8 @@ func TestSecretRedaction_InfraPlan(t *testing.T) {
 	if env["APP_ENV"] != "prod" {
 		t.Fatal("ordinary env changed")
 	}
-	if env["DB_PASSWORD"] != secret.Marker {
-		t.Fatal("plan did not redact sensitive literal")
-	}
-	if env["DB_REF"] != "vault:secret/data/db#password" {
+	if env["DB_PASSWORD"] != "vault:secret/data/db#password" {
 		t.Fatal("plan did not preserve reference")
-	}
-	if plan.Actions[0].Desired.Service.Build.Args["API_TOKEN"] != secret.Marker {
-		t.Fatal("plan did not redact build arg")
 	}
 	assertExecNoSecret(t, mustJSON(t, plan), execSecretSentinel)
 	if !strings.Contains(mustJSON(t, plan), "vault:secret/data/db#password") {

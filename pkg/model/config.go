@@ -3,7 +3,6 @@ package model
 import (
 	"fmt"
 	"os"
-	"sort"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/eval"
@@ -192,6 +191,10 @@ type HCluster struct {
 }
 
 func (cfg HCluster) IsValid() (bool, error) {
+	return cfg.isValid(false)
+}
+
+func (cfg HCluster) isValid(legacy bool) (bool, error) {
 	if cfg.Name == "" {
 		return false, fmt.Errorf("Cluster name is required")
 	}
@@ -200,8 +203,12 @@ func (cfg HCluster) IsValid() (bool, error) {
 		return false, fmt.Errorf("At least one service is required")
 	}
 
+	var validRefs map[string]bool
+	if len(cfg.Secrets) > 0 {
+		validRefs = validRefsForDeclarations(cfg.Secrets)
+	}
 	for _, svc := range cfg.Services {
-		if ok, err := svc.IsValid(); !ok {
+		if ok, err := svc.isValid(validRefs, legacy); !ok {
 			return false, fmt.Errorf("Service %s is invalid => %s", svc.Name, err)
 		}
 	}
@@ -266,6 +273,10 @@ var validRestartPolicies = map[compute.RestartPolicy]bool{
 }
 
 func (svc HService) IsValid() (bool, error) {
+	return svc.isValid(nil, false)
+}
+
+func (svc HService) isValid(validRefs map[string]bool, legacy bool) (bool, error) {
 	if svc.Image == "" && svc.Build == nil {
 		return false, fmt.Errorf("Service %s must have either an image or build configuration", svc.Name)
 	}
@@ -286,11 +297,15 @@ func (svc HService) IsValid() (bool, error) {
 		return false, fmt.Errorf("Service %s has invalid healthchecks: %w", svc.Name, err)
 	}
 
-	if err := validateSensitiveConfigWithRefs("environment", svc.Environment, svc.SecretEnvRefs); err != nil {
+	if err := validateSecretSink("environment", svc.Environment, svc.SecretEnvRefs, validRefs, legacy, false); err != nil {
 		return false, fmt.Errorf("Service %s %w", svc.Name, err)
 	}
+	buildRefs := svc.SecretBuildArgRefs
 	if svc.Build != nil {
-		if err := validateSensitiveConfigWithRefs("build args", svc.Build.Args, svc.SecretBuildArgRefs); err != nil {
+		if len(buildRefs) == 0 {
+			buildRefs = svc.Build.SecretBuildArgRefs
+		}
+		if err := validateSecretSink("build args", svc.Build.Args, buildRefs, validRefs, legacy, false); err != nil {
 			return false, fmt.Errorf("Service %s %w", svc.Name, err)
 		}
 	}
@@ -299,29 +314,11 @@ func (svc HService) IsValid() (bool, error) {
 }
 
 func validateSensitiveConfig(kind string, values map[string]string) error {
-	return validateSensitiveConfigWithRefs(kind, values, nil)
+	return validateSecretSink(kind, values, nil, nil, false, false)
 }
 
 func validateSensitiveConfigWithRefs(kind string, values map[string]string, refs map[string]SecretRef) error {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		if _, ok := refs[key]; ok {
-			continue
-		}
-		value := values[key]
-		if value == "" || !secret.IsSensitiveKey(key) {
-			continue
-		}
-		if secret.IsVaultReference(value) || value == secret.Marker {
-			continue
-		}
-		return fmt.Errorf("contains literal value for sensitive %s key %q; use vault:<path>#<field>", kind, key)
-	}
-	return nil
+	return validateSecretSink(kind, values, refs, nil, false, false)
 }
 
 type Build struct {

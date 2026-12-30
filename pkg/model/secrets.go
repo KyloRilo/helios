@@ -181,26 +181,11 @@ func validateClusterSecretPersistence(cluster HCluster, legacy bool) error {
 	if err := validateSecretDeclarations(cluster.Name, cluster.Secrets, cluster.SecretRefs); err != nil {
 		return err
 	}
-	validRefs := map[string]bool{}
-	hasDeclarations := len(cluster.Secrets) > 0
-	for _, decl := range cluster.Secrets {
-		for _, field := range decl.Fields {
-			ref := decl.Ref
-			if ref.Name == "" {
-				ref.Name = decl.Name
-			}
-			if ref.Namespace == "" {
-				ref.Namespace = decl.Namespace
-			}
-			ref.Field = field
-			validRefs[secretRefKey(ref)] = true
-		}
-	}
-
+	validRefs := validRefsForDeclarations(cluster.Secrets)
 	services := make(map[string]HService, len(cluster.Services))
 	for _, svc := range cluster.Services {
 		services[svc.Name] = svc
-		if err := validateServiceSecretPersistence(svc, validRefs, hasDeclarations, legacy); err != nil {
+		if err := validateServiceSecretPersistence(svc, validRefs, legacy); err != nil {
 			return err
 		}
 	}
@@ -220,19 +205,46 @@ func validateClusterSecretPersistence(cluster HCluster, legacy bool) error {
 	return nil
 }
 
-func validateServiceSecretPersistence(svc HService, validRefs map[string]bool, hasDeclarations, legacy bool) error {
-	if err := validateSecretSink("environment", svc.Environment, svc.SecretEnvRefs, validRefs, hasDeclarations, legacy); err != nil {
+func validRefsForDeclarations(declarations []SecretDeclaration) map[string]bool {
+	validRefs := map[string]bool{}
+	for _, decl := range declarations {
+		for _, field := range decl.Fields {
+			ref := decl.Ref
+			if ref.Name == "" {
+				ref.Name = decl.Name
+			}
+			if ref.Namespace == "" {
+				ref.Namespace = decl.Namespace
+			}
+			ref.Field = field
+			validRefs[secretRefKey(ref)] = true
+		}
+	}
+	return validRefs
+}
+
+func validateServiceSecretPersistence(svc HService, validRefs map[string]bool, legacy bool) error {
+	if err := validateSecretSink("environment", svc.Environment, svc.SecretEnvRefs, validRefs, legacy, false); err != nil {
 		return fmt.Errorf("service %q: %w", svc.Name, err)
 	}
+	buildRefs := svc.SecretBuildArgRefs
 	if svc.Build != nil {
-		if err := validateSecretSink("build args", svc.Build.Args, svc.Build.SecretBuildArgRefs, validRefs, hasDeclarations, legacy); err != nil {
+		if len(buildRefs) == 0 {
+			buildRefs = svc.Build.SecretBuildArgRefs
+		}
+		if err := validateSecretSink("build args", svc.Build.Args, buildRefs, validRefs, legacy, false); err != nil {
 			return fmt.Errorf("service %q: %w", svc.Name, err)
 		}
 	}
 	return nil
 }
 
-func validateSecretSink(kind string, values map[string]string, refs map[string]SecretRef, validRefs map[string]bool, hasDeclarations, legacy bool) error {
+// validateSecretSink checks env/build-arg sink values against their structured
+// ref map. validRefs is nil for direct HCL validation (where declarations are
+// checked separately) and non-nil for persistence validation. legacy permits
+// markers and empty sensitive values because schema 0/1 snapshots are redacted
+// by construction; strict schema-2 envelopes must carry a real reference.
+func validateSecretSink(kind string, values map[string]string, refs map[string]SecretRef, validRefs map[string]bool, legacy, allowLiteralMarkers bool) error {
 	keys := make(map[string]bool, len(values)+len(refs))
 	for key := range values {
 		keys[key] = true
@@ -250,7 +262,6 @@ func validateSecretSink(kind string, values map[string]string, refs map[string]S
 		ref, hasRef := refs[key]
 		value, hasValue := values[key]
 		sensitiveKey := secret.IsSensitiveKey(key)
-		secretContext := sensitiveKey || hasDeclarations
 
 		if hasRef {
 			if err := validateSecretRef(ref); err != nil {
@@ -262,7 +273,7 @@ func validateSecretSink(kind string, values map[string]string, refs map[string]S
 			if value != ref.ReferenceName() {
 				return fmt.Errorf("%s key %q value does not match its structured reference", kind, key)
 			}
-			if !validRefs[secretRefKey(ref)] {
+			if validRefs != nil && !validRefs[secretRefKey(ref)] {
 				return fmt.Errorf("%s key %q uses an undeclared secret reference", kind, key)
 			}
 			continue
@@ -272,7 +283,7 @@ func validateSecretSink(kind string, values map[string]string, refs map[string]S
 			continue
 		}
 		if value == "" {
-			if sensitiveKey {
+			if sensitiveKey && !legacy {
 				return fmt.Errorf("%s key %q has an empty sensitive value", kind, key)
 			}
 			continue
@@ -281,23 +292,22 @@ func validateSecretSink(kind string, values map[string]string, refs map[string]S
 			continue
 		}
 		if strings.HasPrefix(value, "vault:") {
-			if secretContext {
+			if sensitiveKey || validRefs != nil {
 				return fmt.Errorf("%s key %q contains a malformed vault reference", kind, key)
 			}
 			continue
 		}
 		if looksLikeNamedSecretRef(value) {
-			return fmt.Errorf("%s key %q contains a plain string that resembles a named secret reference", kind, key)
+			if sensitiveKey || validRefs != nil {
+				return fmt.Errorf("%s key %q contains a plain string that resembles a named secret reference", kind, key)
+			}
+			continue
 		}
 		if value == secret.Marker {
-			// Legacy snapshots redact every literal because the evaluator has
-			// already removed the values. In schema 2, markers are allowed for
-			// sensitive keys outside the ref map; ref-bearing keys are checked
-			// above, and public markers remain ordinary non-sensitive text.
-			if legacy || (hasDeclarations && sensitiveKey) {
+			if !sensitiveKey {
 				continue
 			}
-			if !secretContext {
+			if legacy || allowLiteralMarkers {
 				continue
 			}
 			return fmt.Errorf("%s key %q contains a redaction marker instead of a reference", kind, key)
@@ -307,6 +317,66 @@ func validateSecretSink(kind string, values map[string]string, refs map[string]S
 		}
 	}
 	return nil
+}
+
+// validateSecretProperties rejects reference-shaped or marker strings in
+// provider property containers. Properties are not named-ref capable; ordinary
+// literals are still defensively redacted by the existing redaction layer.
+func validateSecretProperties(values map[string]any) error {
+	return validateSecretPropertyValue("", values)
+}
+
+func validateSecretPropertyValue(path string, value any) error {
+	switch typed := value.(type) {
+	case string:
+		if typed == secret.Marker {
+			return fmt.Errorf("provider property %q contains a redaction marker", path)
+		}
+		if strings.HasPrefix(typed, "vault:") && !secret.IsVaultReference(typed) {
+			return fmt.Errorf("provider property %q contains a malformed vault reference", path)
+		}
+		if looksLikeNamedSecretRef(typed) {
+			return fmt.Errorf("provider property %q is not named-ref capable", path)
+		}
+	case map[string]any:
+		for key, item := range typed {
+			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
+				return err
+			}
+		}
+	case map[string]string:
+		for key, item := range typed {
+			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for i, item := range typed {
+			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
+				return err
+			}
+		}
+	case []string:
+		for i, item := range typed {
+			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
+				return err
+			}
+		}
+	case []map[string]any:
+		for i, item := range typed {
+			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func joinPropertyPath(parent, key string) string {
+	if parent == "" {
+		return key
+	}
+	return parent + "." + key
 }
 
 func looksLikeNamedSecretRef(value string) bool {
