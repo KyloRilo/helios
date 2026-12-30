@@ -102,6 +102,13 @@ func TestReview_PropertyValuesRoundTripThroughUnmarshal(t *testing.T) {
 	for _, shape := range shapes {
 		for _, target := range targets {
 			t.Run(shape.name+"/"+target.name, func(t *testing.T) {
+				propertyKey := "config"
+				placeholder := "SAFE_VALUE"
+				basePlaceholder := placeholder
+				if target.valid {
+					propertyKey = "credentials"
+					basePlaceholder = secret.Marker
+				}
 				ds := &DesiredState{
 					SchemaVersion: 2,
 					ClusterName:   "prod",
@@ -110,15 +117,16 @@ func TestReview_PropertyValuesRoundTripThroughUnmarshal(t *testing.T) {
 						ID:         ResourceID{Cluster: "prod", Name: "app"},
 						Provider:   "docker",
 						Service:    ServiceSpec{Image: "nginx"},
-						Properties: map[string]any{"payload": shape.value("SAFE_VALUE")},
+						Properties: map[string]any{propertyKey: shape.value(placeholder)},
 					}},
 				}
 				base, err := ds.Marshal()
 				if err != nil {
 					t.Fatalf("marshal safe base: %v", err)
 				}
-				encoded, _ := json.Marshal(target.value)
-				tampered := []byte(strings.ReplaceAll(string(base), `"SAFE_VALUE"`, string(encoded)))
+				oldJSON, _ := json.Marshal(basePlaceholder)
+				newJSON, _ := json.Marshal(target.value)
+				tampered := []byte(strings.ReplaceAll(string(base), string(oldJSON), string(newJSON)))
 				restored, err := UnmarshalDesiredState(tampered)
 				if target.valid {
 					if err != nil {

@@ -52,7 +52,7 @@ func TestReview_CloneClusterSecretMetadataIsDeepAndPreservesDerivedRefs(t *testi
 	}
 
 	withoutAggregate := reviewCoreCloneDesired()
-	withoutAggregate.SecretRefs = nil
+	withoutAggregate.SecretRefs = map[string]model.ServiceSecretRefs{}
 	derived := cloneClusterSecretMetadata(withoutAggregate.ToHCluster(), withoutAggregate)
 	if len(derived.SecretRefs) == 0 || derived.SecretRefs["api"].Environment["PUBLIC"].Name != "db" {
 		t.Fatalf("empty desired aggregate refs erased derived service refs: %#v", derived.SecretRefs)
@@ -80,7 +80,7 @@ func TestReview_MergeRuntimeConfigDoesNotShareSecretMetadata(t *testing.T) {
 	}
 
 	noAggregate := reviewCoreCloneDesired()
-	noAggregate.SecretRefs = nil
+	noAggregate.SecretRefs = map[string]model.ServiceSecretRefs{}
 	effective = mergeRuntimeConfig(stored, noAggregate)
 	if len(effective.SecretRefs) == 0 || effective.SecretRefs["api"].Environment["PUBLIC"].Name != "db" {
 		t.Fatalf("hydration erased derived aggregate refs: %#v", effective.SecretRefs)

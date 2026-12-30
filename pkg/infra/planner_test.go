@@ -936,6 +936,7 @@ func TestPlanner_NamedRefOnlyChangeProducesUpdate(t *testing.T) {
 	aggregate := after.SecretRefs["api"]
 	aggregate.Environment["DB_PASSWORD"] = model.SecretRef{Namespace: "other", Name: "db", Field: "password"}
 	after.SecretRefs["api"] = aggregate
+	after.Revision = model.ConfigRevision(after.ToHCluster())
 
 	if before.Resources[0].Service.Environment["DB_PASSWORD"] != after.Resources[0].Service.Environment["DB_PASSWORD"] {
 		t.Fatal("redacted rendering must stay identical for this test")

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
@@ -771,22 +772,6 @@ func (ds *DesiredState) Validate() error {
 	return ds.validatePersistence()
 }
 
-// ValidateDesiredResourceSecretSinks validates env/build/property sinks on a
-// standalone desired resource without declaration context.
-func ValidateDesiredResourceSecretSinks(resource DesiredResource) error {
-	validRefs := validRefsForDeclarations(nil)
-	if err := validateSecretSink("environment", resource.Service.Environment, resource.Service.SecretEnvRefs, validRefs, false, false); err != nil {
-		return err
-	}
-	if resource.Service.Build != nil {
-		refs := resource.Service.Build.SecretArgRefs
-		if err := validateSecretSink("build args", resource.Service.Build.Args, refs, validRefs, false, false); err != nil {
-			return err
-		}
-	}
-	return validateSecretProperties(resource.Properties, false)
-}
-
 func (ds *DesiredState) validatePersistence() error {
 	if ds.SchemaVersion > desiredStateSchemaVersion {
 		return fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
@@ -802,6 +787,12 @@ func (ds *DesiredState) validatePersistence() error {
 	for _, resource := range ds.Resources {
 		if err := validateSecretProperties(resource.Properties, legacy); err != nil {
 			return fmt.Errorf("resource %s: %w", resource.ID.Key(), err)
+		}
+	}
+	if !legacy && !ds.Expanded && strings.HasPrefix(ds.Revision, "sha256:") {
+		expected := ConfigRevision(ds.ToHCluster())
+		if ds.Revision != expected {
+			return fmt.Errorf("desired state revision mismatch: contents hash to %q, not %q", expected, ds.Revision)
 		}
 	}
 	return nil

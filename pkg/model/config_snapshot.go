@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/secret"
@@ -186,9 +187,18 @@ func (s *LeaderConfigSnapshot) validatePersistence() error {
 	cluster := s.Cluster
 	cluster.Secrets = cloneSecretDeclarations(s.Secrets)
 	cluster.SecretRefs = cloneServiceSecretRefsMap(s.SecretRefs)
-	legacy := s.SchemaVersion < leaderConfigSnapshotSchemaVersion || len(s.Secrets) == 0
+	// Schema is the legacy boundary. Declaration presence must not make a
+	// schema-2 envelope permissive, and schema-0/1 snapshots remain legacy
+	// even if they carry declaration-like metadata.
+	legacy := s.SchemaVersion < leaderConfigSnapshotSchemaVersion
 	if err := validateClusterSecretPersistence(cluster, legacy); err != nil {
 		return fmt.Errorf("leader config snapshot for %q is invalid: %w", s.Cluster.Name, err)
+	}
+	if !legacy && strings.HasPrefix(s.Revision, "sha256:") {
+		expected := ConfigRevision(cluster)
+		if s.Revision != expected {
+			return fmt.Errorf("leader config snapshot for %q revision mismatch: contents hash to %q, not %q", s.Cluster.Name, expected, s.Revision)
+		}
 	}
 	return nil
 }
@@ -223,12 +233,18 @@ func (s *LeaderConfigSnapshot) Validate(clusterName string) error {
 	if err := s.validatePersistence(); err != nil {
 		return err
 	}
-	legacy := s.SchemaVersion < leaderConfigSnapshotSchemaVersion || len(s.Secrets) == 0
+	legacy := s.SchemaVersion < leaderConfigSnapshotSchemaVersion
 	cluster := s.Cluster
 	cluster.Secrets = cloneSecretDeclarations(s.Secrets)
 	cluster.SecretRefs = cloneServiceSecretRefsMap(s.SecretRefs)
 	if ok, err := cluster.isValid(legacy); !ok {
 		return fmt.Errorf("leader config snapshot for %q is invalid: %w", s.Cluster.Name, err)
+	}
+	if !legacy && strings.HasPrefix(s.Revision, "sha256:") {
+		expected := ConfigRevision(cluster)
+		if s.Revision != expected {
+			return fmt.Errorf("leader config snapshot for %q revision mismatch: contents hash to %q, not %q", s.Cluster.Name, expected, s.Revision)
+		}
 	}
 	return nil
 }

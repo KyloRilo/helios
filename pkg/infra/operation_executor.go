@@ -423,6 +423,17 @@ func (oe *OperationExecutor) ResumeOperation(
 	plan *InfraPlan,
 	clusterState *model.ClusterResourceState,
 ) (*ExecutionResult, *model.Operation) {
+	if plan.Err != nil {
+		redactor := oe.redactorForPlan(plan)
+		op.SetErrorWithRedactor(plan.Err.Error(), redactor)
+		for _, status := range model.OpTransitionPath(op.Status, model.OpFailed) {
+			if err := op.Transition(status); err != nil {
+				break
+			}
+		}
+		return &ExecutionResult{ClusterName: plan.ClusterName}, op
+	}
+
 	succeededTasks := make(map[string]bool)
 	for _, t := range op.Tasks {
 		if t.Status == model.TaskSucceeded {
