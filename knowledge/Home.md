@@ -5,7 +5,7 @@ source_paths:
   - AGENTS.md
   - docs
   - docs/backlog/2026-12-20-obsidian-documentation.md
-verified: 2026-12-20
+verified: 2026-12-23
 tags:
   - navigation
   - governance
@@ -14,6 +14,7 @@ tags:
 # Helios Knowledge Base
 
 > **Migration in progress:** the legacy [`docs/`](../docs/) tree remains the authoritative repository guidance until HELIOS-296 completes cutover. This vault currently contains its foundation only, not the completed subject documentation.
+> **Vault-root resolution (HELIOS-295):** this PR restores the canonical `knowledge/` root. The owner selected `knowledge/System Architecture.md` for HELIOS-271, matching the merged HELIOS-270 foundation, the retained backlog, and [PR #121](https://github.com/KyloRilo/helios/pull/121). No global `HeliosKB/` rename is approved or performed. [HELIOS-295 (#111)](https://github.com/KyloRilo/helios/issues/111) and [HELIOS-296 (#112)](https://github.com/KyloRilo/helios/issues/112) continue to own final integration and cutover checks against the single `knowledge/` root.
 
 Helios is a Go proof-of-concept for orchestrating container and compute workloads from HCL manifests. This vault is being built as a source-verified, maintainable map of the implementation. It is designed to work as plain Markdown in GitHub or an ordinary editor; Obsidian graph, backlink, and property views are optional conveniences.
 
@@ -33,9 +34,9 @@ This is an index of the main areas, not a list of every file in the vault. The s
 
 ### `knowledge/`
 
-The vault root holds the navigation, architecture, and consolidated issue index.
+The vault root holds navigation, architecture, and the consolidated issue index.
 
-- **System Architecture and Manifest Boundaries** — package direction, system flows, and the split between internal infrastructure and user-workload manifests.
+- [System Architecture](System%20Architecture.md) — package direction, system flows, and the split between internal infrastructure and user-workload manifests.
 - **Known Issues and Tracking References** — the single revalidated index of implementation gaps, deferred work, and source/backlog links.
 
 ### `knowledge/modules/`
@@ -50,7 +51,7 @@ Implementation-oriented notes for the major subsystems.
 - **Reconciliation and Recovery** — observation, drift, report/correction behavior, retry, recovery, and runtime signals.
 - **Compute and Storage Controllers** — the legacy controller delegation chain, Docker implementation, cloud shims, and storage status.
 - **Provider System and Composition** — provider capabilities, Docker/AWS support, registration, translation, expansion, and credentials.
-- **Service Orchestration** — Core, leader, and worker responsibilities, bootstrap, lifecycle, and build delegation.
+- **Service Orchestration** — Core, leader, and worker responsibilities, bootstrap, lifecycle, and the boundary between wired and unwired build handling.
 - **Cluster Coordination** — Proto.Actor, Consul lifecycle, Raft services/FSM, Vault, and coordination topology.
 - **API and Messaging** — protobuf message groups, actor grain contracts, and request/response flows.
 - **CLI and Entrypoints** — commands, flags, CLI composition, leader/worker startup, and execution modes.
