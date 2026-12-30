@@ -240,6 +240,46 @@ object "consul_cfg" {
 
 The eval engine provides built-in functions in four categories — **string** (`upper`, `lower`, `format`, `join`, `split`, `replace`, `trimspace`, `substr`, `strlen`), **collection** (`concat`, `coalesce`, `lookup`), **numeric** (`range`), and **encoding** (`jsonencode`). Standard HCL expressions (`for`, conditionals, interpolation `${}`) also work. See `pkg/model/eval/eval.go` for the full list and implementations.
 
+## Secrets
+
+Cluster-scoped `secret "name"` blocks declare a named reference and, optionally, a sensitive value:
+
+```hcl
+variable "db_credentials" {
+  sensitive = true
+  default   = "set-via-var-or-secret-channel"
+}
+
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    field     = "password"
+    value     = var.db_credentials
+  }
+
+  service "api" {
+    environment = {
+      DB_PASSWORD = secret.db.password
+    }
+    build {
+      context    = "."
+      dockerfile = "Dockerfile"
+      args       = { DB_PASSWORD = secret.db.password }
+    }
+  }
+}
+```
+
+The sensitive `default` above is a local placeholder only. Supply real values through the override mechanisms in [Supplying Variable Values](#supplying-variable-values) rather than committing them in the manifest.
+
+- `value` may be only a direct traversal of a variable marked `sensitive = true` (optionally `var.creds[index]` or `var.creds[each.key]` for `for_each`); inline literals, templates, functions, locals, and non-sensitive variables are rejected. Sensitive variables are omitted from the general `var` namespace and cannot be read indirectly or as a whole object.
+- String values default to field `value`; `field` selects another single field and cannot be combined with `fields`. Flat non-empty maps with non-empty string values may omit `fields`, in which case their keys form the field set; when `fields` is supplied, it must match the key set exactly. A declaration without `value` is reference-only and must declare non-empty `fields`; no backend access occurs during evaluation.
+- `for_each` supports list/tuple/set/map/object/number forms. `each.key` and `each.value` are available in `namespace`, `field`, and `fields` metadata, but a sensitive value index may use only `each.key` or a literal, not `each.value`. Declarations expand to deterministic logical names and are referenced as `secret.<name>["key"].<field>` or `secret.<name>[index].<field>`.
+- References are allowed only in `service.environment` and `service.build.args`. They are rejected in labels, image, command, deps, healthchecks, dynamic metadata, and every other sink. Only evaluator-produced `secret.*` traversals become structured references; an ordinary string such as `"secret.db.password"` remains a plain string. Unknown, malformed, cross-cluster, and forward references fail validation, including dynamic content that uses `each.key` in an index such as `secret.later[each.key].token`.
+- Inline `vault:<path>#<field>` remains readable during the transition and records a source-located deprecation warning in `SecretWarnings`; the CLI does not currently print these warnings. A named declaration plus inline ownership of the same canonical backend path is `ambiguous_secret_ownership`. KV-v2 mount/data prefixes are normalized only for a single mount segment at the mount-prefix position, so a namespace literally named `data` remains distinguishable and a legacy path with an embedded `data/helios/default/` directory is not rewritten.
+
+At this head, named declarations and references are evaluator/model metadata: they are validated and carried through desired-state and revision identity, but Vault presence checks, secret sync, and execution-time resolution remain follow-up work. Runtime resolution still handles inline `vault:` references; named references are not yet resolved at execution.
+
 ## Dynamic Blocks
 
 Generate multiple service blocks from an iterable. Use `each.key` and `each.value` inside `content`. The `labels` attribute controls generated block names.
@@ -272,8 +312,8 @@ Services declare ordering via `depends_on`. Values can be string literals, resou
 | Function | Input | Validates |
 |---|---|---|
 | `ParseManifest` / `ReadManifestFile` | string / path → `*HManifest` | No |
-| `ParseClusterConfig` / `ReadClusterConfigFile` | string / path → `*HCluster` | Yes (ParseClusterConfig only) |
+| `ParseClusterConfig` / `ReadClusterConfigFile` | string / path → `*HCluster` | Yes (both) |
 | `ParseLeaderConfig` / `ReadLeaderConfigFile` | string / path → `*LeaderConfig` | No |
 | `ParseWorkerConfig` / `ReadWorkerConfigFile` | string / path → `*WorkerConfig` | No |
 
-The parse pipeline runs: parse HCL → resolve variables (overrides then defaults) → evaluate locals → extract objects → expand dynamic blocks → extract resource refs → decode into Go structs. `BuildEvalContext` accepts variadic `map[string]cty.Value` override layers; later maps take precedence.
+The parse pipeline runs: parse HCL → resolve variables (overrides then defaults, with sensitive values isolated from `var`) → evaluate locals → extract objects → extract secret declarations and ephemeral sensitive inputs → validate secret traversal identity → expand dynamic blocks (with secret-aware sink checks) → revalidate references → extract resource refs → decode into Go structs. `BuildEvalContext` accepts variadic `map[string]cty.Value` override layers; later maps take precedence.

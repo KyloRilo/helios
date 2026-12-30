@@ -15,6 +15,7 @@ import (
 
 	"github.com/KyloRilo/helios/pkg/model"
 	apiClient "github.com/moby/moby/client"
+	"github.com/zclconf/go-cty/cty"
 )
 
 const localDevConsulToken = "00000000-0000-0000-0000-000000000001"
@@ -46,6 +47,7 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 	cliBin := filepath.Join(projectRoot, "bin", "helios", "helios")
 	manifestPath := filepath.Join(projectRoot, "bin", "helios", "local-dev.cluster.hcl")
 	bootstrapManifestPath := filepath.Join(projectRoot, "bin", "helios", "bootstrap.cluster.hcl")
+	assertLocalDevBootstrapInputs(t, projectRoot)
 
 	// Build the CLI binary.
 	t.Log("building CLI binary")
@@ -111,6 +113,45 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 
 	// Verify teardown.
 	t.Run("ContainersRemoved", validateContainersRemoved)
+}
+
+func TestLocalDevBootstrapManifestParsesWithoutOverrides(t *testing.T) {
+	assertLocalDevBootstrapInputs(t, findProjectRoot(t))
+}
+
+func assertLocalDevBootstrapInputs(t *testing.T, projectRoot string) {
+	t.Helper()
+	manifestPath := filepath.Join(projectRoot, "bin", "helios", "local-dev.cluster.hcl")
+	bootstrapManifestPath := filepath.Join(projectRoot, "bin", "helios", "bootstrap.cluster.hcl")
+
+	bootstrap, err := model.ReadManifestFile(bootstrapManifestPath, map[string]cty.Value{
+		"host_dir":         cty.StringVal(projectRoot),
+		"cluster_manifest": cty.StringVal(manifestPath),
+	})
+	if err != nil {
+		t.Fatalf("read bootstrap manifest: %v", err)
+	}
+	if len(bootstrap.Clusters) != 1 || len(bootstrap.Clusters[0].Services) != 1 {
+		t.Fatalf("bootstrap manifest must define one bootstrap service")
+	}
+	service := bootstrap.Clusters[0].Services[0]
+	if service.EnvFile != "test/integration/testdata/local-dev-bootstrap.env" {
+		t.Errorf("bootstrap env_file=%q, want synthetic local-dev fixture", service.EnvFile)
+	}
+	if service.Volumes[manifestPath] != "/helios/manifest/cluster.hcl" {
+		t.Errorf("bootstrap manifest mount=%q, want /helios/manifest/cluster.hcl", service.Volumes[manifestPath])
+	}
+
+	manifest, err := model.ReadManifestFile(manifestPath)
+	if err != nil {
+		t.Fatalf("bootstrap leader no-overrides read of local-dev manifest: %v", err)
+	}
+	if len(manifest.Clusters) != 1 {
+		t.Fatalf("expected 1 cluster but got %d", len(manifest.Clusters))
+	}
+	if ok, err := manifest.Clusters[0].IsValid(); !ok {
+		t.Fatalf("local-dev cluster must be valid without variable overrides: %v", err)
+	}
 }
 
 func findProjectRoot(t *testing.T) string {

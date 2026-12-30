@@ -3,7 +3,12 @@ set -e
 
 CONSUL_NODE_NAME="${CONSUL_NODE_NAME:-$(hostname)}"
 CONSUL_RETRY_JOIN="${CONSUL_RETRY_JOIN:-}"
-CONSUL_MGMT_TOKEN="00000000-0000-0000-0000-000000000001"
+: "${CONSUL_HTTP_TOKEN:?CONSUL_HTTP_TOKEN must be set}"
+if [ -z "$(printf '%s' "$CONSUL_HTTP_TOKEN" | tr -d '[:space:]')" ]; then
+  echo "CONSUL_HTTP_TOKEN must not be empty or whitespace-only" >&2
+  exit 1
+fi
+CONSUL_MGMT_TOKEN="$CONSUL_HTTP_TOKEN"
 
 if [ -n "$CONSUL_RETRY_JOIN" ]; then
   JOIN_ARGS=""
@@ -37,6 +42,5 @@ ACLJSON
 fi
 
 export CONSUL_HTTP_ADDR=127.0.0.1:8500
-export CONSUL_HTTP_TOKEN="$CONSUL_MGMT_TOKEN"
 
 exec ./worker "$@"

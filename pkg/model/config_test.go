@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model/eval"
 )
 
 func TestHConfigIsValid(t *testing.T) {
@@ -368,7 +370,7 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	path := filepath.Join(cwd, "../../bin/helios/local-dev.cluster.hcl")
 	conf, err := ReadManifestFile(path)
 	if err != nil {
-		t.Fatalf("TestReadLocalDevClusterFile() => %s", err)
+		t.Fatalf("TestReadLocalDevClusterFile() no-overrides bootstrap read => %s", err)
 	}
 
 	if len(conf.Clusters) != 1 {
@@ -386,25 +388,46 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 		t.Fatalf("local-dev cluster must be valid: %v", err)
 	}
 
-	envFixtures := map[string][]string{
-		"test/integration/testdata/local-dev-vault.env":  {"VAULT_DEV_ROOT_TOKEN_ID"},
-		"test/integration/testdata/local-dev-leader.env": {"CONSUL_HTTP_TOKEN", "VAULT_TOKEN"},
-		"test/integration/testdata/local-dev-worker.env": {"CONSUL_HTTP_TOKEN"},
+	envFixtures := map[string]map[string]string{
+		"test/integration/testdata/local-dev-bootstrap.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+			"VAULT_TOKEN":       "helios-root-token",
+		},
+		"test/integration/testdata/local-dev-vault.env": {
+			"VAULT_DEV_ROOT_TOKEN_ID": "helios-root-token",
+		},
+		"test/integration/testdata/local-dev-leader.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+			"VAULT_TOKEN":       "helios-root-token",
+		},
+		"test/integration/testdata/local-dev-worker.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+		},
+		"test/integration/testdata/local-dev-otel.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+		},
 	}
-	for name, keys := range envFixtures {
+	for name, expected := range envFixtures {
 		content, err := os.ReadFile(filepath.Join(cwd, "../..", name))
 		if err != nil {
 			t.Fatalf("read env fixture %s: %v", name, err)
 		}
-		for _, key := range keys {
-			if !strings.Contains(string(content), key+"=") {
-				t.Errorf("env fixture %s missing %s", name, key)
+		actual := map[string]string{}
+		for _, line := range strings.Split(string(content), "\n") {
+			if key, value, ok := strings.Cut(line, "="); ok {
+				actual[strings.TrimSpace(key)] = strings.TrimSpace(value)
+			}
+		}
+		for key, value := range expected {
+			if actual[key] != value {
+				t.Errorf("env fixture %s %s=%q, want synthetic value %q", name, key, actual[key], value)
 			}
 		}
 	}
 
 	expectedEnvFiles := map[string]string{
 		"vault":           "test/integration/testdata/local-dev-vault.env",
+		"otel-collector":  "test/integration/testdata/local-dev-otel.env",
 		"helios-1":        "test/integration/testdata/local-dev-leader.env",
 		"helios-2":        "test/integration/testdata/local-dev-leader.env",
 		"helios-3":        "test/integration/testdata/local-dev-leader.env",
@@ -428,6 +451,54 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	for name := range expectedEnvFiles {
 		if !seenEnvFiles[name] {
 			t.Errorf("local-dev service %s not found", name)
+		}
+	}
+
+	manifestBody, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read local-dev manifest: %v", err)
+	}
+	for _, declaration := range []string{`variable "consul_token"`, `variable "vault_token"`} {
+		if !strings.Contains(string(manifestBody), declaration) {
+			t.Errorf("local-dev manifest missing %s", declaration)
+		}
+	}
+	allowedLocalDefaults := map[string]string{
+		"consul_token": "00000000-0000-0000-0000-000000000001",
+		"vault_token":  "helios-root-token",
+	}
+	for variable, syntheticValue := range allowedLocalDefaults {
+		blockStart := strings.Index(string(manifestBody), `variable "`+variable+`" {`)
+		if blockStart < 0 {
+			t.Errorf("local-dev manifest missing %s block", variable)
+			continue
+		}
+		block := string(manifestBody)[blockStart:]
+		if end := strings.Index(block, "\n}"); end >= 0 {
+			block = block[:end]
+		}
+		if !strings.Contains(block, "default") || !strings.Contains(block, `"`+syntheticValue+`"`) {
+			t.Errorf("local-dev %s must default to the synthetic local-only fixture value", variable)
+		}
+		if strings.Contains(block, "AKIA") || strings.Contains(block, "BEGIN ") {
+			t.Errorf("local-dev %s contains a non-synthetic credential marker", variable)
+		}
+	}
+
+	otelConfigPath := filepath.Join(".helios", "tmp", "otel_cfg")
+	otelConfig, err := os.ReadFile(otelConfigPath)
+	if err != nil {
+		t.Fatalf("read generated otel config: %v", err)
+	}
+	if !strings.Contains(string(otelConfig), `${env:CONSUL_HTTP_TOKEN}`) {
+		t.Errorf("generated otel config must contain literal ${env:CONSUL_HTTP_TOKEN}")
+	}
+	for _, hardcodedCredentials := range []string{
+		`credentials: "00000000-0000-0000-0000-000000000001"`,
+		`credentials: "helios-root-token"`,
+	} {
+		if strings.Contains(string(otelConfig), hardcodedCredentials) {
+			t.Errorf("generated otel config must not contain %s", hardcodedCredentials)
 		}
 	}
 
@@ -465,6 +536,36 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 		key := filepath.Join(".helios", "tmp", fmt.Sprintf("worker_cfg-%d", i-1))
 		if got := worker.Volumes[key]; got != "/helios/config/config.hcl" {
 			t.Errorf("%s config volume: expected worker_cfg-%d mounted at /helios/config/config.hcl but got %q", expectedName, i-1, got)
+		}
+	}
+}
+
+func TestReadLocalDevClusterFileWithEnvironmentOverrides(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+
+	t.Setenv("HE_VAR_CONSUL_TOKEN", "synthetic-override-consul-token")
+	t.Setenv("HE_VAR_VAULT_TOKEN", "synthetic-override-vault-token")
+	conf, err := ReadManifestFile(filepath.Join(cwd, "../../bin/helios/local-dev.cluster.hcl"), eval.CollectEnvVars())
+	if err != nil {
+		t.Fatalf("local-dev manifest with environment overrides: %v", err)
+	}
+	if len(conf.Clusters) != 1 {
+		t.Fatalf("expected 1 cluster but got %d", len(conf.Clusters))
+	}
+
+	for path, expected := range map[string]string{
+		filepath.Join(".helios", "tmp", "consul_cfg-0"): "synthetic-override-consul-token",
+		filepath.Join(".helios", "tmp", "leader_cfg-0"): "synthetic-override-vault-token",
+	} {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read generated local-dev config %s: %v", path, err)
+		}
+		if !strings.Contains(string(content), expected) {
+			t.Errorf("generated config %s does not use externally supplied token", path)
 		}
 	}
 }

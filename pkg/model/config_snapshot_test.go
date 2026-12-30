@@ -54,3 +54,78 @@ func TestLeaderConfigSnapshotRedactsSensitiveEnvironmentValues(t *testing.T) {
 		t.Fatalf("redacted snapshot must remain valid: %v", err)
 	}
 }
+
+func TestLeaderConfigSnapshotNamedReferenceRoundTripValidates(t *testing.T) {
+	cluster := HCluster{
+		Name: "prod",
+		Secrets: []SecretDeclaration{{
+			Name:      "db",
+			Namespace: "apps",
+			Fields:    []string{"password"},
+			Ref:       SecretRef{Namespace: "apps", Name: "db", Field: "password"},
+		}},
+		Services: []HService{{
+			Name:  "api",
+			Image: "nginx:1.27",
+			Environment: map[string]string{
+				"DB_PASSWORD": "secret.db.password",
+				"PUBLIC":      "ok",
+			},
+			SecretEnvRefs: map[string]SecretRef{
+				"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"},
+			},
+		}},
+	}
+
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	data, err := snapshot.Marshal()
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	restored, err := UnmarshalLeaderConfigSnapshot(data)
+	if err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	if err := restored.Validate("prod"); err != nil {
+		t.Fatalf("restored named-reference snapshot must validate: %v", err)
+	}
+	assertModelNoSecret(t, string(data), modelSecretSentinel)
+}
+
+func TestLeaderConfigSnapshotNamedReferenceRestoresRefs(t *testing.T) {
+	cluster := HCluster{
+		Name: "prod",
+		Secrets: []SecretDeclaration{{
+			Name:      "db",
+			Namespace: "apps",
+			Fields:    []string{"password"},
+			Ref:       SecretRef{Namespace: "apps", Name: "db", Field: "password"},
+		}},
+		Services: []HService{{
+			Name:  "api",
+			Image: "nginx:1.27",
+			Environment: map[string]string{
+				"DB_PASSWORD": "secret.db.password",
+			},
+			SecretEnvRefs: map[string]SecretRef{
+				"DB_PASSWORD": {Namespace: "apps", Name: "db", Field: "password"},
+			},
+		}},
+	}
+
+	data, err := NewLeaderConfigSnapshot(cluster).Marshal()
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	restored, err := UnmarshalLeaderConfigSnapshot(data)
+	if err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	ref, ok := restored.Cluster.Services[0].SecretEnvRefs["DB_PASSWORD"]
+	if !ok {
+		t.Fatal("restored snapshot lost structured secret reference")
+	}
+	if ref.CanonicalIdentity() != "apps/db/default/password" {
+		t.Fatalf("restored ref = %#v", ref)
+	}
+}
