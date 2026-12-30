@@ -448,7 +448,7 @@ func TestSecretRedaction_DesiredStatePersistence(t *testing.T) {
 func TestDesiredState_SchemaVersion(t *testing.T) {
 	ds := NewDesiredState(testCluster())
 	if ds.SchemaVersion != 1 {
-		t.Errorf("expected schema version 1, got %d", ds.SchemaVersion)
+		t.Errorf("expected legacy schema version 1 for a cluster without named refs, got %d", ds.SchemaVersion)
 	}
 
 	data, err := ds.Marshal()
@@ -461,6 +461,34 @@ func TestDesiredState_SchemaVersion(t *testing.T) {
 	}
 	if restored.SchemaVersion != 1 {
 		t.Errorf("schema version not preserved: got %d", restored.SchemaVersion)
+	}
+}
+
+func TestDesiredState_NamedRefsUseSchemaVersionTwo(t *testing.T) {
+	cluster := helios305NamedCluster()
+	ds := NewDesiredState(cluster)
+	if ds.SchemaVersion != 2 {
+		t.Fatalf("named-ref schema version = %d, want 2", ds.SchemaVersion)
+	}
+	data, err := ds.Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(data), `"schema_version":2`) {
+		t.Fatalf("named-ref envelope is not schema 2: %s", data)
+	}
+	restored, err := UnmarshalDesiredState(data)
+	if err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if restored.SchemaVersion != 2 {
+		t.Fatalf("restored schema = %d", restored.SchemaVersion)
+	}
+	if restored.Resources[0].Service.SecretEnvRefs["DB_PASSWORD"].CanonicalIdentity() != "apps/db/default/password" {
+		t.Fatal("env ref did not round-trip")
+	}
+	if restored.Resources[0].Service.Build.SecretArgRefs["BUILD_TOKEN"].CanonicalIdentity() != "apps/db/default/token" {
+		t.Fatal("build-arg ref did not round-trip")
 	}
 }
 

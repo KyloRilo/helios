@@ -10,7 +10,8 @@ import (
 	"github.com/KyloRilo/helios/pkg/secret"
 )
 
-const desiredStateSchemaVersion = 1
+const desiredStateLegacySchemaVersion = 1
+const desiredStateSchemaVersion = 2
 
 type PublicOutput struct {
 	ResourceID ResourceID `json:"resource_id"`
@@ -146,8 +147,12 @@ type ResourcesSpec struct {
 // NewDesiredState produces a normalized desired-state from an evaluated HCluster.
 // Resources are sorted by name for deterministic ordering.
 func NewDesiredState(cluster HCluster) *DesiredState {
+	schemaVersion := desiredStateLegacySchemaVersion
+	if len(cluster.Secrets) > 0 || hasNamedServiceRefs(cluster.Services) {
+		schemaVersion = desiredStateSchemaVersion
+	}
 	ds := &DesiredState{
-		SchemaVersion: desiredStateSchemaVersion,
+		SchemaVersion: schemaVersion,
 		ClusterID:     ClusterID(cluster.Name),
 		ClusterName:   cluster.Name,
 		Revision:      ConfigRevision(cluster),
@@ -194,7 +199,7 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 			Labels:        svc.Labels,
 			Expose:        svc.Expose,
 			Networks:      svc.Networks,
-			SecretEnvRefs: svc.SecretEnvRefs,
+			SecretEnvRefs: cloneSecretRefMap(svc.SecretEnvRefs),
 		},
 	}
 
@@ -202,9 +207,9 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 		r.Service.Build = &BuildSpec{
 			Context:       svc.Build.Context,
 			Dockerfile:    svc.Build.Dockerfile,
-			Args:          redactMapWithRefs(svc.Build.Args, svc.SecretBuildArgRefs),
+			Args:          redactMapWithRefs(svc.Build.Args, svc.Build.SecretBuildArgRefs),
 			Target:        svc.Build.Target,
-			SecretArgRefs: svc.SecretBuildArgRefs,
+			SecretArgRefs: cloneSecretRefMap(svc.Build.SecretBuildArgRefs),
 		}
 	}
 
@@ -314,6 +319,20 @@ func cloneSecretRefMap(in map[string]SecretRef) map[string]SecretRef {
 	out := make(map[string]SecretRef, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+func cloneServiceSecretRefsMap(in map[string]ServiceSecretRefs) map[string]ServiceSecretRefs {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]ServiceSecretRefs, len(in))
+	for name, refs := range in {
+		out[name] = ServiceSecretRefs{
+			Environment: cloneSecretRefMap(refs.Environment),
+			BuildArgs:   cloneSecretRefMap(refs.BuildArgs),
+		}
 	}
 	return out
 }
@@ -557,14 +576,14 @@ func (ds *DesiredState) ToHServices() []HService {
 			Restart:       r.Service.Restart,
 			Replicas:      r.Service.Replicas,
 			EnvFile:       r.Service.EnvFile,
-			Ports:         r.Service.Ports,
-			Volumes:       r.Service.Volumes,
-			Environment:   r.Service.Environment,
-			Labels:        r.Service.Labels,
-			Expose:        r.Service.Expose,
-			Networks:      r.Service.Networks,
-			DependsOn:     r.DependsOn,
-			SecretEnvRefs: r.Service.SecretEnvRefs,
+			Ports:         cloneStringMap(r.Service.Ports),
+			Volumes:       cloneStringMap(r.Service.Volumes),
+			Environment:   cloneStringMap(r.Service.Environment),
+			Labels:        cloneStringMap(r.Service.Labels),
+			Expose:        append([]string(nil), r.Service.Expose...),
+			Networks:      append([]string(nil), r.Service.Networks...),
+			DependsOn:     append([]string(nil), r.DependsOn...),
+			SecretEnvRefs: cloneSecretRefMap(r.Service.SecretEnvRefs),
 		}
 
 		if r.Service.Build != nil {
@@ -653,15 +672,42 @@ func (ds *DesiredState) Marshal() ([]byte, error) {
 	return json.Marshal(ds)
 }
 
+// MarshalJSON validates the persistence contract before producing bytes so
+// direct struct construction cannot bypass named-reference or redaction rules.
+func (ds DesiredState) MarshalJSON() ([]byte, error) {
+	if err := ds.validatePersistence(); err != nil {
+		return nil, err
+	}
+	type alias DesiredState
+	return json.Marshal(alias(ds))
+}
+
+// UnmarshalJSON validates the complete envelope after decoding.
+func (ds *DesiredState) UnmarshalJSON(data []byte) error {
+	type alias DesiredState
+	if err := json.Unmarshal(data, (*alias)(ds)); err != nil {
+		return err
+	}
+	return ds.validatePersistence()
+}
+
+func (ds *DesiredState) validatePersistence() error {
+	if ds.SchemaVersion > desiredStateSchemaVersion {
+		return fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
+	}
+	named := len(ds.Secrets) > 0 || hasNamedDesiredResources(ds.Resources)
+	if named && ds.SchemaVersion < desiredStateSchemaVersion {
+		return fmt.Errorf("desired state schema version %d cannot carry named secret references", ds.SchemaVersion)
+	}
+	return validateClusterSecretPersistence(ds.ToHCluster(), ds.SchemaVersion < desiredStateSchemaVersion)
+}
+
 // UnmarshalDesiredState restores a DesiredState from JSON.
 // Returns an error if the schema version is newer than supported.
 func UnmarshalDesiredState(data []byte) (*DesiredState, error) {
 	ds := &DesiredState{}
 	if err := json.Unmarshal(data, ds); err != nil {
 		return nil, err
-	}
-	if ds.SchemaVersion > desiredStateSchemaVersion {
-		return nil, fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
 	}
 	return ds, nil
 }

@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model/eval"
@@ -24,15 +25,46 @@ type ServiceSecretRefs = eval.ServiceSecretRefs
 // SecretWarning is a non-fatal source-located transition warning.
 type SecretWarning = eval.Warning
 
-func validateSecretDeclarations(clusterName string, declarations []SecretDeclaration, refs map[string]ServiceSecretRefs) error {
-	seen := map[string]bool{}
-	validRefs := map[string]bool{}
-	for _, decl := range declarations {
-		if !eval.ValidateSecretName(decl.Name) {
-			return fmt.Errorf("invalid secret name %q", decl.Name)
+func validateSecretRef(ref SecretRef) error {
+	if !eval.ValidateSecretName(ref.Name) {
+		return fmt.Errorf("invalid secret reference name %q", ref.Name)
+	}
+	if !eval.ValidateSecretName(ref.Namespace) {
+		return fmt.Errorf("invalid secret reference namespace %q", ref.Namespace)
+	}
+	if !eval.ValidateSecretField(ref.Field) {
+		return fmt.Errorf("invalid secret reference field %q", ref.Field)
+	}
+	if ref.Instance == "" {
+		if ref.InstanceIsIndex {
+			return fmt.Errorf("secret reference %q has an index marker without an instance", ref.ReferenceName())
 		}
-		if !eval.ValidateSecretName(decl.Namespace) {
-			return fmt.Errorf("invalid namespace for secret %q", decl.Name)
+		return nil
+	}
+	if ref.InstanceIsIndex {
+		n, err := strconv.Atoi(ref.Instance)
+		if err != nil || n < 0 {
+			return fmt.Errorf("invalid secret reference index %q", ref.Instance)
+		}
+		return nil
+	}
+	if !eval.ValidateSecretName(ref.Instance) {
+		return fmt.Errorf("invalid secret reference instance %q", ref.Instance)
+	}
+	return nil
+}
+
+func validateSecretDeclarations(clusterName string, declarations []SecretDeclaration, refs map[string]ServiceSecretRefs) error {
+	validRefs := map[string]bool{}
+	seen := map[string]bool{}
+	for _, decl := range declarations {
+		if err := validateSecretDeclaration(decl); err != nil {
+			return err
+		}
+		for _, field := range decl.Fields {
+			ref := decl.Ref
+			ref.Field = field
+			validRefs[secretRefKey(ref)] = true
 		}
 		if decl.Key != "" {
 			if seen[decl.Key] {
@@ -40,40 +72,297 @@ func validateSecretDeclarations(clusterName string, declarations []SecretDeclara
 			}
 			seen[decl.Key] = true
 		}
-		if len(decl.Fields) == 0 {
-			return fmt.Errorf("secret %q requires at least one field", decl.Name)
-		}
-		fieldSet := map[string]bool{}
-		for _, field := range decl.Fields {
-			if !eval.ValidateSecretField(field) {
-				return fmt.Errorf("invalid field for secret %q", decl.Name)
-			}
-			if fieldSet[field] {
-				return fmt.Errorf("duplicate field for secret %q", decl.Name)
-			}
-			fieldSet[field] = true
-			ref := decl.Ref
-			ref.Field = field
-			validRefs[secretRefKey(ref)] = true
-		}
 	}
 	for _, serviceRefs := range refs {
 		for _, ref := range serviceRefs.Environment {
+			if err := validateSecretRef(ref); err != nil {
+				return err
+			}
 			if !validRefs[secretRefKey(ref)] {
 				return fmt.Errorf("unknown secret reference %q", ref.ReferenceName())
 			}
 		}
 		for _, ref := range serviceRefs.BuildArgs {
+			if err := validateSecretRef(ref); err != nil {
+				return err
+			}
 			if !validRefs[secretRefKey(ref)] {
 				return fmt.Errorf("unknown secret reference %q", ref.ReferenceName())
 			}
 		}
 	}
+	_ = clusterName
 	return nil
 }
 
+func validateSecretDeclaration(decl SecretDeclaration) error {
+	if !eval.ValidateSecretName(decl.Name) {
+		return fmt.Errorf("invalid secret name %q", decl.Name)
+	}
+	if !eval.ValidateSecretName(decl.Namespace) {
+		return fmt.Errorf("invalid namespace for secret %q", decl.Name)
+	}
+	if len(decl.Fields) == 0 {
+		return fmt.Errorf("secret %q requires at least one field", decl.Name)
+	}
+
+	ref := decl.Ref
+	if ref.Name == "" {
+		ref.Name = decl.Name
+	}
+	if ref.Namespace == "" {
+		ref.Namespace = decl.Namespace
+	}
+	if err := validateSecretRef(ref); err != nil {
+		return fmt.Errorf("secret %q: %w", decl.Name, err)
+	}
+	if ref.Namespace != decl.Namespace {
+		return fmt.Errorf("secret %q declaration namespace does not match its reference", decl.Name)
+	}
+
+	if decl.Instance == "" {
+		if ref.Instance != "" {
+			return fmt.Errorf("secret %q has an unexpected instance", decl.Name)
+		}
+		if decl.Name != ref.Name {
+			return fmt.Errorf("secret %q logical name does not match its block name", decl.Name)
+		}
+		if decl.Key != "" && decl.Key != decl.Name {
+			return fmt.Errorf("secret %q key does not match its logical name", decl.Name)
+		}
+	} else {
+		if ref.Instance != decl.Instance {
+			return fmt.Errorf("secret %q instance does not match its reference", decl.Name)
+		}
+		if decl.Key != "" && decl.Key != decl.Name {
+			return fmt.Errorf("secret %q key does not match its logical name", decl.Name)
+		}
+		expectedName := ref.Name + "-" + decl.Instance
+		if decl.Name != expectedName {
+			return fmt.Errorf("secret %q logical name does not match its expanded instance", decl.Name)
+		}
+	}
+
+	fieldSet := map[string]bool{}
+	for _, field := range decl.Fields {
+		if !eval.ValidateSecretField(field) {
+			return fmt.Errorf("invalid field for secret %q", decl.Name)
+		}
+		if fieldSet[field] {
+			return fmt.Errorf("duplicate field for secret %q", decl.Name)
+		}
+		fieldSet[field] = true
+	}
+
+	if len(decl.References) > 0 {
+		if len(decl.References) != len(decl.Fields) {
+			return fmt.Errorf("secret %q reference set does not match its fields", decl.Name)
+		}
+		seenRefs := map[string]bool{}
+		for _, candidate := range decl.References {
+			if candidate.Namespace != ref.Namespace || candidate.Name != ref.Name ||
+				candidate.Instance != ref.Instance || candidate.InstanceIsIndex != ref.InstanceIsIndex {
+				return fmt.Errorf("secret %q contains an incoherent reference", decl.Name)
+			}
+			if !fieldSet[candidate.Field] {
+				return fmt.Errorf("secret %q contains a reference to an undeclared field", decl.Name)
+			}
+			key := secretRefKey(candidate)
+			if seenRefs[key] {
+				return fmt.Errorf("secret %q contains duplicate references", decl.Name)
+			}
+			seenRefs[key] = true
+		}
+	}
+	return nil
+}
+
+func validateClusterSecretPersistence(cluster HCluster, legacy bool) error {
+	if err := validateSecretDeclarations(cluster.Name, cluster.Secrets, cluster.SecretRefs); err != nil {
+		return err
+	}
+	validRefs := map[string]bool{}
+	hasDeclarations := len(cluster.Secrets) > 0
+	for _, decl := range cluster.Secrets {
+		for _, field := range decl.Fields {
+			ref := decl.Ref
+			if ref.Name == "" {
+				ref.Name = decl.Name
+			}
+			if ref.Namespace == "" {
+				ref.Namespace = decl.Namespace
+			}
+			ref.Field = field
+			validRefs[secretRefKey(ref)] = true
+		}
+	}
+
+	services := make(map[string]HService, len(cluster.Services))
+	for _, svc := range cluster.Services {
+		services[svc.Name] = svc
+		if err := validateServiceSecretPersistence(svc, validRefs, hasDeclarations, legacy); err != nil {
+			return err
+		}
+	}
+	for name, aggregate := range cluster.SecretRefs {
+		svc, ok := services[name]
+		if !ok {
+			return fmt.Errorf("secret references name unknown service %q", name)
+		}
+		buildRefs := svc.SecretBuildArgRefs
+		if svc.Build != nil {
+			buildRefs = svc.Build.SecretBuildArgRefs
+		}
+		if !secretRefMapEqual(aggregate.Environment, svc.SecretEnvRefs) || !secretRefMapEqual(aggregate.BuildArgs, buildRefs) {
+			return fmt.Errorf("service %q aggregate secret references do not match its bindings", name)
+		}
+	}
+	return nil
+}
+
+func validateServiceSecretPersistence(svc HService, validRefs map[string]bool, hasDeclarations, legacy bool) error {
+	if err := validateSecretSink("environment", svc.Environment, svc.SecretEnvRefs, validRefs, hasDeclarations, legacy); err != nil {
+		return fmt.Errorf("service %q: %w", svc.Name, err)
+	}
+	if svc.Build != nil {
+		if err := validateSecretSink("build args", svc.Build.Args, svc.Build.SecretBuildArgRefs, validRefs, hasDeclarations, legacy); err != nil {
+			return fmt.Errorf("service %q: %w", svc.Name, err)
+		}
+	}
+	return nil
+}
+
+func validateSecretSink(kind string, values map[string]string, refs map[string]SecretRef, validRefs map[string]bool, hasDeclarations, legacy bool) error {
+	keys := make(map[string]bool, len(values)+len(refs))
+	for key := range values {
+		keys[key] = true
+	}
+	for key := range refs {
+		keys[key] = true
+	}
+	ordered := make([]string, 0, len(keys))
+	for key := range keys {
+		ordered = append(ordered, key)
+	}
+	sort.Strings(ordered)
+
+	for _, key := range ordered {
+		ref, hasRef := refs[key]
+		value, hasValue := values[key]
+		sensitiveKey := secret.IsSensitiveKey(key)
+		secretContext := sensitiveKey || hasDeclarations
+
+		if hasRef {
+			if err := validateSecretRef(ref); err != nil {
+				return fmt.Errorf("%s key %q: %w", kind, key, err)
+			}
+			if !hasValue {
+				return fmt.Errorf("%s key %q has a reference but no value", kind, key)
+			}
+			if value != ref.ReferenceName() {
+				return fmt.Errorf("%s key %q value does not match its structured reference", kind, key)
+			}
+			if !validRefs[secretRefKey(ref)] {
+				return fmt.Errorf("%s key %q uses an undeclared secret reference", kind, key)
+			}
+			continue
+		}
+
+		if !hasValue {
+			continue
+		}
+		if value == "" {
+			if sensitiveKey {
+				return fmt.Errorf("%s key %q has an empty sensitive value", kind, key)
+			}
+			continue
+		}
+		if secret.IsVaultReference(value) {
+			continue
+		}
+		if strings.HasPrefix(value, "vault:") {
+			if secretContext {
+				return fmt.Errorf("%s key %q contains a malformed vault reference", kind, key)
+			}
+			continue
+		}
+		if looksLikeNamedSecretRef(value) {
+			return fmt.Errorf("%s key %q contains a plain string that resembles a named secret reference", kind, key)
+		}
+		if value == secret.Marker {
+			// Legacy snapshots redact every literal because the evaluator has
+			// already removed the values. In schema 2, markers are allowed for
+			// sensitive keys outside the ref map; ref-bearing keys are checked
+			// above, and public markers remain ordinary non-sensitive text.
+			if legacy || (hasDeclarations && sensitiveKey) {
+				continue
+			}
+			if !secretContext {
+				continue
+			}
+			return fmt.Errorf("%s key %q contains a redaction marker instead of a reference", kind, key)
+		}
+		if sensitiveKey {
+			return fmt.Errorf("%s key %q contains a literal value instead of a reference", kind, key)
+		}
+	}
+	return nil
+}
+
+func looksLikeNamedSecretRef(value string) bool {
+	return strings.HasPrefix(value, "secret.") || strings.HasPrefix(value, "secret[")
+}
+
+func secretRefMapEqual(a, b map[string]SecretRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, left := range a {
+		right, ok := b[key]
+		if !ok || left != right {
+			return false
+		}
+	}
+	return true
+}
+
+func hasNamedSecretMetadata(declarations []SecretDeclaration, refs map[string]ServiceSecretRefs) bool {
+	if len(declarations) > 0 || len(refs) > 0 {
+		return true
+	}
+	return false
+}
+
+func hasNamedDesiredResources(resources []DesiredResource) bool {
+	for _, resource := range resources {
+		if len(resource.Service.SecretEnvRefs) > 0 {
+			return true
+		}
+		if resource.Service.Build != nil && len(resource.Service.Build.SecretArgRefs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNamedServiceRefs(services []HService) bool {
+	for _, svc := range services {
+		if len(svc.SecretEnvRefs) > 0 {
+			return true
+		}
+		if svc.Build != nil && len(svc.Build.SecretBuildArgRefs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func secretRefKey(ref SecretRef) string {
-	return ref.Namespace + "/" + ref.Name + "/" + ref.Instance + "/" + ref.Field
+	index := "0"
+	if ref.InstanceIsIndex {
+		index = "1"
+	}
+	return ref.Namespace + "/" + ref.Name + "/" + ref.Instance + "/" + index + "/" + ref.Field
 }
 
 func redactMapWithRefs(values map[string]string, refs map[string]SecretRef) map[string]string {
@@ -81,12 +370,17 @@ func redactMapWithRefs(values map[string]string, refs map[string]SecretRef) map[
 		return nil
 	}
 	out := secret.RedactMap(values)
-	for key, ref := range refs {
-		value, ok := values[key]
-		if !ok {
+	for key, value := range values {
+		if ref, ok := refs[key]; ok {
+			if ref.ReferenceName() == value {
+				out[key] = value
+			}
 			continue
 		}
-		if ref.ReferenceName() == value {
+		// Keep malformed reference-shaped strings visible to the persistence
+		// validator instead of allowing redaction to disguise them as safe
+		// literal markers. These are reference syntax, not secret material.
+		if looksLikeNamedSecretRef(value) || (strings.HasPrefix(value, "vault:") && !secret.IsVaultReference(value)) {
 			out[key] = value
 		}
 	}
@@ -149,13 +443,7 @@ func normalizeVaultPath(path string) string {
 }
 
 func normalizeReferencesForDeclarations(declarations []SecretDeclaration) []SecretDeclaration {
-	out := make([]SecretDeclaration, len(declarations))
-	for i, decl := range declarations {
-		out[i] = decl
-		out[i].Fields = append([]string(nil), decl.Fields...)
-		sort.Strings(out[i].Fields)
-		out[i].References = append([]SecretRef(nil), decl.References...)
-	}
+	out := cloneSecretDeclarations(declarations)
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Namespace != out[j].Namespace {
 			return out[i].Namespace < out[j].Namespace

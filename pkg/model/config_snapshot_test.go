@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -127,5 +128,92 @@ func TestLeaderConfigSnapshotNamedReferenceRestoresRefs(t *testing.T) {
 	}
 	if ref.CanonicalIdentity() != "apps/db/default/password" {
 		t.Fatalf("restored ref = %#v", ref)
+	}
+}
+
+func TestLeaderConfigSnapshotNamedRefsPersistDeclarationsAndBindings(t *testing.T) {
+	cluster := helios305NamedCluster()
+	cluster.Services[0].Environment["PUBLIC"] = "ok"
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	if snapshot.SchemaVersion != 2 {
+		t.Fatalf("schema = %d, want 2", snapshot.SchemaVersion)
+	}
+	data, err := snapshot.Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	serialized := string(data)
+	if !strings.Contains(serialized, `"secrets"`) || !strings.Contains(serialized, `"secret_refs"`) {
+		t.Fatalf("snapshot omitted explicit secret metadata: %s", serialized)
+	}
+	assertNoModelSentinel(t, serialized, modelStringSentinel, modelMapSentinel)
+	if !strings.Contains(serialized, "secret.db.password") || !strings.Contains(serialized, "secret.db.token") {
+		t.Fatalf("snapshot lost structured references: %s", serialized)
+	}
+	restored, err := UnmarshalLeaderConfigSnapshot(data)
+	if err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if restored.Revision != snapshot.Revision {
+		t.Fatal("revision changed during round trip")
+	}
+	if err := restored.Validate("prod"); err != nil {
+		t.Fatalf("validate restored: %v", err)
+	}
+	rebuilt := restored.Cluster
+	rebuilt.Secrets = cloneSecretDeclarations(restored.Secrets)
+	rebuilt.SecretRefs = cloneServiceSecretRefsMap(restored.SecretRefs)
+	if ConfigRevision(rebuilt) != ConfigRevision(cluster) {
+		t.Fatal("restored cluster revision does not match original")
+	}
+}
+
+func TestLeaderConfigSnapshotRejectsNamedRefsInLegacySchema(t *testing.T) {
+	cluster := helios305NamedCluster()
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	snapshot.SchemaVersion = 1
+	if _, err := snapshot.Marshal(); err == nil {
+		t.Fatal("marshal accepted named refs in schema 1")
+	}
+
+	data, err := NewLeaderConfigSnapshot(cluster).Marshal()
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["schema_version"] = 1
+	downgraded, _ := json.Marshal(raw)
+	if _, err := UnmarshalLeaderConfigSnapshot(downgraded); err == nil {
+		t.Fatal("unmarshal accepted named refs in schema 1")
+	}
+}
+
+func TestLeaderConfigSnapshotDirectConstructionCannotBypassValidation(t *testing.T) {
+	snapshot := NewLeaderConfigSnapshot(helios305NamedCluster())
+	snapshot.Cluster.Services[0].Environment["DB_PASSWORD"] = modelSecretSentinel
+	if _, err := snapshot.Marshal(); err == nil {
+		t.Fatal("direct struct construction bypassed ref/value validation")
+	} else {
+		assertModelNoSecret(t, err.Error(), modelSecretSentinel)
+	}
+}
+
+func TestLeaderConfigSnapshotDeepCopiesMetadata(t *testing.T) {
+	cluster := helios305NamedCluster()
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	snapshot.Secrets[0].Fields[0] = "changed"
+	snapshot.SecretRefs["api"].Environment["DB_PASSWORD"] = SecretRef{Namespace: "apps", Name: "other", Field: "password"}
+	snapshot.Cluster.Services[0].SecretEnvRefs["DB_PASSWORD"] = SecretRef{Namespace: "apps", Name: "other", Field: "password"}
+	if cluster.Secrets[0].Fields[0] != "password" {
+		t.Fatal("snapshot construction shared declaration fields")
+	}
+	if cluster.SecretRefs["api"].Environment["DB_PASSWORD"].Name != "db" {
+		t.Fatal("snapshot construction shared aggregate refs")
+	}
+	if cluster.Services[0].SecretEnvRefs["DB_PASSWORD"].Name != "db" {
+		t.Fatal("snapshot construction shared service refs")
 	}
 }
