@@ -231,6 +231,178 @@ func TestReview_GenericCompositePropertyShapesFailClosed(t *testing.T) {
 	}
 }
 
+type reviewPropertyStruct struct {
+	Password string
+	Values   map[string]any
+	List     []string
+	hidden   string
+}
+
+type reviewNestedPropertyStruct struct {
+	Credential reviewPropertyStruct
+	Ptr        *reviewPropertyStruct
+}
+
+func TestReview_PropertyStructsAndNonStringMapsFailClosed(t *testing.T) {
+	cases := []struct {
+		name  string
+		value func(string) any
+	}{
+		{name: "struct", value: func(v string) any {
+			return reviewPropertyStruct{Password: v, Values: map[string]any{"nested": v}, List: []string{v}, hidden: "hidden"}
+		}},
+		{name: "pointer to struct", value: func(v string) any {
+			return &reviewPropertyStruct{Password: v, Values: map[string]any{"nested": v}, List: []string{v}}
+		}},
+		{name: "struct with pointer", value: func(v string) any {
+			return reviewNestedPropertyStruct{Credential: reviewPropertyStruct{Password: v}, Ptr: &reviewPropertyStruct{Password: v}}
+		}},
+		{name: "int map", value: func(v string) any {
+			return map[int]string{1: v}
+		}},
+		{name: "bool map", value: func(v string) any {
+			return map[bool]string{true: v}
+		}},
+		{name: "any key map", value: func(v string) any {
+			return map[any]any{"password": v}
+		}},
+	}
+	values := []struct {
+		name  string
+		value string
+		raw   bool
+	}{
+		{name: "raw", value: "HELIOS305-MAP-2d71f4", raw: true},
+		{name: "marker", value: secret.Marker},
+		{name: "malformed vault", value: "vault:broken"},
+		{name: "named", value: "secret.db.password"},
+	}
+	for _, shape := range cases {
+		for _, target := range values {
+			t.Run(shape.name+"/"+target.name, func(t *testing.T) {
+				ds := withCanonicalRevision(&DesiredState{
+					SchemaVersion: 2,
+					ClusterName:   "prod",
+					Resources: []DesiredResource{{
+						ID:         ResourceID{Cluster: "prod", Name: "app"},
+						Provider:   "docker",
+						Service:    ServiceSpec{Image: "nginx"},
+						Properties: map[string]any{"credentials": shape.value(target.value)},
+					}},
+				})
+				data, err := ds.Marshal()
+				if target.raw {
+					if err != nil {
+						t.Fatalf("raw literal should be redacted, not rejected: %v", err)
+					}
+					encoded := base64Encode(target.value)
+					if strings.Contains(string(data), target.value) || strings.Contains(string(data), encoded) {
+						t.Fatalf("raw/base64 property value survived persistence: %s", data)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("marshal accepted %s value in %s: %s", target.name, shape.name, data)
+				}
+			})
+		}
+	}
+}
+
+func TestReview_PropertyStructAndByteCloneIsolation(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	original := &reviewNestedPropertyStruct{
+		Credential: reviewPropertyStruct{
+			Password: sentinel,
+			Values:   map[string]any{"nested": sentinel},
+			List:     []string{sentinel},
+		},
+		Ptr: &reviewPropertyStruct{
+			Password: sentinel,
+			Values:   map[string]any{"nested": sentinel},
+			List:     []string{sentinel},
+		},
+	}
+	clone := cloneAny(original).(*reviewNestedPropertyStruct)
+	clone.Credential.Password = "changed"
+	clone.Credential.Values["nested"] = "changed"
+	clone.Credential.List[0] = "changed"
+	clone.Ptr.Password = "changed"
+	clone.Ptr.Values["nested"] = "changed"
+	clone.Ptr.List[0] = "changed"
+	if original.Credential.Password != sentinel || original.Credential.Values["nested"] != sentinel || original.Credential.List[0] != sentinel {
+		t.Fatal("struct clone shared nested fields with source")
+	}
+	if original.Ptr.Password != sentinel || original.Ptr.Values["nested"] != sentinel || original.Ptr.List[0] != sentinel {
+		t.Fatal("pointer-to-struct clone shared nested fields with source")
+	}
+
+	originalBytes := []byte(sentinel)
+	clonedBytes := cloneAny(originalBytes).([]byte)
+	clonedBytes[0] = 'X'
+	if string(originalBytes) != sentinel {
+		t.Fatal("byte slice clone shared backing array")
+	}
+}
+
+func TestReview_PropertyByteSliceBase64CannotPersist(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	ds := withCanonicalRevision(&DesiredState{
+		SchemaVersion: 2,
+		ClusterName:   "prod",
+		Resources: []DesiredResource{{
+			ID:       ResourceID{Cluster: "prod", Name: "app"},
+			Provider: "docker",
+			Service:  ServiceSpec{Image: "nginx"},
+			Properties: map[string]any{
+				"credentials": []byte(sentinel),
+				"nested":      map[string]any{"payload": []byte(sentinel)},
+			},
+		}},
+	})
+	data, err := ds.Marshal()
+	if err != nil {
+		t.Fatalf("marshal byte properties: %v", err)
+	}
+	if strings.Contains(string(data), base64Encode(sentinel)) {
+		t.Fatalf("base64 byte property survived persistence: %s", data)
+	}
+}
+
+func base64Encode(value string) string {
+	return jsonBase64(value)
+}
+
+func jsonBase64(value string) string {
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	data := []byte(value)
+	var out strings.Builder
+	for i := 0; i < len(data); i += 3 {
+		remaining := len(data) - i
+		b0 := data[i]
+		var b1, b2 byte
+		if remaining > 1 {
+			b1 = data[i+1]
+		}
+		if remaining > 2 {
+			b2 = data[i+2]
+		}
+		out.WriteByte(alphabet[b0>>2])
+		out.WriteByte(alphabet[((b0&0x03)<<4)|(b1>>4)])
+		if remaining > 1 {
+			out.WriteByte(alphabet[((b1&0x0f)<<2)|(b2>>6)])
+		} else {
+			out.WriteByte('=')
+		}
+		if remaining > 2 {
+			out.WriteByte(alphabet[b2&0x3f])
+		} else {
+			out.WriteByte('=')
+		}
+	}
+	return out.String()
+}
+
 func TestReview_GenericCompositePropertyNilValuesArePreserved(t *testing.T) {
 	if got := cloneAny(nil); got != nil {
 		t.Fatalf("cloneAny(nil) = %#v", got)
