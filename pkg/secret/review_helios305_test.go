@@ -59,6 +59,20 @@ func TestReview_GenericCompositeRedaction(t *testing.T) {
 	}
 }
 
+func TestReview_GenericRedactionPreservesNilValues(t *testing.T) {
+	out := RedactAnyMap(map[string]any{
+		"credentials": map[string][]map[string]any{"items": nil},
+		"nil_value":   nil,
+	})
+	data, err := json.Marshal(out)
+	if err != nil {
+		t.Fatalf("marshal nil property values: %v", err)
+	}
+	if !strings.Contains(string(data), `"nil_value":null`) {
+		t.Fatalf("nil property value was not preserved: %s", data)
+	}
+}
+
 func TestReview_GenericRedactionPreservesOrdinaryValues(t *testing.T) {
 	out := RedactAnyMap(map[string]any{
 		"config": map[string][]map[string]any{

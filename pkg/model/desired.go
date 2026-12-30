@@ -367,6 +367,9 @@ func cloneStringAnyMap(in map[string]any) map[string]any {
 }
 
 func cloneAny(v any) any {
+	if v == nil {
+		return nil
+	}
 	return cloneReflectValue(reflect.ValueOf(v)).Interface()
 }
 

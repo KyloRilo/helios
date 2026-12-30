@@ -231,6 +231,32 @@ func TestReview_GenericCompositePropertyShapesFailClosed(t *testing.T) {
 	}
 }
 
+func TestReview_GenericCompositePropertyNilValuesArePreserved(t *testing.T) {
+	if got := cloneAny(nil); got != nil {
+		t.Fatalf("cloneAny(nil) = %#v", got)
+	}
+	ds := withCanonicalRevision(&DesiredState{
+		SchemaVersion: 2,
+		ClusterName:   "prod",
+		Resources: []DesiredResource{{
+			ID:       ResourceID{Cluster: "prod", Name: "app"},
+			Provider: "docker",
+			Service:  ServiceSpec{Image: "nginx"},
+			Properties: map[string]any{
+				"credentials": map[string][]map[string]any{"items": nil},
+				"nil_value":   nil,
+			},
+		}},
+	})
+	data, err := ds.Marshal()
+	if err != nil {
+		t.Fatalf("marshal nil property values: %v", err)
+	}
+	if !strings.Contains(string(data), `"nil_value":null`) {
+		t.Fatalf("nil property value was not preserved: %s", data)
+	}
+}
+
 func TestReview_GenericCompositePropertyCloneIsIsolated(t *testing.T) {
 	shapes := []struct {
 		name  string

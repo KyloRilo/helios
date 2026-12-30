@@ -145,6 +145,9 @@ func redactMapValue(key, value string) string {
 }
 
 func redactAnyValue(key string, value any) any {
+	if value == nil {
+		return nil
+	}
 	return redactReflectValue(key, reflect.ValueOf(value)).Interface()
 }
 
