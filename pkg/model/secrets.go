@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model/eval"
@@ -333,7 +332,14 @@ func validateSecretProperties(values map[string]any, legacy bool) error {
 }
 
 func validateSecretPropertyValue(path string, value any) error {
-	return validateSecretPropertyReflect(path, reflect.ValueOf(value))
+	if !secret.PropertyNeedsCanonicalization(value) {
+		return validateSecretPropertyReflect(path, reflect.ValueOf(value))
+	}
+	canonical, err := secret.CanonicalizeProperty(value)
+	if err != nil {
+		return fmt.Errorf("provider property %q is not canonicalizable: %w", path, err)
+	}
+	return validateSecretPropertyReflect(path, reflect.ValueOf(canonical))
 }
 
 func validateSecretPropertyReflect(path string, value reflect.Value) error {

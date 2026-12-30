@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"unsafe"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
@@ -374,15 +375,22 @@ func cloneAny(v any) any {
 }
 
 func cloneReflectValue(value reflect.Value) reflect.Value {
+	return cloneReflectValueDepth(value, 0)
+}
+
+func cloneReflectValueDepth(value reflect.Value, depth int) reflect.Value {
 	if !value.IsValid() {
 		return value
+	}
+	if depth > maxClonePropertyDepth {
+		return reflect.Zero(value.Type())
 	}
 	switch value.Kind() {
 	case reflect.Interface:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
 		}
-		cloned := cloneReflectValue(value.Elem())
+		cloned := cloneReflectValueDepth(value.Elem(), depth+1)
 		out := reflect.New(value.Type()).Elem()
 		out.Set(cloned)
 		return out
@@ -393,7 +401,7 @@ func cloneReflectValue(value reflect.Value) reflect.Value {
 		out := reflect.MakeMapWithSize(value.Type(), value.Len())
 		iter := value.MapRange()
 		for iter.Next() {
-			out.SetMapIndex(iter.Key(), cloneReflectValue(iter.Value()))
+			out.SetMapIndex(iter.Key(), cloneReflectValueDepth(iter.Value(), depth+1))
 		}
 		return out
 	case reflect.Slice:
@@ -402,35 +410,72 @@ func cloneReflectValue(value reflect.Value) reflect.Value {
 		}
 		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
 		for i := 0; i < value.Len(); i++ {
-			out.Index(i).Set(cloneReflectValue(value.Index(i)))
+			out.Index(i).Set(cloneReflectValueDepth(value.Index(i), depth+1))
 		}
 		return out
 	case reflect.Array:
 		out := reflect.New(value.Type()).Elem()
 		for i := 0; i < value.Len(); i++ {
-			out.Index(i).Set(cloneReflectValue(value.Index(i)))
+			out.Index(i).Set(cloneReflectValueDepth(value.Index(i), depth+1))
 		}
 		return out
 	case reflect.Struct:
 		out := reflect.New(value.Type()).Elem()
 		out.Set(value)
-		typeInfo := value.Type()
-		for i := 0; i < value.NumField(); i++ {
-			if typeInfo.Field(i).PkgPath != "" || !out.Field(i).CanSet() {
-				continue
-			}
-			out.Field(i).Set(cloneReflectValue(value.Field(i)))
-		}
+		cloneExportedFields(out, value, depth+1)
 		return out
 	case reflect.Pointer:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
 		}
 		out := reflect.New(value.Type().Elem())
-		out.Elem().Set(cloneReflectValue(value.Elem()))
+		out.Elem().Set(cloneReflectValueDepth(value.Elem(), depth+1))
 		return out
 	default:
 		return value
+	}
+}
+
+const maxClonePropertyDepth = 100
+
+func cloneExportedFields(dst, src reflect.Value, depth int) {
+	typeInfo := dst.Type()
+	for i := 0; i < dst.NumField(); i++ {
+		field := typeInfo.Field(i)
+		dstField := dst.Field(i)
+		srcField := src.Field(i)
+		if field.Anonymous {
+			fieldType := field.Type
+			if fieldType.Kind() == reflect.Pointer {
+				if srcField.IsNil() {
+					continue
+				}
+				cloned := cloneReflectValueDepth(srcField, depth+1)
+				setCloneValue(dstField, cloned)
+				continue
+			}
+			if fieldType.Kind() == reflect.Struct {
+				cloneExportedFields(dstField, srcField, depth+1)
+				continue
+			}
+		}
+		if field.PkgPath != "" {
+			continue
+		}
+		setCloneValue(dstField, cloneReflectValueDepth(srcField, depth+1))
+	}
+}
+
+func setCloneValue(dst, src reflect.Value) {
+	if !src.IsValid() {
+		return
+	}
+	if src.Type().AssignableTo(dst.Type()) && dst.CanSet() {
+		dst.Set(src)
+		return
+	}
+	if dst.CanAddr() {
+		reflect.NewAt(dst.Type(), unsafe.Pointer(dst.UnsafeAddr())).Elem().Set(src)
 	}
 }
 

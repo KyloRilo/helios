@@ -125,6 +125,21 @@ func RedactAnyMap(values map[string]any) map[string]any {
 	if values == nil {
 		return nil
 	}
+	if PropertyNeedsCanonicalization(values) {
+		canonical, err := CanonicalizeProperty(values)
+		if err != nil {
+			return map[string]any{}
+		}
+		canonicalValues, ok := canonical.(map[string]any)
+		if !ok {
+			return map[string]any{}
+		}
+		out := make(map[string]any, len(canonicalValues))
+		for key, value := range canonicalValues {
+			out[key] = redactCanonicalValue(key, value)
+		}
+		return out
+	}
 	out := make(map[string]any, len(values))
 	for key, value := range values {
 		out[key] = redactAnyValue(key, value)
@@ -149,7 +164,42 @@ func redactAnyValue(key string, value any) any {
 	if value == nil {
 		return nil
 	}
+	if PropertyNeedsCanonicalization(value) {
+		canonical, err := CanonicalizeProperty(value)
+		if err != nil {
+			return Marker
+		}
+		return redactCanonicalValue(key, canonical)
+	}
 	return redactReflectValue(key, reflect.ValueOf(value)).Interface()
+}
+
+func redactCanonicalValue(key string, value any) any {
+	switch typed := value.(type) {
+	case string:
+		return redactMapValue(key, typed)
+	case []byte:
+		return Marker
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		parentSensitive := IsSensitiveKey(key)
+		for nested, item := range typed {
+			child := nested
+			if parentSensitive {
+				child = key
+			}
+			out[nested] = redactCanonicalValue(child, item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, item := range typed {
+			out[i] = redactCanonicalValue(key, item)
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func redactReflectValue(key string, value reflect.Value) reflect.Value {
