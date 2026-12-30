@@ -243,6 +243,24 @@ type reviewNestedPropertyStruct struct {
 	Ptr        *reviewPropertyStruct
 }
 
+type reviewInnerAnonymous struct {
+	Value string
+}
+
+type reviewOuterAnonymous struct {
+	reviewInnerAnonymous
+	Inner reviewInnerAnonymous
+}
+
+type reviewOuterUnexportedAnonymous struct {
+	hiddenInnerAnonymous
+	Inner hiddenInnerAnonymous
+}
+
+type hiddenInnerAnonymous struct {
+	Value string
+}
+
 func TestReview_PropertyStructsAndNonStringMapsFailClosed(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -306,6 +324,107 @@ func TestReview_PropertyStructsAndNonStringMapsFailClosed(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestReview_NestedTypedNonStringMapsDoNotPanic(t *testing.T) {
+	cases := []struct {
+		name  string
+		value func(string) any
+	}{
+		{name: "map string to map int", value: func(v string) any {
+			return map[string]map[int]string{"nested": {1: v}}
+		}},
+		{name: "slice of map int", value: func(v string) any {
+			return []map[int]string{{1: v}}
+		}},
+		{name: "array of map int", value: func(v string) any {
+			return [1]map[int]string{{1: v}}
+		}},
+		{name: "struct with map int", value: func(v string) any {
+			return struct {
+				Values map[int]string
+			}{Values: map[int]string{1: v}}
+		}},
+		{name: "map string to map bool", value: func(v string) any {
+			return map[string]map[bool]string{"nested": {true: v}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := withCanonicalRevision(&DesiredState{
+				SchemaVersion: 2,
+				ClusterName:   "prod",
+				Resources: []DesiredResource{{
+					ID:         ResourceID{Cluster: "prod", Name: "app"},
+					Provider:   "docker",
+					Service:    ServiceSpec{Image: "nginx"},
+					Properties: map[string]any{"credentials": tc.value("HELIOS305-MAP-2d71f4")},
+				}},
+			})
+			data, err := ds.Marshal()
+			if err != nil {
+				t.Fatalf("marshal nested typed map: %v", err)
+			}
+			if strings.Contains(string(data), "HELIOS305-MAP-2d71f4") {
+				t.Fatalf("raw value survived nested typed map: %s", data)
+			}
+		})
+	}
+}
+
+func TestReview_UnexportedAnonymousStructExportedFields(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	cases := []struct {
+		name  string
+		value any
+	}{
+		{name: "exported anonymous", value: reviewOuterAnonymous{
+			reviewInnerAnonymous: reviewInnerAnonymous{Value: sentinel},
+			Inner:                reviewInnerAnonymous{Value: sentinel},
+		}},
+		{name: "unexported anonymous", value: reviewOuterUnexportedAnonymous{
+			hiddenInnerAnonymous: hiddenInnerAnonymous{Value: sentinel},
+			Inner:                hiddenInnerAnonymous{Value: sentinel},
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := withCanonicalRevision(&DesiredState{
+				SchemaVersion: 2,
+				ClusterName:   "prod",
+				Resources: []DesiredResource{{
+					ID:         ResourceID{Cluster: "prod", Name: "app"},
+					Provider:   "docker",
+					Service:    ServiceSpec{Image: "nginx"},
+					Properties: map[string]any{"credentials": tc.value},
+				}},
+			})
+			data, err := ds.Marshal()
+			if err != nil {
+				t.Fatalf("marshal anonymous struct: %v", err)
+			}
+			if strings.Contains(string(data), sentinel) {
+				t.Fatalf("raw anonymous struct field survived persistence: %s", data)
+			}
+			clone := cloneAny(tc.value)
+			switch original := tc.value.(type) {
+			case reviewOuterAnonymous:
+				cloned := clone.(reviewOuterAnonymous)
+				cloned.Value = "changed"
+				cloned.Inner.Value = "changed"
+				if original.Value != sentinel || original.Inner.Value != sentinel {
+					t.Fatal("anonymous struct clone shared exported fields with source")
+				}
+			case reviewOuterUnexportedAnonymous:
+				cloned := clone.(reviewOuterUnexportedAnonymous)
+				cloned.Value = "changed"
+				cloned.Inner.Value = "changed"
+				if original.Value != sentinel || original.Inner.Value != sentinel {
+					t.Fatal("unexported anonymous struct clone shared exported fields with source")
+				}
+			}
+		})
 	}
 }
 
