@@ -158,6 +158,24 @@ func TestReview_OperationExecutorInvalidPlanDoesNotSucceed(t *testing.T) {
 	}
 }
 
+func TestReview_ResumeOperationInvalidPlanDoesNotSucceed(t *testing.T) {
+	plan := reviewInvalidPlan()
+	op := model.NewOperation("prod", model.OpTypeApply, plan.DesiredRev)
+	_ = op.Transition(model.OpAccepted)
+	_ = op.Transition(model.OpRunning)
+	_ = op.Transition(model.OpFailed)
+
+	_, resumed := NewOperationExecutor(NewPlanExecutor(newExecRC(&execProvider{
+		name: "docker", types: []compute.ResourceType{compute.ResContainer},
+	}))).ResumeOperation(context.Background(), op, plan, &model.ClusterResourceState{ClusterName: "prod"})
+	if resumed.Status != model.OpFailed {
+		t.Fatalf("resumed operation status = %s, want failed", resumed.Status)
+	}
+	if resumed.Error == "" {
+		t.Fatal("resumed invalid operation must retain an error")
+	}
+}
+
 func TestReview_DurableExecutorInvalidPlanDoesNotSucceed(t *testing.T) {
 	var providerCalls atomic.Int32
 	provider := &execProvider{

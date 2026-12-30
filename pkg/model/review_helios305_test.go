@@ -77,6 +77,70 @@ func TestReview_PropertyValidationCoversAllContainerShapes(t *testing.T) {
 	}
 }
 
+func TestReview_PropertyValuesRoundTripThroughUnmarshal(t *testing.T) {
+	shapes := []struct {
+		name  string
+		value func(string) any
+	}{
+		{name: "slice of string maps", value: func(v string) any { return []map[string]string{{"value": v}} }},
+		{name: "slice of string slices", value: func(v string) any { return []map[string][]string{{"value": {v}}} }},
+		{name: "slice of string-map maps", value: func(v string) any { return []map[string]map[string]string{{"value": {"nested": v}}} }},
+		{name: "map of string slices", value: func(v string) any { return map[string][]string{"value": {v}} }},
+		{name: "map of string maps", value: func(v string) any { return map[string]map[string]string{"value": {"nested": v}} }},
+		{name: "map of string-map slices", value: func(v string) any { return map[string][]map[string]string{"value": {{"nested": v}}} }},
+	}
+	targets := []struct {
+		name  string
+		value string
+		valid bool
+	}{
+		{name: "raw", value: "HELIOS305-MAP-2d71f4", valid: true},
+		{name: "marker", value: secret.Marker},
+		{name: "malformed vault", value: "vault:broken"},
+		{name: "named", value: "secret.db.password"},
+	}
+	for _, shape := range shapes {
+		for _, target := range targets {
+			t.Run(shape.name+"/"+target.name, func(t *testing.T) {
+				ds := &DesiredState{
+					SchemaVersion: 2,
+					ClusterName:   "prod",
+					Revision:      "rev-review",
+					Resources: []DesiredResource{{
+						ID:         ResourceID{Cluster: "prod", Name: "app"},
+						Provider:   "docker",
+						Service:    ServiceSpec{Image: "nginx"},
+						Properties: map[string]any{"payload": shape.value("SAFE_VALUE")},
+					}},
+				}
+				base, err := ds.Marshal()
+				if err != nil {
+					t.Fatalf("marshal safe base: %v", err)
+				}
+				encoded, _ := json.Marshal(target.value)
+				tampered := []byte(strings.ReplaceAll(string(base), `"SAFE_VALUE"`, string(encoded)))
+				restored, err := UnmarshalDesiredState(tampered)
+				if target.valid {
+					if err != nil {
+						t.Fatalf("ordinary raw property should round-trip redacted: %v", err)
+					}
+					data, err := restored.Marshal()
+					if err != nil {
+						t.Fatalf("remarshal: %v", err)
+					}
+					if strings.Contains(string(data), target.value) {
+						t.Fatalf("raw value survived persistence: %s", data)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("unmarshal accepted %s value in %s", target.name, shape.name)
+				}
+			})
+		}
+	}
+}
+
 func TestReview_PropertyRedactionSurvivesUnmarshalRoundTrip(t *testing.T) {
 	ds := &DesiredState{
 		SchemaVersion: 1,
@@ -182,6 +246,24 @@ func TestReview_DesiredRevisionTamperRejected(t *testing.T) {
 	tampered, _ := json.Marshal(raw)
 	if _, err := UnmarshalDesiredState(tampered); err == nil {
 		t.Fatal("UnmarshalDesiredState accepted tampered revision")
+	}
+}
+
+func TestReview_Schema2NamedRefsRequireDeclarations(t *testing.T) {
+	cluster := HCluster{
+		Name: "prod",
+		Services: []HService{{
+			Name:          "api",
+			Image:         "nginx",
+			Environment:   map[string]string{"PUBLIC": "secret.db.password"},
+			SecretEnvRefs: map[string]SecretRef{"PUBLIC": {Namespace: "apps", Name: "db", Field: "password"}},
+		}},
+	}
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	snapshot.Secrets = nil
+	snapshot.SecretRefs = nil
+	if err := snapshot.Validate("prod"); err == nil {
+		t.Fatal("schema-2 named refs without declarations must be rejected")
 	}
 }
 
