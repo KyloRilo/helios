@@ -16,6 +16,7 @@ type execProvider struct {
 	name     string
 	types    []compute.ResourceType
 	createFn func(ctx context.Context, n *compute.Node) (string, error)
+	stopFn   func(ctx context.Context, n *compute.Node) error
 	removeFn func(ctx context.Context, n *compute.Node) error
 }
 
@@ -43,7 +44,12 @@ func (p *execProvider) Create(ctx context.Context, n *compute.Node) (string, err
 	return "id-" + n.Name, nil
 }
 func (p *execProvider) Start(_ context.Context, _ *compute.Node) error { return nil }
-func (p *execProvider) Stop(_ context.Context, _ *compute.Node) error  { return nil }
+func (p *execProvider) Stop(ctx context.Context, n *compute.Node) error {
+	if p.stopFn != nil {
+		return p.stopFn(ctx, n)
+	}
+	return nil
+}
 func (p *execProvider) Remove(ctx context.Context, n *compute.Node) error {
 	if p.removeFn != nil {
 		return p.removeFn(ctx, n)

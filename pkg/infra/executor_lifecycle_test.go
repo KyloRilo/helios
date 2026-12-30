@@ -3,6 +3,7 @@ package infra
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 
@@ -17,6 +18,7 @@ type lifecycleProvider struct {
 	calls          []string
 	createErr      error
 	startErr       error
+	stopErr        error
 	startsOnCreate map[compute.ResourceType]bool
 }
 
@@ -59,7 +61,7 @@ func (p *lifecycleProvider) Stop(_ context.Context, n *compute.Node) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.calls = append(p.calls, "stop:"+n.Name)
-	return nil
+	return p.stopErr
 }
 func (p *lifecycleProvider) Remove(_ context.Context, n *compute.Node) error {
 	p.mu.Lock()
@@ -200,6 +202,103 @@ func TestExecutor_StartFailureMarksResourceFailed(t *testing.T) {
 	result := executor.Execute(context.Background(), plan, state)
 	if !result.HasFailures() {
 		t.Fatal("expected start failure to fail the action")
+	}
+	if got := state.ResourceByName("api"); got.Status != model.ResStatusFailed {
+		t.Fatalf("status = %s, want failed", got.Status)
+	}
+}
+
+func TestExecutor_DeleteStopsStartableResourceBeforeRemove(t *testing.T) {
+	prov := &lifecycleProvider{name: "docker", types: []compute.ResourceType{compute.ResContainer}}
+	executor := NewPlanExecutor(newExecRC(prov))
+
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "api"}, "docker", compute.ResContainer, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "id-api"
+	state := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+	plan := &InfraPlan{
+		ClusterName: "prod",
+		Actions: []InfraAction{{
+			ResourceName: "api", ResourceID: rs.ID, ResourceType: compute.ResContainer,
+			Provider: "docker", Op: InfraOpDelete,
+		}},
+	}
+
+	result := executor.Execute(context.Background(), plan, state)
+	if result.HasFailures() {
+		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	}
+	prov.mu.Lock()
+	calls := append([]string(nil), prov.calls...)
+	prov.mu.Unlock()
+	want := []string{"stop:api", "remove:api"}
+	if len(calls) != len(want) || calls[0] != want[0] || calls[1] != want[1] {
+		t.Fatalf("delete calls = %v, want %v", calls, want)
+	}
+	if got := state.ResourceByName("api"); got.Status != model.ResStatusDestroyed {
+		t.Fatalf("status = %s, want destroyed", got.Status)
+	}
+}
+
+func TestExecutor_DeleteNonStartableResourceSkipsStop(t *testing.T) {
+	prov := &lifecycleProvider{name: "aws", types: []compute.ResourceType{compute.ResVPC}}
+	executor := NewPlanExecutor(newExecRC(prov))
+
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "vpc"}, "aws", compute.ResVPC, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "vpc-1"
+	state := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+	plan := &InfraPlan{
+		ClusterName: "prod",
+		Actions: []InfraAction{{
+			ResourceName: "vpc", ResourceID: rs.ID, ResourceType: compute.ResVPC,
+			Provider: "aws", Op: InfraOpDelete,
+		}},
+	}
+
+	result := executor.Execute(context.Background(), plan, state)
+	if result.HasFailures() {
+		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	}
+	prov.mu.Lock()
+	calls := append([]string(nil), prov.calls...)
+	prov.mu.Unlock()
+	if len(calls) != 1 || calls[0] != "remove:vpc" {
+		t.Fatalf("delete calls = %v, want remove only", calls)
+	}
+}
+
+func TestExecutor_DeleteStopFailureSkipsRemoveAndFailsTask(t *testing.T) {
+	prov := &lifecycleProvider{
+		name: "docker", types: []compute.ResourceType{compute.ResContainer},
+		stopErr: fmt.Errorf("stop failed"),
+	}
+	executor := NewPlanExecutor(newExecRC(prov))
+
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "api"}, "docker", compute.ResContainer, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "id-api"
+	state := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+	plan := &InfraPlan{
+		ClusterName: "prod",
+		Actions: []InfraAction{{
+			ResourceName: "api", ResourceID: rs.ID, ResourceType: compute.ResContainer,
+			Provider: "docker", Op: InfraOpDelete,
+		}},
+	}
+
+	result := executor.Execute(context.Background(), plan, state)
+	if !result.HasFailures() {
+		t.Fatal("expected stop failure to fail the delete action")
+	}
+	if !strings.Contains(result.Results[0].Error, "stop for delete") {
+		t.Fatalf("error = %q, want stop for delete", result.Results[0].Error)
+	}
+	prov.mu.Lock()
+	calls := append([]string(nil), prov.calls...)
+	prov.mu.Unlock()
+	if len(calls) != 1 || calls[0] != "stop:api" {
+		t.Fatalf("delete calls = %v, want stop only", calls)
 	}
 	if got := state.ResourceByName("api"); got.Status != model.ResStatusFailed {
 		t.Fatalf("status = %s, want failed", got.Status)

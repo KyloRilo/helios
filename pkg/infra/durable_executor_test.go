@@ -433,6 +433,83 @@ func TestDurableExecutor_PersistsTaskProgressDetails(t *testing.T) {
 	}
 }
 
+func TestDurableExecutor_DeleteStopsStartableResourceBeforeRemove(t *testing.T) {
+	provider := &lifecycleProvider{name: "docker", types: []compute.ResourceType{compute.ResContainer}}
+	coord := &recordingCoordinator{}
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "id-web"
+	state := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceID: rs.ID, ResourceType: compute.ResContainer,
+		Provider: "docker", Op: InfraOpDelete,
+	})
+
+	result, op, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, state, model.OpTypeDestroy,
+	)
+	if err != nil {
+		t.Fatalf("ExecuteDurable: %v", err)
+	}
+	if result.HasFailures() {
+		t.Fatalf("unexpected failures: %v", result.FailedResources())
+	}
+	if op.Status != model.OpSucceeded {
+		t.Fatalf("operation status = %s, want succeeded", op.Status)
+	}
+	if task := op.TaskByResource("web"); task == nil || task.Status != model.TaskSucceeded {
+		t.Fatalf("destroy task = %#v, want succeeded", task)
+	}
+	provider.mu.Lock()
+	calls := append([]string(nil), provider.calls...)
+	provider.mu.Unlock()
+	if len(calls) != 2 || calls[0] != "stop:web" || calls[1] != "remove:web" {
+		t.Fatalf("destroy calls = %v, want stop then remove", calls)
+	}
+}
+
+func TestDurableExecutor_DeleteStopFailureMarksTaskFailed(t *testing.T) {
+	provider := &lifecycleProvider{
+		name: "docker", types: []compute.ResourceType{compute.ResContainer},
+		stopErr: errors.New("container still running"),
+	}
+	coord := &recordingCoordinator{}
+	rs := model.NewResourceState(model.ResourceID{Cluster: "prod", Name: "web"}, "docker", compute.ResContainer, "rev1")
+	rs.Status = model.ResStatusActive
+	rs.ProviderID = "id-web"
+	state := &model.ClusterResourceState{ClusterName: "prod", Resources: []model.ResourceState{*rs}}
+	plan := durableTestPlan(InfraAction{
+		ResourceName: "web", ResourceID: rs.ID, ResourceType: compute.ResContainer,
+		Provider: "docker", Op: InfraOpDelete,
+	})
+
+	result, op, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, state, model.OpTypeDestroy,
+	)
+	if err == nil {
+		t.Fatal("ExecuteDurable returned nil for a stop failure")
+	}
+	if !result.HasFailures() {
+		t.Fatal("execution result must retain stop failure details")
+	}
+	if op.Status != model.OpFailed {
+		t.Fatalf("operation status = %s, want failed", op.Status)
+	}
+	task := op.TaskByResource("web")
+	if task == nil || task.Status != model.TaskFailed {
+		t.Fatalf("destroy task = %#v, want failed", task)
+	}
+	if !strings.Contains(task.Error, "stop for delete") || !strings.Contains(task.Error, "container still running") {
+		t.Fatalf("task error = %q, want stop failure details", task.Error)
+	}
+	provider.mu.Lock()
+	calls := append([]string(nil), provider.calls...)
+	provider.mu.Unlock()
+	if len(calls) != 1 || calls[0] != "stop:web" {
+		t.Fatalf("destroy calls = %v, want stop only", calls)
+	}
+}
+
 func TestDurableExecutor_UpdateTaskFailureStopsAndReturnsError(t *testing.T) {
 	var createCalls atomic.Int32
 	provider := &execProvider{
