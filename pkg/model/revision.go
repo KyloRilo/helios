@@ -444,8 +444,8 @@ func ResourceRevision(n *compute.Node) string {
 }
 
 type normalizedDesiredResource struct {
-	Provider string                       `json:"provider,omitempty"`
-	Node     normalizedNode               `json:"node"`
+	Provider string                        `json:"provider,omitempty"`
+	Node     normalizedNode                `json:"node"`
 	Refs     []normalizedResourceSecretRef `json:"secret_refs,omitempty"`
 }
 
