@@ -145,6 +145,26 @@ Single owner of the Vault API client. `NewVaultController(addr, token)` creates 
 
 In the QA cluster, Vault runs in dev mode (`server -dev`) with an in-memory backend — no manual unseal required. The dev root token is set via `VAULT_DEV_ROOT_TOKEN_ID=helios-root-token` for deterministic access during development. Vault listens on `:8200` (exposed to the host).
 
+### Writing and referencing workload secrets
+
+Helios has no secret-write CLI. Write workload secrets with the Vault CLI or UI, then reference them from sensitive environment variables or build args with `vault:<path>#<field>`; see [Secret references](hcl-config.md#secret-references) for the HCL contract.
+
+For a KV v2 mount named `secret`, the Vault CLI and UI use the logical path `secret/db`, while the API path embedded in a Helios reference includes the `data` segment:
+
+```sh
+export VAULT_ADDR=http://127.0.0.1:8200
+vault kv put secret/db password='<db-password>'
+# Reference this value as: vault:secret/data/db#password
+```
+
+In the Vault UI, open **Secrets → secret → db**, add a `password` field, and save. The same value is addressed as `vault:secret/data/db#password`. The field must contain a string; lists, objects, and other non-string values are rejected at resolution time. Do not put the secret value itself in the HCL manifest.
+
+The leader creates a Vault client from `LeaderConfig.vault_addr` and `vault_token`, falling back to `VAULT_ADDR` and `VAULT_TOKEN` when those are empty. Vault is used only when the configured address is non-empty and the controller reports initialized/unsealed. A successfully initialized leader installs the Vault-backed resolver into `CoreService`; otherwise no resolver is installed, and any workload reference fails closed rather than silently using a literal value.
+
+Valid references are preserved in desired state, resource state, plans, operation records, and leader configuration instead of resolved values. At execution time, `ResolveNodeSecrets` clones the provider-bound node's environment/build-arg maps, resolves each reference, and supplies the values only to that provider call. The original HCL and persisted maps are not mutated. This boundary applies to plan execution, direct node creation, and health-monitor restart replacements. A missing Vault resolver, inaccessible/missing secret, missing field, non-string field, or empty resolved value fails before the provider mutation.
+
+Literal non-empty values under sensitive-looking keys are rejected both during HCL validation and at execution, so an unredacted placeholder cannot reach a provider. The key matcher is heuristic (common secret/token/password/key/credential/auth names and aliases), not a guarantee that every sensitive key is recognized. Diagnostics use the shared redactor, and Vault error responses omit their payload so tokens and secret values are not echoed.
+
 ### Consul ACL Token Flow
 
 Consul servers have ACLs enabled (`default_policy: "deny"`, `enable_token_persistence: true`). The `initial_management` token (`00000000-0000-0000-0000-000000000001`) is set in all server configs and used as the agent token for both servers and embedded client agents.

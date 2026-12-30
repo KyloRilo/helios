@@ -50,6 +50,35 @@ A service must have either `image` or a `build` block — not both.
 | `resources` | block | `cpu_limit`, `memory_limit`, `cpu_reservation`, `memory_reservation` |
 | `hostname`, `working_dir`, `user`, `labels`, `networks`, `expose`, `env_file` | various | See `config.go` for types |
 
+## Secret references
+
+Sensitive environment variables and build args use Vault references rather than literal secrets:
+
+```hcl
+service "api" {
+  image = "example/api:latest"
+
+  environment = {
+    APP_ENV     = "production"
+    DB_PASSWORD = "vault:secret/data/db#password"
+  }
+
+  build {
+    context    = "."
+    dockerfile = "Dockerfile"
+    args = {
+      API_TOKEN = "vault:secret/data/build#token"
+    }
+  }
+}
+```
+
+The reference format is `vault:<path>#<field>`, where `path` is the Vault API path and `field` selects one string value from that secret's data. For a KV v2 mount named `secret`, the CLI path `secret/db` is read through the API path `secret/data/db`; the example above therefore reads the `password` field written by `vault kv put secret/db password=...`. Paths may not be empty or contain whitespace, and the field may not be empty or contain another `#`.
+
+Helios preserves a valid reference verbatim in configuration and desired state instead of persisting the resolved secret. At the provider execution boundary it resolves the reference into a copy of the environment/build-arg map, so the source configuration is not mutated. Resolution happens only when a provider-bound node is created, including normal plan execution, direct `CreateAndStartNode`, and health-monitor replacements. A plan can display the reference, but the secret value is not fetched for planning or persistence. Resolution fails closed before the provider call if no resolver is configured, Vault cannot return the path, the field is missing or not a string, or the resolver returns an empty value.
+
+Literal non-empty values under recognized sensitive keys are rejected during configuration validation and again at execution. The key check is a heuristic covering common names and aliases such as `PASSWORD`, `DB_PASS`, `TOKEN`, `API_KEY`, `PRIVATE_KEY`, `CREDENTIALS`, and `AUTH`; it cannot recognize every possible secret name, so sensitive values should always use references. Vault errors identify the reference path and field without embedding the Vault token or secret payload. See [Vault secrets management](clustering.md#vault-secrets-management) for setup, KV v2 writes, and resolution details.
+
 ## Healthchecks
 
 Each service can have zero or more `healthcheck` blocks. Each block has a **name label** and defines a single check type. Multiple blocks allow different check types on the same service.
