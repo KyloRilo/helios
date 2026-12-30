@@ -1,0 +1,189 @@
+package infra
+
+import (
+	"context"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/model/compute"
+)
+
+func reviewNonSensitiveNamedEnvDesired() *model.DesiredState {
+	return model.NewDesiredState(model.HCluster{
+		Name: "prod",
+		Secrets: []model.SecretDeclaration{{
+			Name: "db", Namespace: "apps", Fields: []string{"password"},
+			Ref:        model.SecretRef{Namespace: "apps", Name: "db", Field: "password"},
+			References: []model.SecretRef{{Namespace: "apps", Name: "db", Field: "password"}},
+		}},
+		Services: []model.HService{{
+			Name:          "api",
+			Image:         "nginx",
+			Environment:   map[string]string{"PUBLIC": "secret.db.password"},
+			SecretEnvRefs: map[string]model.SecretRef{"PUBLIC": {Namespace: "apps", Name: "db", Field: "password"}},
+		}},
+	})
+}
+
+func reviewNonSensitiveNamedBuildDesired() *model.DesiredState {
+	return model.NewDesiredState(model.HCluster{
+		Name: "prod",
+		Secrets: []model.SecretDeclaration{{
+			Name: "db", Namespace: "apps", Fields: []string{"token"},
+			Ref:        model.SecretRef{Namespace: "apps", Name: "db", Field: "token"},
+			References: []model.SecretRef{{Namespace: "apps", Name: "db", Field: "token"}},
+		}},
+		Services: []model.HService{{
+			Name: "api",
+			Build: &model.Build{
+				Context: ".", Dockerfile: "Dockerfile",
+				Args:               map[string]string{"PUBLIC": "secret.db.token"},
+				SecretBuildArgRefs: map[string]model.SecretRef{"PUBLIC": {Namespace: "apps", Name: "db", Field: "token"}},
+			},
+			SecretBuildArgRefs: map[string]model.SecretRef{"PUBLIC": {Namespace: "apps", Name: "db", Field: "token"}},
+		}},
+	})
+}
+
+func TestReview_NonSensitiveNamedRefsNeverReachProvider(t *testing.T) {
+	cases := []struct {
+		name    string
+		desired *model.DesiredState
+		kind    string
+	}{
+		{name: "environment", desired: reviewNonSensitiveNamedEnvDesired(), kind: "environment"},
+		{name: "build arg", desired: reviewNonSensitiveNamedBuildDesired(), kind: "build arg"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolver := &countingResolver{values: map[string]string{}}
+			var providerCalls atomic.Int32
+			provider := &execProvider{
+				name:  "docker",
+				types: []compute.ResourceType{compute.ResContainer},
+				createFn: func(_ context.Context, _ *compute.Node) (string, error) {
+					providerCalls.Add(1)
+					return "id-app", nil
+				},
+			}
+			executor := NewPlanExecutor(newExecRC(provider), WithSecretResolver(resolver))
+			state := &model.ClusterResourceState{ClusterName: "prod"}
+			plan := NewInfraPlanner().Plan(tc.desired, state, nil)
+			if plan.Err != nil {
+				t.Fatalf("persistence-only named refs must remain plannable until #306: %v", plan.Err)
+			}
+
+			result := executor.Execute(t.Context(), plan, state)
+
+			if providerCalls.Load() != 0 {
+				t.Fatalf("provider called %d times with a named ref under a non-sensitive key", providerCalls.Load())
+			}
+			if resolver.calls.Load() != 0 {
+				t.Fatalf("legacy resolver called %d times for a named ref", resolver.calls.Load())
+			}
+			if !result.HasFailures() || len(result.Results) != 1 {
+				t.Fatalf("execution must fail closed for named refs: %#v", result.Results)
+			}
+			if !strings.Contains(result.Results[0].Error, "PUBLIC") {
+				t.Fatalf("error must identify the rejected key: %q", result.Results[0].Error)
+			}
+		})
+	}
+}
+
+func reviewInvalidPlan() *InfraPlan {
+	desired := reviewNonSensitiveNamedEnvDesired()
+	desired.Resources[0].Service.Environment["PUBLIC"] = execSecretSentinel
+	return NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+}
+
+func TestReview_ReconcilerInvalidPlanIsNotConverged(t *testing.T) {
+	var providerCalls atomic.Int32
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(_ context.Context, _ *compute.Node) (string, error) {
+			providerCalls.Add(1)
+			return "id-app", nil
+		},
+	}
+	reconciler, _ := reconcilerSetup(provider)
+
+	result := reconciler.Reconcile(context.Background(), reviewInvalidPlanDesired(), &model.ClusterResourceState{ClusterName: "prod"})
+
+	if result.Status != ReconcileFailed {
+		t.Fatalf("status = %s, want failed (error %q)", result.Status, result.Error)
+	}
+	if result.IsConverged() {
+		t.Fatal("invalid plan was reported converged")
+	}
+	if result.Plan == nil || result.Plan.Err == nil {
+		t.Fatal("invalid plan error was not retained on the reconcile result")
+	}
+	if providerCalls.Load() != 0 {
+		t.Fatalf("provider called %d times for an invalid plan", providerCalls.Load())
+	}
+}
+
+func reviewInvalidPlanDesired() *model.DesiredState {
+	desired := reviewNonSensitiveNamedEnvDesired()
+	desired.Resources[0].Service.Environment["PUBLIC"] = execSecretSentinel
+	return desired
+}
+
+func TestReview_OperationExecutorInvalidPlanDoesNotSucceed(t *testing.T) {
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(_ context.Context, _ *compute.Node) (string, error) {
+			t.Fatal("provider called for invalid plan")
+			return "", nil
+		},
+	}
+	plan := reviewInvalidPlan()
+	if plan.Err == nil || plan.HasChanges() {
+		t.Fatalf("test setup must produce an invalid plan with no changes: err=%v", plan.Err)
+	}
+
+	_, op := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteWithOperation(
+		context.Background(), plan, &model.ClusterResourceState{ClusterName: "prod"}, model.OpTypeApply,
+	)
+	if op.Status != model.OpFailed {
+		t.Fatalf("operation status = %s, want failed", op.Status)
+	}
+	if op.Error == "" {
+		t.Fatal("failed operation must retain the invalid-plan error")
+	}
+}
+
+func TestReview_DurableExecutorInvalidPlanDoesNotSucceed(t *testing.T) {
+	var providerCalls atomic.Int32
+	provider := &execProvider{
+		name:  "docker",
+		types: []compute.ResourceType{compute.ResContainer},
+		createFn: func(_ context.Context, _ *compute.Node) (string, error) {
+			providerCalls.Add(1)
+			return "id-app", nil
+		},
+	}
+	coord := &recordingCoordinator{}
+	plan := reviewInvalidPlan()
+
+	_, op, err := NewOperationExecutor(NewPlanExecutor(newExecRC(provider))).ExecuteDurable(
+		context.Background(), coord, plan, &model.ClusterResourceState{ClusterName: "prod"}, model.OpTypeApply,
+	)
+	if err == nil {
+		t.Fatal("durable execution of an invalid plan must return an error")
+	}
+	if op == nil || op.Status != model.OpFailed {
+		t.Fatalf("operation status = %v, want failed", op)
+	}
+	if coord.completeCalls != 1 || coord.lastStatus != model.OpFailed {
+		t.Fatalf("durable completion = %d/%s, want 1/failed", coord.completeCalls, coord.lastStatus)
+	}
+	if providerCalls.Load() != 0 {
+		t.Fatalf("provider called %d times for an invalid plan", providerCalls.Load())
+	}
+}
