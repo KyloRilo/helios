@@ -133,6 +133,83 @@ func TestReview_DesiredToHServicesDeepCopiesBuildMetadata(t *testing.T) {
 	}
 }
 
+// The standalone sink validator has no declaration context and rejected
+// every valid structured ref, so it was removed in favor of the shared
+// persistence validator. The invalid-reference persistence cases below keep
+// that boundary covered.
+
+func TestReview_Schema2MarkerWithoutDeclarationsIsRejected(t *testing.T) {
+	snapshot := &LeaderConfigSnapshot{
+		SchemaVersion: leaderConfigSnapshotSchemaVersion,
+		Cluster: HCluster{
+			Name: "prod",
+			Services: []HService{{
+				Name:        "api",
+				Image:       "nginx",
+				Environment: map[string]string{"API_TOKEN": secret.Marker},
+			}},
+		},
+		ClusterID: ClusterID("prod"),
+		Revision:  "rev-placeholder",
+	}
+	snapshot.Revision = ConfigRevision(snapshot.Cluster)
+	if err := snapshot.Validate("prod"); err == nil {
+		t.Fatal("schema-2 snapshot with redaction marker and no declarations must be rejected")
+	}
+	if _, err := snapshot.Marshal(); err == nil {
+		t.Fatal("marshal accepted schema-2 marker without declarations")
+	}
+}
+
+func TestReview_DesiredRevisionTamperRejected(t *testing.T) {
+	ds := NewDesiredState(helios305NamedCluster())
+	ds.Revision = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	if err := ds.Validate(); err == nil {
+		t.Fatal("Validate accepted tampered desired revision")
+	}
+	if _, err := ds.Marshal(); err == nil {
+		t.Fatal("Marshal accepted tampered desired revision")
+	}
+	data, err := NewDesiredState(helios305NamedCluster()).Marshal()
+	if err != nil {
+		t.Fatalf("marshal valid: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["revision"] = ds.Revision
+	tampered, _ := json.Marshal(raw)
+	if _, err := UnmarshalDesiredState(tampered); err == nil {
+		t.Fatal("UnmarshalDesiredState accepted tampered revision")
+	}
+}
+
+func TestReview_LeaderSnapshotRevisionTamperRejected(t *testing.T) {
+	cluster := helios305NamedCluster()
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	snapshot.Revision = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	if err := snapshot.Validate("prod"); err == nil {
+		t.Fatal("Validate accepted tampered leader revision")
+	}
+	if _, err := snapshot.Marshal(); err == nil {
+		t.Fatal("Marshal accepted tampered leader revision")
+	}
+	data, err := NewLeaderConfigSnapshot(cluster).Marshal()
+	if err != nil {
+		t.Fatalf("marshal valid: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["revision"] = snapshot.Revision
+	tampered, _ := json.Marshal(raw)
+	if _, err := UnmarshalLeaderConfigSnapshot(tampered); err == nil {
+		t.Fatal("UnmarshalLeaderConfigSnapshot accepted tampered revision")
+	}
+}
+
 func TestReview_ToHClusterAndHandoffPreserveEmptyAggregateRefs(t *testing.T) {
 	cluster := helios305NamedCluster()
 	cluster.SecretRefs = nil
