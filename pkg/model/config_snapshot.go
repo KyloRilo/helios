@@ -3,7 +3,6 @@ package model
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/secret"
@@ -194,7 +193,7 @@ func (s *LeaderConfigSnapshot) validatePersistence() error {
 	if err := validateClusterSecretPersistence(cluster, legacy); err != nil {
 		return fmt.Errorf("leader config snapshot for %q is invalid: %w", s.Cluster.Name, err)
 	}
-	if !legacy && strings.HasPrefix(s.Revision, "sha256:") {
+	if !legacy {
 		expected := ConfigRevision(cluster)
 		if s.Revision != expected {
 			return fmt.Errorf("leader config snapshot for %q revision mismatch: contents hash to %q, not %q", s.Cluster.Name, expected, s.Revision)
@@ -240,7 +239,7 @@ func (s *LeaderConfigSnapshot) Validate(clusterName string) error {
 	if ok, err := cluster.isValid(legacy); !ok {
 		return fmt.Errorf("leader config snapshot for %q is invalid: %w", s.Cluster.Name, err)
 	}
-	if !legacy && strings.HasPrefix(s.Revision, "sha256:") {
+	if !legacy {
 		expected := ConfigRevision(cluster)
 		if s.Revision != expected {
 			return fmt.Errorf("leader config snapshot for %q revision mismatch: contents hash to %q, not %q", s.Cluster.Name, expected, s.Revision)

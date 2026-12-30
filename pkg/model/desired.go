@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strings"
 
 	"github.com/KyloRilo/helios/pkg/model/compute"
 	"github.com/KyloRilo/helios/pkg/model/graph"
@@ -781,7 +780,7 @@ func (ds *DesiredState) validatePersistence() error {
 			return fmt.Errorf("resource %s: %w", resource.ID.Key(), err)
 		}
 	}
-	if !legacy && !ds.Expanded && strings.HasPrefix(ds.Revision, "sha256:") {
+	if !legacy && !ds.Expanded {
 		expected := ConfigRevision(ds.ToHCluster())
 		if ds.Revision != expected {
 			return fmt.Errorf("desired state revision mismatch: contents hash to %q, not %q", expected, ds.Revision)

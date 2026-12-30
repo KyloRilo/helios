@@ -424,7 +424,7 @@ func hasNamedDesiredResources(resources []DesiredResource) bool {
 
 func hasNamedServiceRefs(services []HService) bool {
 	for _, svc := range services {
-		if len(svc.SecretEnvRefs) > 0 {
+		if len(svc.SecretEnvRefs) > 0 || len(svc.SecretBuildArgRefs) > 0 {
 			return true
 		}
 		if svc.Build != nil && len(svc.Build.SecretBuildArgRefs) > 0 {
