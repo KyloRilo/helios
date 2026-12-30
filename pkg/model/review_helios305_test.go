@@ -309,6 +309,22 @@ func TestReview_PropertyStructsAndNonStringMapsFailClosed(t *testing.T) {
 	}
 }
 
+func TestReview_NonStringMapCloneIsolation(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	intMap := map[int]string{1: sentinel}
+	intClone := cloneAny(intMap).(map[int]string)
+	intClone[1] = "changed"
+	if intMap[1] != sentinel {
+		t.Fatal("int-key map clone shared backing storage")
+	}
+	anyMap := map[any]any{"password": []string{sentinel}}
+	anyClone := cloneAny(anyMap).(map[any]any)
+	anyClone["password"].([]string)[0] = "changed"
+	if anyMap["password"].([]string)[0] != sentinel {
+		t.Fatal("any-key map clone shared nested slice")
+	}
+}
+
 func TestReview_PropertyStructAndByteCloneIsolation(t *testing.T) {
 	const sentinel = "HELIOS305-MAP-2d71f4"
 	original := &reviewNestedPropertyStruct{
@@ -342,6 +358,24 @@ func TestReview_PropertyStructAndByteCloneIsolation(t *testing.T) {
 	clonedBytes[0] = 'X'
 	if string(originalBytes) != sentinel {
 		t.Fatal("byte slice clone shared backing array")
+	}
+}
+
+func TestReview_PropertyByteSliceValidationFailsClosed(t *testing.T) {
+	for _, value := range []string{secret.Marker, "vault:broken", "secret.db.password"} {
+		ds := withCanonicalRevision(&DesiredState{
+			SchemaVersion: 2,
+			ClusterName:   "prod",
+			Resources: []DesiredResource{{
+				ID:         ResourceID{Cluster: "prod", Name: "app"},
+				Provider:   "docker",
+				Service:    ServiceSpec{Image: "nginx"},
+				Properties: map[string]any{"credentials": []byte(value)},
+			}},
+		})
+		if _, err := ds.Marshal(); err == nil {
+			t.Fatalf("marshal accepted []byte value %q", value)
+		}
 	}
 }
 

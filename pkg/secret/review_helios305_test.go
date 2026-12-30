@@ -101,19 +101,32 @@ func TestReview_StructAndNonStringKeyRedaction(t *testing.T) {
 			return map[string]any{"payload": []byte(v)}
 		}},
 	}
+	values := []struct {
+		name string
+		make func(string) string
+	}{
+		{name: "raw", make: func(v string) string { return v }},
+		{name: "marker", make: func(string) string { return Marker }},
+		{name: "malformed vault", make: func(string) string { return "vault:broken" }},
+		{name: "named", make: func(string) string { return "secret.db.password" }},
+	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			out := RedactAnyMap(map[string]any{"credentials": tc.value(testSentinel)})
-			data, err := json.Marshal(out)
-			if err != nil {
-				t.Fatalf("marshal: %v", err)
-			}
-			assertNoSecret(t, string(data), testSentinel)
-			assertNoSecret(t, string(data), base64Of(testSentinel))
-			if !strings.Contains(string(data), Marker) && !strings.Contains(string(data), base64Of(Marker)) {
-				t.Fatalf("expected redaction marker in %s", data)
-			}
-		})
+		for _, target := range values {
+			t.Run(tc.name+"/"+target.name, func(t *testing.T) {
+				out := RedactAnyMap(map[string]any{"credentials": tc.value(target.make(testSentinel))})
+				data, err := json.Marshal(out)
+				if err != nil {
+					t.Fatalf("marshal: %v", err)
+				}
+				assertNoSecret(t, string(data), testSentinel)
+				assertNoSecret(t, string(data), base64Of(testSentinel))
+				assertNoSecret(t, string(data), "vault:broken")
+				assertNoSecret(t, string(data), "secret.db.password")
+				if !strings.Contains(string(data), Marker) && !strings.Contains(string(data), base64Of(Marker)) {
+					t.Fatalf("expected redaction marker in %s", data)
+				}
+			})
+		}
 	}
 }
 
