@@ -216,6 +216,113 @@ func TestReview_MixedLegacyAndNamedRefsNeverCallResolver(t *testing.T) {
 	}
 }
 
+func TestReview_CrossMapLegacyAndNamedRefsNeverCallResolver(t *testing.T) {
+	const legacyEnvRef = "vault:secret/data/db#password"
+	const legacyBuildRef = "vault:secret/data/db#token"
+	cases := []struct {
+		name  string
+		env   map[string]string
+		args  map[string]string
+		named bool
+	}{
+		{
+			name:  "named env and legacy build",
+			env:   map[string]string{"PUBLIC_ENV": "secret.db.password"},
+			args:  map[string]string{"LEGACY_BUILD": legacyBuildRef},
+			named: true,
+		},
+		{
+			name:  "legacy env and named build",
+			env:   map[string]string{"LEGACY_ENV": legacyEnvRef},
+			args:  map[string]string{"PUBLIC_BUILD": "secret.db.token"},
+			named: true,
+		},
+		{
+			name: "both maps mixed",
+			env: map[string]string{
+				"LEGACY_ENV": legacyEnvRef,
+				"PUBLIC_ENV": "secret.db.password",
+			},
+			args: map[string]string{
+				"LEGACY_BUILD": legacyBuildRef,
+				"PUBLIC_BUILD": "secret.db.token",
+			},
+			named: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 50; i++ {
+				resolver := &countingResolver{values: map[string]string{
+					legacyEnvRef:   execSecretSentinel,
+					legacyBuildRef: execSecretSentinel,
+				}}
+				var providerCalls atomic.Int32
+				provider := &execProvider{
+					name:  "docker",
+					types: []compute.ResourceType{compute.ResContainer},
+					createFn: func(_ context.Context, _ *compute.Node) (string, error) {
+						providerCalls.Add(1)
+						return "id-app", nil
+					},
+				}
+				executor := NewPlanExecutor(newExecRC(provider), WithSecretResolver(resolver))
+				node := &compute.Node{
+					Name: "api",
+					Env:  cloneStringAnyMapForTest(tc.env),
+					Context: &compute.Context{
+						Args: cloneStringAnyMapForTest(tc.args),
+					},
+				}
+				err := ResolveNodeSecrets(t.Context(), resolver, node, nil)
+				if err == nil {
+					t.Fatalf("iteration %d: expected named-ref rejection", i)
+				}
+				if resolver.calls.Load() != 0 {
+					t.Fatalf("iteration %d: resolver called %d times before cross-map rejection", i, resolver.calls.Load())
+				}
+				if providerCalls.Load() != 0 {
+					t.Fatalf("iteration %d: provider called %d times before cross-map rejection", i, providerCalls.Load())
+				}
+				_ = executor
+			}
+		})
+	}
+}
+
+func cloneStringAnyMapForTest(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+func TestReview_PureLegacyEnvAndBuildResolve(t *testing.T) {
+	const legacyEnvRef = "vault:secret/data/db#password"
+	const legacyBuildRef = "vault:secret/data/db#token"
+	resolver := &countingResolver{values: map[string]string{
+		legacyEnvRef:   "resolved-env",
+		legacyBuildRef: "resolved-build",
+	}}
+	node := &compute.Node{
+		Name: "api",
+		Env:  map[string]string{"LEGACY_ENV": legacyEnvRef},
+		Context: &compute.Context{
+			Args: map[string]string{"LEGACY_BUILD": legacyBuildRef},
+		},
+	}
+	if err := ResolveNodeSecrets(t.Context(), resolver, node, nil); err != nil {
+		t.Fatalf("pure legacy resolution failed: %v", err)
+	}
+	if resolver.calls.Load() != 2 {
+		t.Fatalf("resolver calls = %d, want 2", resolver.calls.Load())
+	}
+	if node.Env["LEGACY_ENV"] != "resolved-env" || node.Context.Args["LEGACY_BUILD"] != "resolved-build" {
+		t.Fatalf("legacy values not resolved: env=%q build=%q", node.Env["LEGACY_ENV"], node.Context.Args["LEGACY_BUILD"])
+	}
+}
+
 func reviewInvalidPlan() *InfraPlan {
 	desired := reviewNonSensitiveNamedEnvDesired()
 	desired.Resources[0].Service.Environment["PUBLIC"] = execSecretSentinel
