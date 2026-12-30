@@ -2,9 +2,11 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -429,9 +431,28 @@ func TestSecretRedaction_HealthMonitorRestartRejectsLiteralAlias(t *testing.T) {
 
 func assertCoreNoSecret(t *testing.T, text string, secrets ...string) {
 	t.Helper()
+	assertCoreNoSecretForms(t, text, secrets...)
+}
+
+func assertCoreNoSecretForms(t *testing.T, text string, secrets ...string) {
+	t.Helper()
+	forms := map[string]bool{}
 	for _, value := range secrets {
-		if value != "" && strings.Contains(text, value) {
-			t.Fatal("secret leaked")
+		if value == "" {
+			continue
+		}
+		forms[value] = true
+		forms[base64.StdEncoding.EncodeToString([]byte(value))] = true
+		forms[base64.RawURLEncoding.EncodeToString([]byte(value))] = true
+		forms[url.QueryEscape(value)] = true
+		forms[url.PathEscape(value)] = true
+		encoded, _ := json.Marshal(value)
+		forms[string(encoded)] = true
+		forms[strings.Trim(string(encoded), `"`)] = true
+	}
+	for form := range forms {
+		if form != "" && strings.Contains(text, form) {
+			t.Fatalf("secret leaked in form %q", form)
 		}
 	}
 }

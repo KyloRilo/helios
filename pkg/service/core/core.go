@@ -1369,12 +1369,11 @@ func (cs *CoreService) ApplyPlan(ctx context.Context, plan *infra.InfraPlan, des
 	if _, err := cs.expandAndPrepare(desired); err != nil {
 		return fmt.Errorf("expanding desired state: %w", err)
 	}
-	// Preserve the caller's service-level configuration; expanded infrastructure
-	// belongs only in desired/runtime state.
-	cs.conf = &model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}
+	// Preserve the caller's service-level configuration and its non-secret
+	// declaration/ref metadata; expanded infrastructure belongs only in
+	// desired/runtime state.
+	cluster := desired.ToHCluster()
+	cs.conf = &cluster
 
 	// Persist desired intent before any provider mutation so convergence sees
 	// the requested revision and a leader crash cannot lose it.
