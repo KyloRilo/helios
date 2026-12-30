@@ -3,6 +3,7 @@
 package secret
 
 import (
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -144,6 +145,28 @@ func redactMapValue(key, value string) string {
 }
 
 func redactAnyValue(key string, value any) any {
+	return redactReflectValue(key, reflect.ValueOf(value)).Interface()
+}
+
+func redactReflectValue(key string, value reflect.Value) reflect.Value {
+	if !value.IsValid() {
+		return value
+	}
+	if value.Kind() == reflect.Interface {
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		redacted := redactReflectValue(key, value.Elem())
+		out := reflect.New(value.Type()).Elem()
+		if redacted.IsValid() && redacted.Type().AssignableTo(value.Type()) {
+			out.Set(redacted)
+		} else if redacted.IsValid() && redacted.Type().AssignableTo(value.Elem().Type()) {
+			out.Set(redacted)
+		} else {
+			out.Set(value)
+		}
+		return out
+	}
 	parentSensitive := IsSensitiveKey(key)
 	childKey := func(nested string) string {
 		if parentSensitive {
@@ -151,77 +174,48 @@ func redactAnyValue(key string, value any) any {
 		}
 		return nested
 	}
-	switch typed := value.(type) {
-	case string:
-		return redactMapValue(key, typed)
-	case map[string]string:
-		out := make(map[string]string, len(typed))
-		for nested, item := range typed {
-			out[nested] = redactMapValue(childKey(nested), item)
+	switch value.Kind() {
+	case reflect.String:
+		out := reflect.New(value.Type()).Elem()
+		out.SetString(redactMapValue(key, value.String()))
+		return out
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		out := reflect.MakeMapWithSize(value.Type(), value.Len())
+		iter := value.MapRange()
+		for iter.Next() {
+			nested := iter.Key()
+			nestedKey := nested.String()
+			if value.Type().Key().Kind() != reflect.String {
+				nestedKey = key
+			}
+			out.SetMapIndex(nested, redactReflectValue(childKey(nestedKey), iter.Value()))
 		}
 		return out
-	case map[string][]string:
-		out := make(map[string][]string, len(typed))
-		for nested, items := range typed {
-			out[nested] = redactStringSlice(childKey(nested), items)
+	case reflect.Slice:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(redactReflectValue(key, value.Index(i)))
 		}
 		return out
-	case map[string]map[string]string:
-		out := make(map[string]map[string]string, len(typed))
-		for nested, items := range typed {
-			out[nested] = redactAnyValue(childKey(nested), items).(map[string]string)
+	case reflect.Array:
+		out := reflect.New(value.Type()).Elem()
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(redactReflectValue(key, value.Index(i)))
 		}
 		return out
-	case map[string][]map[string]string:
-		out := make(map[string][]map[string]string, len(typed))
-		for nested, items := range typed {
-			out[nested] = redactAnyValue(childKey(nested), items).([]map[string]string)
+	case reflect.Pointer:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
 		}
+		out := reflect.New(value.Type().Elem())
+		out.Elem().Set(redactReflectValue(key, value.Elem()))
 		return out
-	case map[string]any:
-		out := make(map[string]any, len(typed))
-		for nested, item := range typed {
-			out[nested] = redactAnyValue(childKey(nested), item)
-		}
-		return out
-	case []map[string]any:
-		out := make([]map[string]any, len(typed))
-		for i, item := range typed {
-			out[i] = redactAnyValue(key, item).(map[string]any)
-		}
-		return out
-	case []map[string]string:
-		out := make([]map[string]string, len(typed))
-		for i, item := range typed {
-			out[i] = redactAnyValue(key, item).(map[string]string)
-		}
-		return out
-	case []map[string][]string:
-		out := make([]map[string][]string, len(typed))
-		for i, item := range typed {
-			out[i] = redactAnyValue(key, item).(map[string][]string)
-		}
-		return out
-	case []map[string]map[string]string:
-		out := make([]map[string]map[string]string, len(typed))
-		for i, item := range typed {
-			out[i] = redactAnyValue(key, item).(map[string]map[string]string)
-		}
-		return out
-	case [][]string:
-		out := make([][]string, len(typed))
-		for i, items := range typed {
-			out[i] = redactStringSlice(key, items)
-		}
-		return out
-	case []any:
-		out := make([]any, len(typed))
-		for i, item := range typed {
-			out[i] = redactAnyValue(key, item)
-		}
-		return out
-	case []string:
-		return redactStringSlice(key, typed)
 	default:
 		return value
 	}

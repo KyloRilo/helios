@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -332,8 +333,22 @@ func validateSecretProperties(values map[string]any, legacy bool) error {
 }
 
 func validateSecretPropertyValue(path string, value any) error {
-	switch typed := value.(type) {
-	case string:
+	return validateSecretPropertyReflect(path, reflect.ValueOf(value))
+}
+
+func validateSecretPropertyReflect(path string, value reflect.Value) error {
+	if !value.IsValid() {
+		return nil
+	}
+	if value.Kind() == reflect.Interface {
+		if value.IsNil() {
+			return nil
+		}
+		return validateSecretPropertyReflect(path, value.Elem())
+	}
+	switch value.Kind() {
+	case reflect.String:
+		typed := value.String()
 		if typed == secret.Marker {
 			return fmt.Errorf("provider property %q contains a redaction marker", path)
 		}
@@ -343,75 +358,20 @@ func validateSecretPropertyValue(path string, value any) error {
 		if looksLikeNamedSecretRef(typed) {
 			return fmt.Errorf("provider property %q is not named-ref capable", path)
 		}
-	case map[string]any:
-		for key, item := range typed {
-			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
+	case reflect.Map:
+		if value.Type().Key().Kind() != reflect.String {
+			return nil
+		}
+		iter := value.MapRange()
+		for iter.Next() {
+			key := iter.Key().String()
+			if err := validateSecretPropertyReflect(joinPropertyPath(path, key), iter.Value()); err != nil {
 				return err
 			}
 		}
-	case map[string]string:
-		for key, item := range typed {
-			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for i, item := range typed {
-			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
-				return err
-			}
-		}
-	case []string:
-		for i, item := range typed {
-			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
-				return err
-			}
-		}
-	case []map[string]any:
-		for i, item := range typed {
-			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
-				return err
-			}
-		}
-	case []map[string]string:
-		for i, item := range typed {
-			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
-				return err
-			}
-		}
-	case []map[string][]string:
-		for i, item := range typed {
-			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
-				return err
-			}
-		}
-	case []map[string]map[string]string:
-		for i, item := range typed {
-			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
-				return err
-			}
-		}
-	case [][]string:
-		for i, item := range typed {
-			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
-				return err
-			}
-		}
-	case map[string][]string:
-		for key, item := range typed {
-			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
-				return err
-			}
-		}
-	case map[string]map[string]string:
-		for key, item := range typed {
-			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
-				return err
-			}
-		}
-	case map[string][]map[string]string:
-		for key, item := range typed {
-			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
+	case reflect.Slice, reflect.Array:
+		for i := 0; i < value.Len(); i++ {
+			if err := validateSecretPropertyReflect(path+"["+strconv.Itoa(i)+"]", value.Index(i)); err != nil {
 				return err
 			}
 		}

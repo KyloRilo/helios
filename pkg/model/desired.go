@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -367,65 +368,56 @@ func cloneStringAnyMap(in map[string]any) map[string]any {
 }
 
 func cloneAny(v any) any {
-	switch value := v.(type) {
-	case map[string]any:
-		return cloneStringAnyMap(value)
-	case map[string]string:
-		return cloneStringMap(value)
-	case []any:
-		out := make([]any, len(value))
-		for i, item := range value {
-			out[i] = cloneAny(item)
+	return cloneReflectValue(reflect.ValueOf(v)).Interface()
+}
+
+func cloneReflectValue(value reflect.Value) reflect.Value {
+	if !value.IsValid() {
+		return value
+	}
+	switch value.Kind() {
+	case reflect.Interface:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		cloned := cloneReflectValue(value.Elem())
+		out := reflect.New(value.Type()).Elem()
+		out.Set(cloned)
+		return out
+	case reflect.Map:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		out := reflect.MakeMapWithSize(value.Type(), value.Len())
+		iter := value.MapRange()
+		for iter.Next() {
+			out.SetMapIndex(iter.Key(), cloneReflectValue(iter.Value()))
 		}
 		return out
-	case []string:
-		return append([]string(nil), value...)
-	case []map[string]any:
-		out := make([]map[string]any, len(value))
-		for i, item := range value {
-			out[i] = cloneStringAnyMap(item)
+	case reflect.Slice:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
+		}
+		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(cloneReflectValue(value.Index(i)))
 		}
 		return out
-	case []map[string]string:
-		out := make([]map[string]string, len(value))
-		for i, item := range value {
-			out[i] = cloneStringMap(item)
+	case reflect.Array:
+		out := reflect.New(value.Type()).Elem()
+		for i := 0; i < value.Len(); i++ {
+			out.Index(i).Set(cloneReflectValue(value.Index(i)))
 		}
 		return out
-	case []map[string][]string:
-		out := make([]map[string][]string, len(value))
-		for i, item := range value {
-			out[i] = cloneStringSliceMap(item)
+	case reflect.Pointer:
+		if value.IsNil() {
+			return reflect.Zero(value.Type())
 		}
-		return out
-	case []map[string]map[string]string:
-		out := make([]map[string]map[string]string, len(value))
-		for i, item := range value {
-			out[i] = cloneNestedStringMap(item)
-		}
-		return out
-	case [][]string:
-		out := make([][]string, len(value))
-		for i, item := range value {
-			out[i] = append([]string(nil), item...)
-		}
-		return out
-	case map[string][]string:
-		out := make(map[string][]string, len(value))
-		for key, item := range value {
-			out[key] = append([]string(nil), item...)
-		}
-		return out
-	case map[string]map[string]string:
-		return cloneNestedStringMap(value)
-	case map[string][]map[string]string:
-		out := make(map[string][]map[string]string, len(value))
-		for key, item := range value {
-			out[key] = cloneMapSlice(item)
-		}
+		out := reflect.New(value.Type().Elem())
+		out.Elem().Set(cloneReflectValue(value.Elem()))
 		return out
 	default:
-		return v
+		return value
 	}
 }
 
