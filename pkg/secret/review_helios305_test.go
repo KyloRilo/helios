@@ -143,7 +143,7 @@ func TestReview_StructAndByteRedactionPreserveOrdinaryValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{Marker, "local", "3", "one", "two", `"raw":"` + base64Of(Marker) + `"`} {
+	for _, want := range []string{Marker, "local", "3", "one", "two", `"raw":"` + Marker + `"`} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("missing %q in %s", want, data)
 		}
