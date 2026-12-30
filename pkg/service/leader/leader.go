@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -168,14 +169,10 @@ func (l *LeaderService) requireReady() error {
 // the leader serves planning or mutating requests. Status reads stay available
 // while hydration is blocked and report not-ready until it completes.
 func (l *LeaderService) Hydrate(ctx context.Context) error {
-	clusterName := "helios"
-	if l.conf != nil && l.conf.ClusterName != "" {
-		clusterName = l.conf.ClusterName
-	}
 	if l.core == nil {
 		return fmt.Errorf("leader core is not initialized")
 	}
-	if err := l.core.Hydrate(ctx, clusterName); err != nil {
+	if err := l.core.Hydrate(ctx, l.stateCluster()); err != nil {
 		return err
 	}
 	l.core.RegisterActiveNodes()
@@ -207,11 +204,22 @@ func (l *LeaderService) SpinUp() {
 }
 
 func (l *LeaderService) clusterName() string {
-	if conf := l.core.GetConfig(); conf != nil {
-		return conf.Name
+	if l.core != nil {
+		if conf := l.core.GetConfig(); conf != nil {
+			return conf.Name
+		}
 	}
-	if l.conf != nil && l.conf.ClusterName != "" {
-		return l.conf.ClusterName
+	return l.stateCluster()
+}
+
+func (l *LeaderService) stateCluster() string {
+	if l.conf != nil {
+		if l.conf.StateCluster != "" {
+			return l.conf.StateCluster
+		}
+		if l.conf.ClusterName != "" {
+			return l.conf.ClusterName
+		}
 	}
 	return "helios"
 }
@@ -1176,6 +1184,9 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("bootstrap: invalid manifest: %w", err)
 	}
 	clstr := manifest.Clusters[0]
+
+	hostDir := os.Getenv("HELIOS_HOST_DIR")
+	normalizeClusterRuntimePaths(&clstr, hostDir, "/helios/project")
 	l.core.SetConfig(&clstr)
 
 	infraServices, workers, leaders := classifyServices(clstr.Services)
@@ -1204,8 +1215,6 @@ func (l *LeaderService) Bootstrap(ctx context.Context) error {
 		Network:  networkName,
 		Manifest: l.conf.ManifestPath,
 	}
-
-	hostDir := os.Getenv("HELIOS_HOST_DIR")
 
 	var createdNodes []*compute.Node
 
@@ -1795,6 +1804,35 @@ func resolveVolumePaths(svc *model.HService, hostDir string) {
 		resolved[src] = dst
 	}
 	svc.Volumes = resolved
+}
+
+func resolveEnvFilePath(svc *model.HService, projectDir string) {
+	if svc.EnvFile == "" || projectDir == "" || path.IsAbs(svc.EnvFile) {
+		return
+	}
+	svc.EnvFile = path.Join(projectDir, svc.EnvFile)
+}
+
+func ensureProjectMount(svc *model.HService, hostDir, projectDir string) {
+	if hostDir == "" || projectDir == "" {
+		return
+	}
+	if svc.Volumes == nil {
+		svc.Volumes = make(map[string]string)
+	}
+	if _, exists := svc.Volumes[hostDir]; !exists {
+		svc.Volumes[hostDir] = projectDir
+	}
+}
+
+func normalizeClusterRuntimePaths(cluster *model.HCluster, hostDir, projectDir string) {
+	for i := range cluster.Services {
+		svc := &cluster.Services[i]
+		resolveEnvFilePath(svc, projectDir)
+		if svc.EnvFile != "" {
+			ensureProjectMount(svc, hostDir, projectDir)
+		}
+	}
 }
 
 func (l *LeaderService) findConsulAddr(services []model.HService) string {

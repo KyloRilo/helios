@@ -274,10 +274,11 @@ func (r *Reconciler) Reconcile(
 		r.recordFailure(desired.ClusterName, result)
 		return result
 	}
-	if op != nil && op.Status != model.OpSucceeded {
-		// ExecuteDurable returns an existing operation without re-executing a
-		// duplicate submission. Only a previously succeeded operation can be
-		// treated as a successful reconciliation outcome.
+	if r.operationCoordinator != nil && op != nil && op.Status != model.OpSucceeded {
+		// A coordinator returns an existing operation without re-executing a
+		// duplicate submission. An in-memory execution is always new, so its
+		// failures must flow through the execution checks below instead of
+		// being misreported as a durable operation conflict.
 		result.Status = ReconcileFailed
 		result.Error = fmt.Sprintf("durable operation %s already exists with status %s", op.ID, op.Status)
 		r.recordFailure(desired.ClusterName, result)

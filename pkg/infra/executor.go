@@ -860,7 +860,18 @@ func (e *PlanExecutor) executeDelete(
 		return ar
 	}
 
-	node.Status = compute.Created
+	// Docker refuses to remove a running container, so stop containers
+	// before removing them. The stop stays within the delete task so durable
+	// progress and failure semantics are unchanged. Other startable types
+	// (for example EC2 instances) can be removed directly.
+	if node.EffectiveType() == compute.ResContainer {
+		node.Status = compute.Up
+		if err := e.controller.Stop(ctx, node); err != nil {
+			return e.failAction(clusterState, action.ResourceName, ar, fmt.Errorf("stop for delete: %w", err))
+		}
+	} else {
+		node.Status = compute.Created
+	}
 	if err := e.controller.Remove(ctx, node); err != nil {
 		return e.failAction(clusterState, action.ResourceName, ar, err)
 	}

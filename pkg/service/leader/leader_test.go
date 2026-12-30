@@ -430,6 +430,23 @@ func TestBootstrapLockClusterIsConsistent(t *testing.T) {
 	}
 }
 
+func TestStateClusterCanDifferFromCoordinationCluster(t *testing.T) {
+	l := &LeaderService{conf: &model.LeaderConfig{
+		ClusterName:  "helios",
+		StateCluster: "local-dev",
+	}}
+
+	if got := l.bootstrapLockCluster(); got != "helios" {
+		t.Fatalf("coordination cluster = %q, want helios", got)
+	}
+	if got := l.stateCluster(); got != "local-dev" {
+		t.Fatalf("state cluster = %q, want local-dev", got)
+	}
+	if got := l.clusterName(); got != "local-dev" {
+		t.Fatalf("grain cluster = %q, want local-dev", got)
+	}
+}
+
 type recordStateStore struct {
 	state       *model.ClusterState
 	saveCalls   int

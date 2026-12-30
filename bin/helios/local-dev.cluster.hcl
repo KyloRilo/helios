@@ -32,8 +32,10 @@ locals {
 object "leader_cfg" {
   for_each = range(var.leader_count)
   body = <<-EOT
-  name      = "helios"
-  host      = "${local.leader_names[each.value]}"
+  name          = "helios"
+  cluster_name  = "helios"
+  state_cluster = "local-dev"
+  host          = "${local.leader_names[each.value]}"
   port      = 6331
   node_id   = "${each.value + 1}"
   raft_dir  = "/raft/${each.value + 1}"
@@ -168,7 +170,7 @@ cluster "local-dev" {
     }
 
     healthcheck "vault-health" {
-      http     = "http://localhost:8200/v1/sys/health"
+      http     = "http://vault:8200/v1/sys/health"
       interval = "10s"
       timeout  = "5s"
       deregister_after = "30m"
@@ -191,7 +193,7 @@ cluster "local-dev" {
     }
 
     healthcheck "otel-health" {
-      http     = "http://localhost:13133/"
+      http     = "http://otel-collector:13133/"
       interval = "10s"
       timeout  = "5s"
       deregister_after = "30m"
@@ -214,7 +216,7 @@ cluster "local-dev" {
       }
 
       healthcheck "consul-http" {
-        http     = "http://localhost:8500/v1/status/leader"
+        http     = "http://${local.consul_names[each.value]}:8500/v1/status/leader"
         interval = "10s"
         timeout  = "5s"
         deregister_after = "30m"
@@ -250,7 +252,7 @@ cluster "local-dev" {
       }
 
       healthcheck "leader-metrics" {
-        http     = "http://localhost:2222/"
+        http     = "http://${local.leader_names[each.value]}:2222/"
         interval = "10s"
         timeout  = "5s"
         deregister_after = "30m"

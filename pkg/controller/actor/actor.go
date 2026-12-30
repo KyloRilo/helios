@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
+	"strconv"
+	"strings"
 	"time"
 
 	consulCtrl "github.com/KyloRilo/helios/pkg/controller/consul"
@@ -45,6 +48,8 @@ type ActorSysController struct {
 	meterProvider  metric.MeterProvider
 	listener       ListenerState
 	mode           runMode
+	advertisedHost string
+	advertisedPort int
 }
 
 // MetricsListenerState reports whether actor construction started the
@@ -65,6 +70,15 @@ func (cc *ActorSysController) MeterProvider() metric.MeterProvider {
 		return nil
 	}
 	return cc.meterProvider
+}
+
+// AdvertisedAddress returns the address other cluster members use to reach
+// this client. It is empty until an advertised host is configured.
+func (cc *ActorSysController) AdvertisedAddress() string {
+	if cc == nil || cc.advertisedHost == "" {
+		return ""
+	}
+	return net.JoinHostPort(cc.advertisedHost, strconv.Itoa(cc.advertisedPort))
 }
 
 func (cc *ActorSysController) Shutdown() {
@@ -140,6 +154,9 @@ type ClientConfig struct {
 	Name   string
 	Host   string
 	Port   int
+	// AdvertisedHost is the host other members should use to reach this client.
+	// It may include a port; otherwise the listener port is used.
+	AdvertisedHost string
 }
 
 // NewActorClientController creates a cluster client that can send messages to
@@ -147,7 +164,41 @@ type ClientConfig struct {
 func NewActorClientController(cfg *ClientConfig) (*ActorSysController, error) {
 	id := disthash.New()
 
-	config := remote.Configure(cfg.Host, cfg.Port)
+	advertisedHost := strings.TrimSpace(cfg.AdvertisedHost)
+	var advertisedPort int
+	if advertisedHost != "" {
+		host, port, err := splitAdvertisedHost(advertisedHost, cfg.Port)
+		if err != nil {
+			return nil, err
+		}
+		advertisedHost = host
+		advertisedPort = port
+	}
+
+	port := cfg.Port
+	if advertisedHost == "" {
+		config := remote.Configure(cfg.Host, port)
+		prvdr, err := consul.NewWithConfig(cfg.Consul.ClusterProviderConfig())
+		if err != nil {
+			return nil, fmt.Errorf("creating consul cluster provider: %w", err)
+		}
+		sys := actor.NewActorSystem()
+		clusterConf := cluster.Configure(cfg.Name, prvdr, id, config)
+		c := cluster.New(sys, clusterConf)
+		return &ActorSysController{ctx: sys.Root, id: id, cluster: c}, nil
+	}
+
+	if port == 0 {
+		port = advertisedPort
+	}
+	if port == 0 {
+		return nil, fmt.Errorf("advertised client address requires a listener port")
+	}
+	if advertisedPort != 0 && advertisedPort != port {
+		return nil, fmt.Errorf("advertised port %d does not match listener port %d", advertisedPort, port)
+	}
+
+	config := remote.Configure(cfg.Host, port, remote.WithAdvertisedHost(net.JoinHostPort(advertisedHost, strconv.Itoa(port))))
 	prvdr, err := consul.NewWithConfig(cfg.Consul.ClusterProviderConfig())
 	if err != nil {
 		return nil, fmt.Errorf("creating consul cluster provider: %w", err)
@@ -158,9 +209,11 @@ func NewActorClientController(cfg *ClientConfig) (*ActorSysController, error) {
 	c := cluster.New(sys, clusterConf)
 
 	return &ActorSysController{
-		ctx:     sys.Root,
-		id:      id,
-		cluster: c,
+		ctx:            sys.Root,
+		id:             id,
+		cluster:        c,
+		advertisedHost: advertisedHost,
+		advertisedPort: port,
 	}, nil
 }
 

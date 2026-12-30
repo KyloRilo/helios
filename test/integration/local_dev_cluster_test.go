@@ -18,6 +18,8 @@ import (
 	"github.com/zclconf/go-cty/cty"
 )
 
+const localDevConsulToken = "00000000-0000-0000-0000-000000000001"
+
 var expectedContainers = []string{
 	"vault",
 	"otel-collector",
@@ -30,6 +32,11 @@ var expectedContainers = []string{
 	"helios-worker-1",
 	"helios-worker-2",
 }
+
+// cleanupContainers also includes the short-lived bootstrap container. It is
+// absent from expectedContainers because it exits after handoff instead of
+// remaining running like the steady-state workloads.
+var cleanupContainers = append([]string{"helios-bootstrap"}, expectedContainers...)
 
 func TestLocalDevClusterLifecycle(t *testing.T) {
 	if testing.Short() {
@@ -51,6 +58,8 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 	if err := buildCmd.Run(); err != nil {
 		t.Fatalf("failed to build CLI: %v", err)
 	}
+
+	t.Setenv("CONSUL_HTTP_TOKEN", localDevConsulToken)
 
 	// Ensure clean state before starting.
 	teardownCluster(t, cliBin, manifestPath)
@@ -98,6 +107,7 @@ func TestLocalDevClusterLifecycle(t *testing.T) {
 	downOut, err := downCmd.CombinedOutput()
 	t.Logf("helios down output:\n%s", string(downOut))
 	if err != nil {
+		dumpDiagnostics(t)
 		t.Errorf("helios down failed: %v", err)
 	}
 
@@ -200,7 +210,7 @@ func removeStaleContainers(t *testing.T) {
 	for _, c := range containers.Items {
 		for _, name := range c.Names {
 			clean := strings.TrimPrefix(name, "/")
-			for _, expected := range expectedContainers {
+			for _, expected := range cleanupContainers {
 				if clean == expected {
 					t.Logf("cleanup: removing stale container %s", clean)
 					_, _ = cli.ContainerRemove(ctx, c.ID, apiClient.ContainerRemoveOptions{Force: true})
@@ -428,7 +438,7 @@ func validateContainersRemoved(t *testing.T) {
 	for _, c := range containers.Items {
 		for _, name := range c.Names {
 			clean := strings.TrimPrefix(name, "/")
-			for _, expected := range expectedContainers {
+			for _, expected := range cleanupContainers {
 				if clean == expected {
 					t.Errorf("container %s still exists after teardown (state=%s)", clean, string(c.State))
 				}
