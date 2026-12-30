@@ -186,7 +186,7 @@ func withFakeDown(t *testing.T, client applyClient, requireErr error) *bool {
 		}
 		return nil, nil
 	}
-	newDownClient = func(_ *consul.ConsulController, clusterName string) (applyClient, error) {
+	newDownClient = func(_ *consul.ConsulController, clusterName, _ string) (applyClient, error) {
 		clientCalled = true
 		if dc, ok := client.(*downClient); ok {
 			dc.clientCluster = clusterName
@@ -274,7 +274,7 @@ func TestDownUsesCoordinatorForClientAndManifestForRequest(t *testing.T) {
 		return "helios", nil
 	}
 	var clientCluster string
-	newDownClient = func(_ *consul.ConsulController, clusterName string) (applyClient, error) {
+	newDownClient = func(_ *consul.ConsulController, clusterName, _ string) (applyClient, error) {
 		clientCluster = clusterName
 		return client, nil
 	}

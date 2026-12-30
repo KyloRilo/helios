@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -589,7 +590,7 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	if err != nil {
 		return err
 	}
-	client, err := newDownClient(cc, leaderCluster)
+	client, err := newDownClient(cc, leaderCluster, cluster.Name)
 	if err != nil {
 		return fmt.Errorf("connecting to cluster leader for teardown: %w", err)
 	}
@@ -616,16 +617,26 @@ func runDown(args []string, varFlags []string, varFileFlags []string) error {
 	return nil
 }
 
-func initClusterClient(cc *consul.ConsulController, clusterName string) (*actorCtrl.ActorSysController, error) {
+func initClusterClient(cc *consul.ConsulController, clusterName string, networkCluster ...string) (*actorCtrl.ActorSysController, error) {
 	if cc == nil {
 		return nil, fmt.Errorf("consul not available — cannot connect to cluster")
 	}
 
+	networkName := clusterName
+	if len(networkCluster) > 0 && networkCluster[0] != "" {
+		networkName = networkCluster[0]
+	}
+	endpoint, err := resolveCLIClientEndpoint(context.Background(), networkName, os.Getenv, newDockerNetworkInspector, net.InterfaceAddrs, reserveCLIPort)
+	if err != nil {
+		return nil, err
+	}
+
 	client, err := actorCtrl.NewActorClientController(&actorCtrl.ClientConfig{
-		Consul: cc,
-		Name:   clusterName,
-		Host:   "127.0.0.1",
-		Port:   0,
+		Consul:         cc,
+		Name:           clusterName,
+		Host:           endpoint.BindHost,
+		Port:           endpoint.BindPort,
+		AdvertisedHost: endpoint.AdvertisedHost,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("creating cluster client: %w", err)
@@ -650,8 +661,8 @@ var (
 		return initClusterClient(cc, clusterName)
 	}
 	requireConsulForDown = requireConsul
-	newDownClient        = func(cc *consul.ConsulController, clusterName string) (applyClient, error) {
-		return initClusterClient(cc, clusterName)
+	newDownClient        = func(cc *consul.ConsulController, clusterName string, networkCluster string) (applyClient, error) {
+		return initClusterClient(cc, clusterName, networkCluster)
 	}
 	leaderClusterForDown = func(cc *consul.ConsulController, clusterName string) (string, error) {
 		if cc == nil {

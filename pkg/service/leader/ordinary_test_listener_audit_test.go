@@ -18,6 +18,7 @@ import (
 // and production listener behavior is exercised through injected listeners.
 var approvedProductionListenerFiles = map[string]string{
 	"pkg/controller/actor/telemetry.go": "Production default listener; ordinary tests reach this path only through injected TelemetryConfig.Listen state.",
+	"cmd/cli/client_address.go":         "Production CLI caller-reachable listener; ordinary tests inject port reservation instead of binding host sockets.",
 }
 
 var approvedContainerOnlyHelperFiles = map[string]string{
