@@ -149,6 +149,168 @@ func TestReview_PropertyValuesRoundTripThroughUnmarshal(t *testing.T) {
 	}
 }
 
+func TestReview_GenericCompositePropertyShapesFailClosed(t *testing.T) {
+	cases := []struct {
+		name  string
+		value func(string) any
+	}{
+		{name: "map of slices of maps", value: func(v string) any {
+			return map[string][]map[string]any{"items": {{"password": v}}}
+		}},
+		{name: "map of maps of string slices", value: func(v string) any {
+			return map[string]map[string][]string{"items": {"password": {v}}}
+		}},
+		{name: "slice of maps of slices", value: func(v string) any {
+			return []map[string][]any{{"password": {v}}}
+		}},
+		{name: "map of maps of map slices", value: func(v string) any {
+			return map[string]map[string][]map[string]string{"items": {"nested": {{"password": v}}}}
+		}},
+		{name: "slice of maps of maps of any slices", value: func(v string) any {
+			return []map[string]map[string][]any{{"items": {"password": {v}}}}
+		}},
+		{name: "deep mixed", value: func(v string) any {
+			return map[string][]map[string][]map[string][]map[string]string{
+				"a": {{"b": {{"c": {{"password": v}}}}}},
+			}
+		}},
+	}
+	values := []struct {
+		name  string
+		value string
+		raw   bool
+	}{
+		{name: "raw", value: "HELIOS305-MAP-2d71f4", raw: true},
+		{name: "marker", value: secret.Marker},
+		{name: "malformed vault", value: "vault:broken"},
+		{name: "named", value: "secret.db.password"},
+	}
+	for _, shape := range cases {
+		for _, target := range values {
+			t.Run(shape.name+"/"+target.name, func(t *testing.T) {
+				propertyKey := "config"
+				if target.raw {
+					propertyKey = "credentials"
+				}
+				ds := &DesiredState{
+					SchemaVersion: 2,
+					ClusterName:   "prod",
+					Revision:      "rev-review",
+					Resources: []DesiredResource{{
+						ID:         ResourceID{Cluster: "prod", Name: "app"},
+						Provider:   "docker",
+						Service:    ServiceSpec{Image: "nginx"},
+						Properties: map[string]any{propertyKey: shape.value(target.value)},
+					}},
+				}
+				data, err := ds.Marshal()
+				if target.raw {
+					if err != nil {
+						t.Fatalf("raw literal should be redacted, not rejected: %v", err)
+					}
+					if strings.Contains(string(data), target.value) {
+						t.Fatalf("raw property value survived persistence: %s", data)
+					}
+					copy := ds.Resources[0].Clone()
+					cloneJSON, err := json.Marshal(copy)
+					if err != nil {
+						t.Fatalf("marshal clone: %v", err)
+					}
+					if strings.Contains(string(cloneJSON), target.value) {
+						t.Fatalf("raw value survived clone: %s", cloneJSON)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("marshal accepted %s value in %s", target.name, shape.name)
+				}
+			})
+		}
+	}
+}
+
+func TestReview_GenericCompositePropertyCloneIsIsolated(t *testing.T) {
+	shapes := []struct {
+		name  string
+		value func(string) any
+	}{
+		{name: "map of slices of maps", value: func(v string) any {
+			return map[string][]map[string]any{"items": {{"password": v}}}
+		}},
+		{name: "map of maps of string slices", value: func(v string) any {
+			return map[string]map[string][]string{"items": {"password": {v}}}
+		}},
+		{name: "slice of maps of slices", value: func(v string) any {
+			return []map[string][]any{{"password": {v}}}
+		}},
+	}
+	for _, shape := range shapes {
+		t.Run(shape.name, func(t *testing.T) {
+			const sentinel = "HELIOS305-MAP-2d71f4"
+			original := shape.value(sentinel)
+			clone := cloneAny(original)
+			switch c := clone.(type) {
+			case map[string]any:
+				mutateAnyValue(c, "changed")
+			case []map[string]any:
+				for _, item := range c {
+					mutateAnyValue(item, "changed")
+				}
+			case map[string][]map[string]any:
+				for _, items := range c {
+					for _, item := range items {
+						mutateAnyValue(item, "changed")
+					}
+				}
+			case map[string]map[string][]string:
+				for _, items := range c {
+					for key := range items {
+						items[key][0] = "changed"
+					}
+				}
+			case []map[string][]any:
+				for _, items := range c {
+					for key, values := range items {
+						if len(values) > 0 {
+							items[key][0] = "changed"
+						}
+					}
+				}
+			default:
+				t.Fatalf("unexpected clone type %T", clone)
+			}
+			originalJSON, err := json.Marshal(original)
+			if err != nil {
+				t.Fatalf("marshal original: %v", err)
+			}
+			if !strings.Contains(string(originalJSON), sentinel) {
+				t.Fatalf("clone mutation changed source: %s", originalJSON)
+			}
+		})
+	}
+}
+
+func mutateAnyValue(values map[string]any, replacement string) {
+	for key, value := range values {
+		switch typed := value.(type) {
+		case string:
+			values[key] = replacement
+		case []any:
+			for i, item := range typed {
+				if _, ok := item.(string); ok {
+					typed[i] = replacement
+				}
+			}
+		case map[string]any:
+			mutateAnyValue(typed, replacement)
+		case []map[string]any:
+			for _, item := range typed {
+				mutateAnyValue(item, replacement)
+			}
+		}
+	}
+}
+
 func TestReview_PropertyRedactionSurvivesUnmarshalRoundTrip(t *testing.T) {
 	ds := &DesiredState{
 		SchemaVersion: 1,
@@ -297,6 +459,97 @@ func TestReview_LeaderSnapshotRevisionTamperRejected(t *testing.T) {
 	tampered, _ := json.Marshal(raw)
 	if _, err := UnmarshalLeaderConfigSnapshot(tampered); err == nil {
 		t.Fatal("UnmarshalLeaderConfigSnapshot accepted tampered revision")
+	}
+}
+
+func TestReview_BuildOnlyServiceRefsWithoutBuildUseSchemaTwo(t *testing.T) {
+	cluster := HCluster{
+		Name: "prod",
+		Secrets: []SecretDeclaration{{
+			Name: "db", Namespace: "apps", Fields: []string{"token"},
+			Ref:        SecretRef{Namespace: "apps", Name: "db", Field: "token"},
+			References: []SecretRef{{Namespace: "apps", Name: "db", Field: "token"}},
+		}},
+		Services: []HService{{
+			Name:               "api",
+			Image:              "nginx",
+			SecretBuildArgRefs: map[string]SecretRef{"PUBLIC_BUILD": {Namespace: "apps", Name: "db", Field: "token"}},
+		}},
+	}
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	if snapshot.SchemaVersion != 2 {
+		t.Fatalf("schema = %d, want 2", snapshot.SchemaVersion)
+	}
+	data, err := snapshot.Marshal()
+	if err != nil {
+		t.Fatalf("marshal schema-2 build-only service refs: %v", err)
+	}
+	restored, err := UnmarshalLeaderConfigSnapshot(data)
+	if err != nil {
+		t.Fatalf("unmarshal schema-2 build-only service refs: %v", err)
+	}
+	if restored.SchemaVersion != 2 {
+		t.Fatalf("restored schema = %d", restored.SchemaVersion)
+	}
+	if restored.Cluster.Services[0].SecretBuildArgRefs["PUBLIC_BUILD"].Name != "db" {
+		t.Fatal("schema-2 round trip lost build refs")
+	}
+
+	for _, version := range []int{0, 1} {
+		snapshot.SchemaVersion = version
+		if _, err := snapshot.Marshal(); err == nil {
+			t.Fatalf("marshal accepted build-only named refs in schema %d", version)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"schema_version": version,
+			"cluster":        snapshot.Cluster,
+			"cluster_id":     snapshot.ClusterID,
+			"revision":       snapshot.Revision,
+			"recorded_at":    snapshot.RecordedAt,
+			"secrets":        snapshot.Secrets,
+			"secret_refs":    snapshot.SecretRefs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := UnmarshalLeaderConfigSnapshot(raw); err == nil {
+			t.Fatalf("unmarshal accepted build-only named refs in schema %d", version)
+		}
+	}
+}
+
+func TestReview_Schema2NonCanonicalRevisionRejected(t *testing.T) {
+	cluster := helios305NamedCluster()
+	desired := NewDesiredState(cluster)
+	desired.Revision = "rev-review"
+	if err := desired.Validate(); err == nil {
+		t.Fatal("Validate accepted schema-2 desired state with non-canonical revision")
+	}
+	if _, err := desired.Marshal(); err == nil {
+		t.Fatal("Marshal accepted schema-2 desired state with non-canonical revision")
+	}
+
+	snapshot := NewLeaderConfigSnapshot(cluster)
+	snapshot.Revision = "rev-review"
+	if err := snapshot.Validate("prod"); err == nil {
+		t.Fatal("Validate accepted schema-2 leader snapshot with non-canonical revision")
+	}
+	if _, err := snapshot.Marshal(); err == nil {
+		t.Fatal("Marshal accepted schema-2 leader snapshot with non-canonical revision")
+	}
+
+	data, err := NewLeaderConfigSnapshot(cluster).Marshal()
+	if err != nil {
+		t.Fatalf("marshal valid snapshot: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	raw["revision"] = "rev-review"
+	tampered, _ := json.Marshal(raw)
+	if _, err := UnmarshalLeaderConfigSnapshot(tampered); err == nil {
+		t.Fatal("UnmarshalLeaderConfigSnapshot accepted non-canonical revision")
 	}
 }
 
