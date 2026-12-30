@@ -217,7 +217,6 @@ func TestSecretRedaction_LiteralNeverReachesProvider(t *testing.T) {
 				SchemaVersion: 2,
 				ClusterID:     model.ClusterID("prod"),
 				ClusterName:   "prod",
-				Revision:      "rev-secret",
 				Secrets: []model.SecretDeclaration{{
 					Name: "db", Namespace: "apps", Fields: []string{"password"},
 					Ref: model.SecretRef{Namespace: "apps", Name: "db", Field: "password"},
@@ -232,6 +231,7 @@ func TestSecretRedaction_LiteralNeverReachesProvider(t *testing.T) {
 					},
 				}},
 			}
+			desired.Revision = model.ConfigRevision(desired.ToHCluster())
 			desired.Resources[0].Service.Environment["DB_PASSWORD"] = value
 			plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
 			if plan.Err == nil {
@@ -326,7 +326,6 @@ func TestSecretFailClosed_PlanRejectsInvalidStates(t *testing.T) {
 				SchemaVersion: 2,
 				ClusterID:     model.ClusterID("prod"),
 				ClusterName:   "prod",
-				Revision:      "rev-secret",
 				Secrets: []model.SecretDeclaration{{
 					Name: "db", Namespace: "apps", Fields: []string{"password", "token"},
 					Ref:        model.SecretRef{Namespace: "apps", Name: "db", Field: "password"},
@@ -344,6 +343,7 @@ func TestSecretFailClosed_PlanRejectsInvalidStates(t *testing.T) {
 					},
 				}},
 			}
+			desired.Revision = model.ConfigRevision(desired.ToHCluster())
 			tc.mutate(desired)
 			plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
 			if plan.Err == nil {
@@ -441,7 +441,6 @@ func TestSecretFailClosed_ProviderPropertyContainers(t *testing.T) {
 	desired := &model.DesiredState{
 		SchemaVersion: 2,
 		ClusterName:   "prod",
-		Revision:      "rev1",
 		Resources: []model.DesiredResource{{
 			ID:       model.ResourceID{Cluster: "prod", Name: "app"},
 			Provider: "docker",
@@ -451,6 +450,7 @@ func TestSecretFailClosed_ProviderPropertyContainers(t *testing.T) {
 			Service: model.ServiceSpec{Image: "nginx"},
 		}},
 	}
+	desired.Revision = model.ConfigRevision(desired.ToHCluster())
 	plan := NewInfraPlanner().Plan(desired, &model.ClusterResourceState{ClusterName: "prod"}, nil)
 	if plan.Err != nil {
 		t.Fatalf("ordinary literal property should remain redacted, not rejected: %v", plan.Err)

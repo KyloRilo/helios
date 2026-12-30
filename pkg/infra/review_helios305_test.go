@@ -2,6 +2,7 @@ package infra
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -88,6 +89,65 @@ func TestReview_NonSensitiveNamedRefsNeverReachProvider(t *testing.T) {
 			}
 			if !strings.Contains(result.Results[0].Error, "PUBLIC") {
 				t.Fatalf("error must identify the rejected key: %q", result.Results[0].Error)
+			}
+		})
+	}
+}
+
+func TestReview_ProviderBoundCompositePropertiesNeverLeak(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	cases := []struct {
+		name  string
+		value func(string) any
+	}{
+		{name: "map of slices of maps", value: func(v string) any {
+			return map[string][]map[string]any{"items": {{"password": v}}}
+		}},
+		{name: "map of maps of string slices", value: func(v string) any {
+			return map[string]map[string][]string{"items": {"password": {v}}}
+		}},
+		{name: "slice of maps of slices", value: func(v string) any {
+			return []map[string][]any{{"password": {v}}}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := model.NewDesiredState(model.HCluster{
+				Name:     "prod",
+				Services: []model.HService{{Name: "api", Image: "nginx"}},
+			})
+			ds.Resources[0].Properties = map[string]any{"credentials": tc.value(sentinel)}
+			ds.Revision = model.ConfigRevision(ds.ToHCluster())
+			var captured *compute.Node
+			provider := &execProvider{
+				name:  "docker",
+				types: []compute.ResourceType{compute.ResContainer},
+				createFn: func(_ context.Context, n *compute.Node) (string, error) {
+					captured = n
+					return "id-app", nil
+				},
+			}
+			plan := NewInfraPlanner().Plan(ds, &model.ClusterResourceState{ClusterName: "prod"}, nil)
+			if plan.Err != nil {
+				t.Fatalf("ordinary literal property should remain redacted: %v", plan.Err)
+			}
+			planJSON := mustJSON(t, plan)
+			if strings.Contains(planJSON, sentinel) {
+				t.Fatalf("plan leaked raw composite property: %s", planJSON)
+			}
+			result := NewPlanExecutor(newExecRC(provider)).Execute(t.Context(), plan, &model.ClusterResourceState{ClusterName: "prod"})
+			if result.HasFailures() {
+				t.Fatalf("execution failed: %#v", result.Results)
+			}
+			if captured == nil {
+				t.Fatal("provider was not called")
+			}
+			providerJSON, err := json.Marshal(captured)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(providerJSON), sentinel) {
+				t.Fatalf("provider received raw composite property: %s", providerJSON)
 			}
 		})
 	}

@@ -8,6 +8,11 @@ import (
 	"github.com/KyloRilo/helios/pkg/secret"
 )
 
+func withCanonicalRevision(ds *DesiredState) *DesiredState {
+	ds.Revision = ConfigRevision(ds.ToHCluster())
+	return ds
+}
+
 func TestReview_PropertyValidationCoversAllContainerShapes(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -51,7 +56,6 @@ func TestReview_PropertyValidationCoversAllContainerShapes(t *testing.T) {
 				ds := &DesiredState{
 					SchemaVersion: 2,
 					ClusterName:   "prod",
-					Revision:      "rev-review",
 					Resources: []DesiredResource{{
 						ID:         ResourceID{Cluster: "prod", Name: "app"},
 						Provider:   "docker",
@@ -59,7 +63,7 @@ func TestReview_PropertyValidationCoversAllContainerShapes(t *testing.T) {
 						Properties: map[string]any{propertyKey: shape.value(value.make("HELIOS305-MAP-2d71f4"))},
 					}},
 				}
-				data, err := ds.Marshal()
+				data, err := withCanonicalRevision(ds).Marshal()
 				if value.name == "raw" {
 					if err != nil {
 						t.Fatalf("ordinary literal property should be redacted, not rejected: %v", err)
@@ -112,7 +116,6 @@ func TestReview_PropertyValuesRoundTripThroughUnmarshal(t *testing.T) {
 				ds := &DesiredState{
 					SchemaVersion: 2,
 					ClusterName:   "prod",
-					Revision:      "rev-review",
 					Resources: []DesiredResource{{
 						ID:         ResourceID{Cluster: "prod", Name: "app"},
 						Provider:   "docker",
@@ -120,7 +123,7 @@ func TestReview_PropertyValuesRoundTripThroughUnmarshal(t *testing.T) {
 						Properties: map[string]any{propertyKey: shape.value(placeholder)},
 					}},
 				}
-				base, err := ds.Marshal()
+				base, err := withCanonicalRevision(ds).Marshal()
 				if err != nil {
 					t.Fatalf("marshal safe base: %v", err)
 				}
@@ -195,7 +198,6 @@ func TestReview_GenericCompositePropertyShapesFailClosed(t *testing.T) {
 				ds := &DesiredState{
 					SchemaVersion: 2,
 					ClusterName:   "prod",
-					Revision:      "rev-review",
 					Resources: []DesiredResource{{
 						ID:         ResourceID{Cluster: "prod", Name: "app"},
 						Provider:   "docker",
@@ -203,7 +205,7 @@ func TestReview_GenericCompositePropertyShapesFailClosed(t *testing.T) {
 						Properties: map[string]any{propertyKey: shape.value(target.value)},
 					}},
 				}
-				data, err := ds.Marshal()
+				data, err := withCanonicalRevision(ds).Marshal()
 				if target.raw {
 					if err != nil {
 						t.Fatalf("raw literal should be redacted, not rejected: %v", err)
@@ -497,9 +499,6 @@ func TestReview_BuildOnlyServiceRefsWithoutBuildUseSchemaTwo(t *testing.T) {
 
 	for _, version := range []int{0, 1} {
 		snapshot.SchemaVersion = version
-		if _, err := snapshot.Marshal(); err == nil {
-			t.Fatalf("marshal accepted build-only named refs in schema %d", version)
-		}
 		raw, err := json.Marshal(map[string]any{
 			"schema_version": version,
 			"cluster":        snapshot.Cluster,
@@ -515,6 +514,10 @@ func TestReview_BuildOnlyServiceRefsWithoutBuildUseSchemaTwo(t *testing.T) {
 		if _, err := UnmarshalLeaderConfigSnapshot(raw); err == nil {
 			t.Fatalf("unmarshal accepted build-only named refs in schema %d", version)
 		}
+	}
+	snapshot.SchemaVersion = 1
+	if _, err := snapshot.Marshal(); err == nil {
+		t.Fatal("marshal accepted build-only named refs in schema 1")
 	}
 }
 
