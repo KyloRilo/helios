@@ -211,7 +211,9 @@ func redactReflectValue(key string, value reflect.Value) reflect.Value {
 		if value.Type().Elem().Kind() == reflect.Uint8 {
 			// Byte slices are opaque binary to JSON (base64). Replace them
 			// rather than allowing an encoded secret to bypass redaction.
-			return reflect.ValueOf(Marker)
+			out := reflect.New(value.Type()).Elem()
+			out.SetBytes([]byte(Marker))
+			return out
 		}
 		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
 		for i := 0; i < value.Len(); i++ {

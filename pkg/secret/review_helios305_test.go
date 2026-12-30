@@ -110,7 +110,7 @@ func TestReview_StructAndNonStringKeyRedaction(t *testing.T) {
 			}
 			assertNoSecret(t, string(data), testSentinel)
 			assertNoSecret(t, string(data), base64Of(testSentinel))
-			if !strings.Contains(string(data), Marker) {
+			if !strings.Contains(string(data), Marker) && !strings.Contains(string(data), base64Of(Marker)) {
 				t.Fatalf("expected redaction marker in %s", data)
 			}
 		})
@@ -130,7 +130,7 @@ func TestReview_StructAndByteRedactionPreserveOrdinaryValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{Marker, "local", "3", "one", "two", `"raw":"` + Marker + `"`} {
+	for _, want := range []string{Marker, "local", "3", "one", "two", `"raw":"` + base64Of(Marker) + `"`} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("missing %q in %s", want, data)
 		}
