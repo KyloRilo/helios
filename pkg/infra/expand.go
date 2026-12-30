@@ -64,8 +64,10 @@ func ExpandServices(state *model.DesiredState, registry *ExpanderRegistry) (*mod
 	if state == nil {
 		return nil, fmt.Errorf("desired state is nil")
 	}
+	secrets := cloneSecretDeclarationsForExpansion(state.Secrets)
 	if state.Expanded {
 		clone := *state
+		clone.Secrets = secrets
 		clone.Resources = make([]model.DesiredResource, len(state.Resources))
 		for i := range state.Resources {
 			clone.Resources[i] = state.Resources[i].Clone()
@@ -123,15 +125,69 @@ func ExpandServices(state *model.DesiredState, registry *ExpanderRegistry) (*mod
 	})
 
 	outputs := collectExpandedOutputs(cluster, state.ClusterName, serviceScopes, state.Outputs)
+	restoreExpandedSecretRefs(expandedResources, state.Resources)
 	return &model.DesiredState{
 		SchemaVersion: state.SchemaVersion,
 		ClusterID:     state.ClusterID,
 		ClusterName:   state.ClusterName,
 		Revision:      state.Revision,
 		Resources:     expandedResources,
+		Secrets:       secrets,
 		Outputs:       outputs,
 		Expanded:      true,
 	}, nil
+}
+
+func cloneSecretDeclarationsForExpansion(in []model.SecretDeclaration) []model.SecretDeclaration {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]model.SecretDeclaration, len(in))
+	for i, decl := range in {
+		out[i] = decl
+		out[i].Fields = append([]string(nil), decl.Fields...)
+		out[i].References = append([]model.SecretRef(nil), decl.References...)
+	}
+	return out
+}
+
+func cloneSecretRefMapForExpansion(in map[string]model.SecretRef) map[string]model.SecretRef {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]model.SecretRef, len(in))
+	for key, ref := range in {
+		out[key] = ref
+	}
+	return out
+}
+
+// restoreExpandedSecretRefs rebuilds service-level structured references on
+// expanded provider resources by canonical identity. Provider expanders only
+// carry legacy string maps, so the structured ref map must be restored from
+// the originating service rather than inferred from a rendered string.
+func restoreExpandedSecretRefs(expanded, sources []model.DesiredResource) {
+	byName := make(map[string]model.DesiredResource, len(sources))
+	byKey := make(map[string]model.DesiredResource, len(sources))
+	for _, source := range sources {
+		byName[source.ID.Name] = source
+		byKey[source.ID.Key()] = source
+	}
+	for i := range expanded {
+		source, ok := byKey[expanded[i].ID.Key()]
+		if !ok {
+			source, ok = byName[expanded[i].ID.Name]
+		}
+		if !ok {
+			continue
+		}
+		if len(source.Service.SecretEnvRefs) > 0 {
+			expanded[i].Service.SecretEnvRefs = cloneSecretRefMapForExpansion(source.Service.SecretEnvRefs)
+		}
+		if expanded[i].Service.Build != nil && source.Service.Build != nil && len(source.Service.Build.SecretArgRefs) > 0 {
+			expanded[i].Service.Build.SecretArgRefs = cloneSecretRefMapForExpansion(source.Service.Build.SecretArgRefs)
+		}
+	}
 }
 
 func collectExpandedOutputs(cluster *ClusterConstruct, clusterName string, serviceScopes map[string]bool, inherited map[string]model.PublicOutput) map[string]model.PublicOutput {

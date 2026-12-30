@@ -480,10 +480,8 @@ func (cs *CoreService) PersistLeaderConfigSnapshotForDesired(desired *model.Desi
 		return nil
 	}
 	cs.mutex().Lock()
-	cs.conf = &model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}
+	cluster := cloneClusterSecretMetadata(desired.ToHCluster(), desired)
+	cs.conf = &cluster
 	cs.desiredSnapshot = cloneDesiredState(desired)
 	cs.mutex().Unlock()
 
@@ -524,10 +522,7 @@ func (cs *CoreService) PersistLeaderConfigHandoff(desired *model.DesiredState, d
 		return nil
 	}
 
-	snapshot := model.NewLeaderConfigSnapshot(model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}, desired.Revision)
+	snapshot := model.NewLeaderConfigSnapshot(desired.ToHCluster(), desired.Revision)
 
 	if handoff, ok := desiredStore.(model.LeaderConfigHandoffStore); ok {
 		if err := handoff.SaveDesiredStateWithLeaderConfig(desired, snapshot); err != nil {
@@ -649,12 +644,33 @@ func (cs *CoreService) persistLeaderConfigHandoffSequential(desired *model.Desir
 
 func (cs *CoreService) setLeaderConfigForDesired(desired *model.DesiredState) {
 	cs.mutex().Lock()
-	cs.conf = &model.HCluster{
-		Name:     desired.ClusterName,
-		Services: desired.ToHServices(),
-	}
+	cluster := desired.ToHCluster()
+	cs.conf = &cluster
 	cs.desiredSnapshot = cloneDesiredState(desired)
 	cs.mutex().Unlock()
+}
+
+func cloneClusterSecretMetadata(cluster model.HCluster, desired *model.DesiredState) model.HCluster {
+	cluster.Secrets = append([]model.SecretDeclaration(nil), desired.Secrets...)
+	cluster.SecretRefs = make(map[string]model.ServiceSecretRefs)
+	for name, refs := range desired.SecretRefs {
+		cluster.SecretRefs[name] = model.ServiceSecretRefs{
+			Environment: cloneSecretRefMapCore(refs.Environment),
+			BuildArgs:   cloneSecretRefMapCore(refs.BuildArgs),
+		}
+	}
+	return cluster
+}
+
+func cloneSecretRefMapCore(in map[string]model.SecretRef) map[string]model.SecretRef {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]model.SecretRef, len(in))
+	for key, ref := range in {
+		out[key] = ref
+	}
+	return out
 }
 
 func isLeaderConfigNotFound(err error) bool {

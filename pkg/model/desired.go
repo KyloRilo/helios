@@ -20,14 +20,15 @@ type PublicOutput struct {
 }
 
 type DesiredState struct {
-	SchemaVersion int                     `json:"schema_version"`
-	ClusterID     string                  `json:"cluster_id"`
-	ClusterName   string                  `json:"cluster_name"`
-	Revision      string                  `json:"revision"`
-	Resources     []DesiredResource       `json:"resources"`
-	Secrets       []SecretDeclaration     `json:"secrets,omitempty"`
-	Outputs       map[string]PublicOutput `json:"outputs,omitempty"`
-	Expanded      bool                    `json:"expanded,omitempty"`
+	SchemaVersion int                          `json:"schema_version"`
+	ClusterID     string                       `json:"cluster_id"`
+	ClusterName   string                       `json:"cluster_name"`
+	Revision      string                       `json:"revision"`
+	Resources     []DesiredResource            `json:"resources"`
+	Secrets       []SecretDeclaration          `json:"secrets,omitempty"`
+	SecretRefs    map[string]ServiceSecretRefs `json:"secret_refs,omitempty"`
+	Outputs       map[string]PublicOutput      `json:"outputs,omitempty"`
+	Expanded      bool                         `json:"expanded,omitempty"`
 }
 
 type ResourceID struct {
@@ -158,6 +159,7 @@ func NewDesiredState(cluster HCluster) *DesiredState {
 		Revision:      ConfigRevision(cluster),
 		Resources:     make([]DesiredResource, len(cluster.Services)),
 		Secrets:       cloneSecretDeclarations(cluster.Secrets),
+		SecretRefs:    cloneServiceSecretRefsMap(cluster.SecretRefs),
 	}
 
 	for i, svc := range cluster.Services {
@@ -204,12 +206,16 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 	}
 
 	if svc.Build != nil {
+		buildRefs := svc.SecretBuildArgRefs
+		if len(buildRefs) == 0 {
+			buildRefs = svc.Build.SecretBuildArgRefs
+		}
 		r.Service.Build = &BuildSpec{
 			Context:       svc.Build.Context,
 			Dockerfile:    svc.Build.Dockerfile,
-			Args:          redactMapWithRefs(svc.Build.Args, svc.Build.SecretBuildArgRefs),
+			Args:          redactMapWithRefs(svc.Build.Args, buildRefs),
 			Target:        svc.Build.Target,
-			SecretArgRefs: cloneSecretRefMap(svc.Build.SecretBuildArgRefs),
+			SecretArgRefs: cloneSecretRefMap(buildRefs),
 		}
 	}
 
@@ -556,6 +562,9 @@ func (ds *DesiredState) ToHCluster() HCluster {
 	if len(refs) > 0 {
 		cluster.SecretRefs = refs
 	}
+	if len(ds.SecretRefs) > 0 {
+		cluster.SecretRefs = cloneServiceSecretRefsMap(ds.SecretRefs)
+	}
 	return cluster
 }
 
@@ -695,7 +704,7 @@ func (ds *DesiredState) validatePersistence() error {
 	if ds.SchemaVersion > desiredStateSchemaVersion {
 		return fmt.Errorf("unsupported desired state schema version %d (max supported: %d)", ds.SchemaVersion, desiredStateSchemaVersion)
 	}
-	named := len(ds.Secrets) > 0 || hasNamedDesiredResources(ds.Resources)
+	named := len(ds.Secrets) > 0 || len(ds.SecretRefs) > 0 || hasNamedDesiredResources(ds.Resources)
 	if named && ds.SchemaVersion < desiredStateSchemaVersion {
 		return fmt.Errorf("desired state schema version %d cannot carry named secret references", ds.SchemaVersion)
 	}
