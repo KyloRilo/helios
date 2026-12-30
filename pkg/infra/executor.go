@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -645,6 +646,12 @@ func cloneSecretMap(values map[string]string) map[string]string {
 
 func resolveSecretMap(ctx context.Context, resolver secret.Resolver, kind string, values map[string]string, redactor *secret.Redactor) error {
 	for key, value := range values {
+		// Named references are persistence-only until the execution-time
+		// resolver lands (#306). They must never be passed to a provider or
+		// mistaken for legacy vault references, regardless of key name.
+		if strings.HasPrefix(value, "secret.") || strings.HasPrefix(value, "secret[") {
+			return fmt.Errorf("resolving %s key %q: named secret references are not executable until #306", kind, key)
+		}
 		if secret.IsVaultReference(value) {
 			if resolver == nil {
 				return fmt.Errorf("resolving %s key %q: no secret resolver configured", kind, key)
