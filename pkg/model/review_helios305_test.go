@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -244,7 +245,10 @@ type reviewNestedPropertyStruct struct {
 }
 
 type reviewInnerAnonymous struct {
-	Value string
+	Value  string
+	Values map[string]string
+	List   []string
+	Ptr    *string
 }
 
 type reviewOuterAnonymous struct {
@@ -257,8 +261,55 @@ type reviewOuterUnexportedAnonymous struct {
 	Inner hiddenInnerAnonymous
 }
 
+type reviewOuterUnexportedAnonymousPointer struct {
+	*hiddenInnerAnonymous
+}
+
 type hiddenInnerAnonymous struct {
+	Value  string
+	Values map[string]string
+	List   []string
+	Ptr    *string
+}
+
+type reviewTaggedProperty struct {
+	Value string `json:"password"`
+}
+
+type reviewTaggedNonSensitive struct {
+	Value string `json:"region"`
+}
+
+type reviewTaggedIgnored struct {
+	Value string `json:"-"`
+}
+
+type reviewJSONMarshaler struct {
 	Value string
+}
+
+func (m reviewJSONMarshaler) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{"password": m.Value})
+}
+
+type reviewCyclicProperty struct {
+	Value string
+	Next  *reviewCyclicProperty
+}
+
+func reviewHiddenPropertyValue(value string) hiddenInnerAnonymous {
+	pointer := value
+	return hiddenInnerAnonymous{
+		Value:  value,
+		Values: map[string]string{"nested": value},
+		List:   []string{value},
+		Ptr:    &pointer,
+	}
+}
+
+func reviewHiddenPropertyPointer(value string) *hiddenInnerAnonymous {
+	property := reviewHiddenPropertyValue(value)
+	return &property
 }
 
 func TestReview_PropertyStructsAndNonStringMapsFailClosed(t *testing.T) {
@@ -283,6 +334,33 @@ func TestReview_PropertyStructsAndNonStringMapsFailClosed(t *testing.T) {
 		}},
 		{name: "any key map", value: func(v string) any {
 			return map[any]any{"password": v}
+		}},
+		{name: "nested int map", value: func(v string) any {
+			return map[string]map[int]string{"nested": {1: v}}
+		}},
+		{name: "slice of int map", value: func(v string) any {
+			return []map[int]string{{1: v}}
+		}},
+		{name: "array of int map", value: func(v string) any {
+			return [1]map[int]string{{1: v}}
+		}},
+		{name: "struct with int map", value: func(v string) any {
+			return struct{ Values map[int]string }{Values: map[int]string{1: v}}
+		}},
+		{name: "nested bool map", value: func(v string) any {
+			return map[string]map[bool]string{"nested": {true: v}}
+		}},
+		{name: "exported anonymous struct", value: func(v string) any {
+			return reviewOuterAnonymous{reviewInnerAnonymous: reviewInnerAnonymous{Value: v}}
+		}},
+		{name: "unexported anonymous struct", value: func(v string) any {
+			return reviewOuterUnexportedAnonymous{hiddenInnerAnonymous: hiddenInnerAnonymous{Value: v}}
+		}},
+		{name: "unexported anonymous pointer", value: func(v string) any {
+			return reviewOuterUnexportedAnonymousPointer{hiddenInnerAnonymous: &hiddenInnerAnonymous{Value: v}}
+		}},
+		{name: "json tag", value: func(v string) any {
+			return reviewTaggedProperty{Value: v}
 		}},
 	}
 	values := []struct {
@@ -352,22 +430,53 @@ func TestReview_NestedTypedNonStringMapsDoNotPanic(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ds := withCanonicalRevision(&DesiredState{
-				SchemaVersion: 2,
-				ClusterName:   "prod",
-				Resources: []DesiredResource{{
-					ID:         ResourceID{Cluster: "prod", Name: "app"},
-					Provider:   "docker",
-					Service:    ServiceSpec{Image: "nginx"},
-					Properties: map[string]any{"credentials": tc.value("HELIOS305-MAP-2d71f4")},
-				}},
-			})
+			state := func(value string) *DesiredState {
+				return withCanonicalRevision(&DesiredState{
+					SchemaVersion: 2,
+					ClusterName:   "prod",
+					Resources: []DesiredResource{{
+						ID:         ResourceID{Cluster: "prod", Name: "app"},
+						Provider:   "docker",
+						Service:    ServiceSpec{Image: "nginx"},
+						Properties: map[string]any{"credentials": tc.value(value)},
+					}},
+				})
+			}
+			ds := state("HELIOS305-MAP-2d71f4")
+			if err := ds.Validate(); err != nil {
+				t.Fatalf("validate nested typed map: %v", err)
+			}
 			data, err := ds.Marshal()
 			if err != nil {
 				t.Fatalf("marshal nested typed map: %v", err)
 			}
-			if strings.Contains(string(data), "HELIOS305-MAP-2d71f4") {
-				t.Fatalf("raw value survived nested typed map: %s", data)
+			if strings.Contains(string(data), "HELIOS305-MAP-2d71f4") ||
+				strings.Contains(string(data), base64Encode("HELIOS305-MAP-2d71f4")) {
+				t.Fatalf("raw/base64 value survived nested typed map: %s", data)
+			}
+			firstRevision := ResourceRevisionForDesired(ds.Resources[0])
+			secondRevision := ResourceRevisionForDesired(state("HELIOS305-OTHER-91ac27").Resources[0])
+			if firstRevision != secondRevision {
+				t.Fatalf("redacted nested typed map revisions differ: %s != %s", firstRevision, secondRevision)
+			}
+			redactedJSON, err := json.Marshal(ds.Resources[0].RedactedCopy())
+			if err != nil {
+				t.Fatalf("marshal redacted nested typed map: %v", err)
+			}
+			if strings.Contains(string(redactedJSON), "HELIOS305-MAP-2d71f4") ||
+				!strings.Contains(string(redactedJSON), secret.Marker) {
+				t.Fatalf("redacted nested typed map did not fail closed: %s", redactedJSON)
+			}
+			clone := ds.Resources[0].Clone()
+			if reflect.TypeOf(clone.Properties["credentials"]) != reflect.TypeOf(tc.value("")) {
+				t.Fatalf("clone changed nested typed map type to %T", clone.Properties["credentials"])
+			}
+			cloneJSON, err := json.Marshal(clone)
+			if err != nil {
+				t.Fatalf("marshal clone: %v", err)
+			}
+			if strings.Contains(string(cloneJSON), "HELIOS305-MAP-2d71f4") {
+				t.Fatalf("raw value survived clone: %s", cloneJSON)
 			}
 		})
 	}
@@ -380,26 +489,41 @@ func TestReview_UnexportedAnonymousStructExportedFields(t *testing.T) {
 		value any
 	}{
 		{name: "exported anonymous", value: reviewOuterAnonymous{
-			reviewInnerAnonymous: reviewInnerAnonymous{Value: sentinel},
-			Inner:                reviewInnerAnonymous{Value: sentinel},
+			reviewInnerAnonymous: reviewInnerAnonymous{
+				Value: sentinel, Values: map[string]string{"nested": sentinel},
+				List: []string{sentinel}, Ptr: new(string),
+			},
+			Inner: reviewInnerAnonymous{
+				Value: sentinel, Values: map[string]string{"nested": sentinel},
+				List: []string{sentinel}, Ptr: new(string),
+			},
 		}},
 		{name: "unexported anonymous", value: reviewOuterUnexportedAnonymous{
-			hiddenInnerAnonymous: hiddenInnerAnonymous{Value: sentinel},
-			Inner:                hiddenInnerAnonymous{Value: sentinel},
+			hiddenInnerAnonymous: reviewHiddenPropertyValue(sentinel),
+			Inner:                reviewHiddenPropertyValue(sentinel),
+		}},
+		{name: "unexported anonymous pointer", value: reviewOuterUnexportedAnonymousPointer{
+			hiddenInnerAnonymous: reviewHiddenPropertyPointer(sentinel),
 		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ds := withCanonicalRevision(&DesiredState{
-				SchemaVersion: 2,
-				ClusterName:   "prod",
-				Resources: []DesiredResource{{
-					ID:         ResourceID{Cluster: "prod", Name: "app"},
-					Provider:   "docker",
-					Service:    ServiceSpec{Image: "nginx"},
-					Properties: map[string]any{"credentials": tc.value},
-				}},
-			})
+			state := func(value any) *DesiredState {
+				return withCanonicalRevision(&DesiredState{
+					SchemaVersion: 2,
+					ClusterName:   "prod",
+					Resources: []DesiredResource{{
+						ID:         ResourceID{Cluster: "prod", Name: "app"},
+						Provider:   "docker",
+						Service:    ServiceSpec{Image: "nginx"},
+						Properties: map[string]any{"credentials": value},
+					}},
+				})
+			}
+			ds := state(tc.value)
+			if err := ds.Validate(); err != nil {
+				t.Fatalf("validate anonymous struct: %v", err)
+			}
 			data, err := ds.Marshal()
 			if err != nil {
 				t.Fatalf("marshal anonymous struct: %v", err)
@@ -407,24 +531,92 @@ func TestReview_UnexportedAnonymousStructExportedFields(t *testing.T) {
 			if strings.Contains(string(data), sentinel) {
 				t.Fatalf("raw anonymous struct field survived persistence: %s", data)
 			}
+			redactedJSON, err := json.Marshal(ds.Resources[0].RedactedCopy())
+			if err != nil {
+				t.Fatalf("marshal redacted anonymous struct: %v", err)
+			}
+			if strings.Contains(string(redactedJSON), sentinel) ||
+				!strings.Contains(string(redactedJSON), secret.Marker) {
+				t.Fatalf("redacted anonymous struct did not fail closed: %s", redactedJSON)
+			}
+			firstRevision := ResourceRevisionForDesired(ds.Resources[0])
+			other := reflect.New(reflect.TypeOf(tc.value)).Elem()
+			other.Set(reflect.ValueOf(tc.value))
+			setReviewStringFields(other, "HELIOS305-OTHER-91ac27")
+			secondRevision := ResourceRevisionForDesired(state(other.Interface()).Resources[0])
+			if firstRevision != secondRevision {
+				t.Fatalf("redacted anonymous struct revisions differ: %s != %s", firstRevision, secondRevision)
+			}
 			clone := cloneAny(tc.value)
 			switch original := tc.value.(type) {
 			case reviewOuterAnonymous:
 				cloned := clone.(reviewOuterAnonymous)
 				cloned.Value = "changed"
 				cloned.Inner.Value = "changed"
-				if original.Value != sentinel || original.Inner.Value != sentinel {
+				cloned.Values["nested"] = "changed"
+				cloned.Inner.List[0] = "changed"
+				*cloned.Ptr = "changed"
+				*cloned.Inner.Ptr = "changed"
+				if original.Value != sentinel || original.Inner.Value != sentinel ||
+					original.Values["nested"] != sentinel || original.Inner.List[0] != sentinel ||
+					*original.Ptr != "" || *original.Inner.Ptr != "" {
 					t.Fatal("anonymous struct clone shared exported fields with source")
 				}
 			case reviewOuterUnexportedAnonymous:
 				cloned := clone.(reviewOuterUnexportedAnonymous)
 				cloned.Value = "changed"
 				cloned.Inner.Value = "changed"
-				if original.Value != sentinel || original.Inner.Value != sentinel {
+				cloned.Values["nested"] = "changed"
+				cloned.Inner.List[0] = "changed"
+				*cloned.Ptr = "changed"
+				*cloned.Inner.Ptr = "changed"
+				if original.Value != sentinel || original.Inner.Value != sentinel ||
+					original.Values["nested"] != sentinel || original.Inner.List[0] != sentinel ||
+					*original.Ptr != sentinel || *original.Inner.Ptr != sentinel {
 					t.Fatal("unexported anonymous struct clone shared exported fields with source")
+				}
+			case reviewOuterUnexportedAnonymousPointer:
+				if original.hiddenInnerAnonymous == nil {
+					t.Fatal("test source pointer was not retained")
+				}
+				sourceValue := original.Value
+				cloned := clone.(reviewOuterUnexportedAnonymousPointer)
+				if cloned.hiddenInnerAnonymous == original.hiddenInnerAnonymous {
+					t.Fatal("unexported anonymous pointer clone shared pointer with source")
+				}
+				cloned.Value = "changed"
+				cloned.Values["nested"] = "changed"
+				*cloned.Ptr = "changed"
+				if original.Value != sourceValue || original.Values["nested"] != sentinel ||
+					*original.Ptr != sentinel {
+					t.Fatal("unexported anonymous pointer clone shared exported fields with source")
 				}
 			}
 		})
+	}
+}
+
+func setReviewStringFields(value reflect.Value, replacement string) {
+	if value.Kind() == reflect.Pointer {
+		if value.IsNil() {
+			return
+		}
+		setReviewStringFields(value.Elem(), replacement)
+		return
+	}
+	if value.Kind() != reflect.Struct {
+		return
+	}
+	for i := 0; i < value.NumField(); i++ {
+		field := value.Field(i)
+		switch field.Kind() {
+		case reflect.String:
+			if field.CanSet() {
+				field.SetString(replacement)
+			}
+		case reflect.Struct, reflect.Pointer:
+			setReviewStringFields(field, replacement)
+		}
 	}
 }
 
@@ -441,6 +633,13 @@ func TestReview_NonStringMapCloneIsolation(t *testing.T) {
 	anyClone["password"].([]string)[0] = "changed"
 	if anyMap["password"].([]string)[0] != sentinel {
 		t.Fatal("any-key map clone shared nested slice")
+	}
+
+	nested := map[string]map[int][]string{"nested": {1: {sentinel}}}
+	nestedClone := cloneAny(nested).(map[string]map[int][]string)
+	nestedClone["nested"][1][0] = "changed"
+	if nested["nested"][1][0] != sentinel {
+		t.Fatal("nested typed map clone shared backing storage")
 	}
 }
 
@@ -519,6 +718,126 @@ func TestReview_PropertyByteSliceBase64CannotPersist(t *testing.T) {
 	}
 	if strings.Contains(string(data), base64Encode(sentinel)) {
 		t.Fatalf("base64 byte property survived persistence: %s", data)
+	}
+}
+
+func reviewPropertyState(properties map[string]any) *DesiredState {
+	return withCanonicalRevision(&DesiredState{
+		SchemaVersion: 2,
+		ClusterName:   "prod",
+		Resources: []DesiredResource{{
+			ID:         ResourceID{Cluster: "prod", Name: "app"},
+			Provider:   "docker",
+			Service:    ServiceSpec{Image: "nginx"},
+			Properties: properties,
+		}},
+	})
+}
+
+func TestReview_PropertyJSONShapesFailClosed(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	t.Run("sensitive json tag", func(t *testing.T) {
+		data, err := reviewPropertyState(map[string]any{
+			"config": reviewTaggedProperty{Value: sentinel},
+		}).Marshal()
+		if err != nil {
+			t.Fatalf("marshal tagged property: %v", err)
+		}
+		if strings.Contains(string(data), sentinel) || !strings.Contains(string(data), secret.Marker) {
+			t.Fatalf("json-tag sensitive field did not fail closed: %s", data)
+		}
+	})
+	t.Run("ordinary json tag", func(t *testing.T) {
+		data, err := reviewPropertyState(map[string]any{
+			"config": reviewTaggedNonSensitive{Value: sentinel},
+		}).Marshal()
+		if err != nil {
+			t.Fatalf("marshal ordinary tagged property: %v", err)
+		}
+		if !strings.Contains(string(data), sentinel) {
+			t.Fatalf("ordinary json-tag field was over-redacted: %s", data)
+		}
+	})
+	t.Run("ignored json field", func(t *testing.T) {
+		data, err := reviewPropertyState(map[string]any{
+			"config": reviewTaggedIgnored{Value: sentinel},
+		}).Marshal()
+		if err != nil {
+			t.Fatalf("marshal ignored tagged property: %v", err)
+		}
+		if strings.Contains(string(data), sentinel) {
+			t.Fatalf("json-ignored field survived persistence: %s", data)
+		}
+	})
+	t.Run("custom json marshaler", func(t *testing.T) {
+		data, err := reviewPropertyState(map[string]any{
+			"config": reviewJSONMarshaler{Value: sentinel},
+		}).Marshal()
+		if err != nil {
+			t.Fatalf("marshal custom marshaler property: %v", err)
+		}
+		if strings.Contains(string(data), sentinel) || !strings.Contains(string(data), secret.Marker) {
+			t.Fatalf("custom marshaler did not use canonical JSON for redaction: %s", data)
+		}
+	})
+}
+
+func TestReview_PropertyUnsupportedAndCyclicValuesFailClosed(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	cyclic := &reviewCyclicProperty{Value: sentinel}
+	cyclic.Next = cyclic
+	cases := []struct {
+		name  string
+		value any
+	}{
+		{name: "unsupported map key", value: map[float64]string{1.5: sentinel}},
+		{name: "nil interface map key", value: map[any]any{nil: sentinel}},
+		{name: "function", value: func() {}},
+		{name: "channel", value: make(chan string)},
+		{name: "cyclic struct", value: cyclic},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ds := reviewPropertyState(map[string]any{"credentials": tc.value})
+			if err := ds.Validate(); err == nil {
+				t.Fatalf("validate accepted %s", tc.name)
+			}
+			if _, err := ds.Marshal(); err == nil {
+				t.Fatalf("marshal accepted %s", tc.name)
+			}
+			_ = ResourceRevisionForDesired(ds.Resources[0])
+			redacted := secret.RedactAnyMap(map[string]any{"credentials": tc.value})
+			data, err := json.Marshal(redacted)
+			if err != nil {
+				t.Fatalf("marshal redacted %s: %v", tc.name, err)
+			}
+			if strings.Contains(string(data), sentinel) {
+				t.Fatalf("redacted %s leaked raw value: %s", tc.name, data)
+			}
+		})
+	}
+}
+
+func TestReview_PropertyByteArrayAndRuneRedaction(t *testing.T) {
+	const sentinel = "HELIOS305-MAP-2d71f4"
+	var array [16]byte
+	copy(array[:], sentinel)
+	rawArray := string(array[:])
+	ds := reviewPropertyState(map[string]any{
+		"credentials": array,
+		"runes":       []rune(sentinel),
+	})
+	data, err := ds.Marshal()
+	if err != nil {
+		t.Fatalf("marshal byte array and runes: %v", err)
+	}
+	for _, secret := range []string{rawArray, base64Encode(rawArray), sentinel, base64Encode(sentinel)} {
+		if strings.Contains(string(data), secret) {
+			t.Fatalf("binary/rune property leaked raw or base64 value: %s", data)
+		}
+	}
+	if !strings.Contains(string(data), secret.Marker) {
+		t.Fatalf("byte array was not redacted: %s", data)
 	}
 }
 

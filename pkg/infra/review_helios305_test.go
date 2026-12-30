@@ -174,6 +174,32 @@ func TestReview_ProviderBoundStructAndNonStringPropertiesNeverLeak(t *testing.T)
 		{name: "byte slice", value: func(v string) any {
 			return []byte(v)
 		}},
+		{name: "nested int map", value: func(v string) any {
+			return map[string]map[int]string{"nested": {1: v}}
+		}},
+		{name: "slice of int map", value: func(v string) any {
+			return []map[int]string{{1: v}}
+		}},
+		{name: "array of int map", value: func(v string) any {
+			return [1]map[int]string{{1: v}}
+		}},
+		{name: "struct with int map", value: func(v string) any {
+			return struct{ Values map[int]string }{Values: map[int]string{1: v}}
+		}},
+		{name: "nested bool map", value: func(v string) any {
+			return map[string]map[bool]string{"nested": {true: v}}
+		}},
+		{name: "unexported anonymous struct", value: func(v string) any {
+			return modelOuterUnexportedAnonymous{
+				hiddenModelInnerAnonymous: hiddenModelInnerAnonymous{Value: v},
+				Inner:                     hiddenModelInnerAnonymous{Value: v},
+			}
+		}},
+		{name: "unexported anonymous pointer", value: func(v string) any {
+			return modelOuterUnexportedAnonymousPointer{
+				hiddenModelInnerAnonymous: &hiddenModelInnerAnonymous{Value: v},
+			}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,6 +242,19 @@ func TestReview_ProviderBoundStructAndNonStringPropertiesNeverLeak(t *testing.T)
 			}
 		})
 	}
+}
+
+type modelOuterUnexportedAnonymous struct {
+	hiddenModelInnerAnonymous
+	Inner hiddenModelInnerAnonymous
+}
+
+type modelOuterUnexportedAnonymousPointer struct {
+	*hiddenModelInnerAnonymous
+}
+
+type hiddenModelInnerAnonymous struct {
+	Value string
 }
 
 type modelPropertyStruct struct {

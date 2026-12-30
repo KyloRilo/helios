@@ -421,19 +421,32 @@ func cloneReflectValueDepth(value reflect.Value, depth int) reflect.Value {
 		return out
 	case reflect.Struct:
 		out := reflect.New(value.Type()).Elem()
-		out.Set(value)
-		cloneExportedFields(out, value, depth+1)
+		source := cloneSourceValue(value)
+		if source.CanInterface() {
+			out.Set(source)
+		}
+		cloneExportedFields(out, source, depth+1)
 		return out
 	case reflect.Pointer:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
 		}
 		out := reflect.New(value.Type().Elem())
-		out.Elem().Set(cloneReflectValueDepth(value.Elem(), depth+1))
+		out.Elem().Set(cloneReflectValueDepth(cloneSourceValue(value.Elem()), depth+1))
 		return out
 	default:
+		return cloneSourceValue(value)
+	}
+}
+
+func cloneSourceValue(value reflect.Value) reflect.Value {
+	if !value.IsValid() || value.CanInterface() {
 		return value
 	}
+	if value.CanAddr() {
+		return reflect.NewAt(value.Type(), unsafe.Pointer(value.UnsafeAddr())).Elem()
+	}
+	return value
 }
 
 const maxClonePropertyDepth = 100

@@ -22,6 +22,16 @@ func propertyNeedsCanonicalization(value reflect.Value, depth int) bool {
 	if depth > maxPropertyDepth {
 		return true
 	}
+	if value.CanInterface() {
+		if _, ok := value.Interface().(json.Marshaler); ok {
+			return true
+		}
+		if value.CanAddr() {
+			if _, ok := value.Addr().Interface().(json.Marshaler); ok {
+				return true
+			}
+		}
+	}
 	switch value.Kind() {
 	case reflect.Interface, reflect.Pointer:
 		if value.IsNil() {
@@ -53,11 +63,20 @@ func propertyNeedsCanonicalization(value reflect.Value, depth int) bool {
 			}
 		}
 	case reflect.Array:
+		if value.Type().Elem().Kind() == reflect.Uint8 {
+			return true
+		}
 		for i := 0; i < value.Len(); i++ {
 			if propertyNeedsCanonicalization(value.Index(i), depth+1) {
 				return true
 			}
 		}
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.String:
+		return false
+	default:
+		return true
 	}
 	return false
 }
@@ -77,11 +96,8 @@ func canonicalizeProperty(value reflect.Value, depth int) (any, error) {
 	if depth > maxPropertyDepth {
 		return nil, fmt.Errorf("property exceeds maximum nesting depth")
 	}
-	if value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
-		if value.IsNil() {
-			return nil, nil
-		}
-		return canonicalizeProperty(value.Elem(), depth+1)
+	if (value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer) && value.IsNil() {
+		return nil, nil
 	}
 	if value.CanInterface() {
 		if marshaler, ok := value.Interface().(json.Marshaler); ok {
@@ -92,6 +108,9 @@ func canonicalizeProperty(value reflect.Value, depth int) (any, error) {
 				return canonicalizeJSONMarshaler(marshaler)
 			}
 		}
+	}
+	if value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
+		return canonicalizeProperty(value.Elem(), depth+1)
 	}
 
 	switch value.Kind() {
@@ -122,6 +141,13 @@ func canonicalizeProperty(value reflect.Value, depth int) (any, error) {
 		}
 		return out, nil
 	case reflect.Array:
+		if value.Type().Elem().Kind() == reflect.Uint8 {
+			out := make([]byte, value.Len())
+			for i := 0; i < value.Len(); i++ {
+				out[i] = byte(value.Index(i).Uint())
+			}
+			return out, nil
+		}
 		out := make([]any, value.Len())
 		for i := 0; i < value.Len(); i++ {
 			item, err := canonicalizeProperty(value.Index(i), depth+1)
@@ -169,6 +195,9 @@ func canonicalizeJSONMarshaler(marshaler json.Marshaler) (any, error) {
 }
 
 func canonicalizeStruct(value reflect.Value, depth int) (map[string]any, error) {
+	if depth > maxPropertyDepth {
+		return nil, fmt.Errorf("property exceeds maximum nesting depth")
+	}
 	out := make(map[string]any)
 	typeInfo := value.Type()
 	for i := 0; i < value.NumField(); i++ {

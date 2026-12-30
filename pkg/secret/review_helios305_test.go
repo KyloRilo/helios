@@ -6,6 +6,78 @@ import (
 	"testing"
 )
 
+type reviewTagShape struct {
+	Value string `json:"password"`
+}
+
+type reviewOrdinaryTagShape struct {
+	Value string `json:"region"`
+}
+
+type reviewIgnoredShape struct {
+	Value string `json:"-"`
+}
+
+type reviewJSONShape struct {
+	Value string
+}
+
+func (r reviewJSONShape) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]any{"password": r.Value})
+}
+
+type reviewCycleShape struct {
+	Value string
+	Next  *reviewCycleShape
+}
+
+func TestReview_CanonicalizePropertyShapes(t *testing.T) {
+	cyclic := &reviewCycleShape{Value: testSentinel}
+	cyclic.Next = cyclic
+	cases := []struct {
+		name      string
+		value     any
+		want      any
+		wantError bool
+	}{
+		{name: "json tag", value: reviewTagShape{Value: testSentinel}, want: map[string]any{"password": testSentinel}},
+		{name: "ordinary json tag", value: reviewOrdinaryTagShape{Value: testSentinel}, want: map[string]any{"region": testSentinel}},
+		{name: "ignored json field", value: reviewIgnoredShape{Value: testSentinel}, want: map[string]any{}},
+		{name: "custom json marshaler", value: reviewJSONShape{Value: testSentinel}, want: map[string]any{"password": testSentinel}},
+		{name: "byte array", value: [4]byte{1, 2, 3, 4}, want: []byte{1, 2, 3, 4}},
+		{name: "nil map key", value: map[any]any{nil: testSentinel}, wantError: true},
+		{name: "unsupported map key", value: map[float64]string{1.5: testSentinel}, wantError: true},
+		{name: "func", value: func() {}, wantError: true},
+		{name: "channel", value: make(chan string), wantError: true},
+		{name: "cyclic struct", value: cyclic, wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CanonicalizeProperty(tc.value)
+			if tc.wantError {
+				if err == nil {
+					t.Fatalf("CanonicalizeProperty(%s) succeeded: %#v", tc.name, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CanonicalizeProperty(%s): %v", tc.name, err)
+			}
+			gotJSON, err := json.Marshal(got)
+			if err != nil {
+				t.Fatalf("marshal canonical %s: %v", tc.name, err)
+			}
+			wantJSON, err := json.Marshal(tc.want)
+			if err != nil {
+				t.Fatalf("marshal expected %s: %v", tc.name, err)
+			}
+			if string(gotJSON) != string(wantJSON) {
+				t.Fatalf("CanonicalizeProperty(%s) = %s, want %s", tc.name, gotJSON, wantJSON)
+			}
+		})
+	}
+}
+
 func TestReview_GenericCompositeRedaction(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -69,6 +141,15 @@ type reviewSecretStruct struct {
 type reviewNestedSecretStruct struct {
 	Credential reviewSecretStruct
 	Ptr        *reviewSecretStruct
+}
+
+type reviewHiddenInner struct {
+	Value string
+}
+
+type reviewOuterHidden struct {
+	reviewHiddenInner
+	Inner reviewHiddenInner
 }
 
 func TestReview_StructAndNonStringKeyRedaction(t *testing.T) {
