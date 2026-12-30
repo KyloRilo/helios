@@ -622,6 +622,17 @@ func ResolveNodeSecrets(ctx context.Context, resolver secret.Resolver, node *com
 		nodeContext.Args = cloneSecretMap(node.Context.Args)
 		node.Context = &nodeContext
 	}
+	// Scan both maps before resolving either. A legacy reference in one
+	// map must never trigger a resolver call before a named ref in the
+	// other map is rejected.
+	if err := rejectNamedSecretMap("environment", node.Env); err != nil {
+		return err
+	}
+	if node.Context != nil {
+		if err := rejectNamedSecretMap("build arg", node.Context.Args); err != nil {
+			return err
+		}
+	}
 	if err := resolveSecretMap(ctx, resolver, "environment", node.Env, redactor); err != nil {
 		return err
 	}
@@ -644,9 +655,7 @@ func cloneSecretMap(values map[string]string) map[string]string {
 	return out
 }
 
-func resolveSecretMap(ctx context.Context, resolver secret.Resolver, kind string, values map[string]string, redactor *secret.Redactor) error {
-	// Reject named refs in a dedicated first pass. Map iteration order must
-	// never let a legacy resolver call happen before a named ref is found.
+func rejectNamedSecretMap(kind string, values map[string]string) error {
 	for key, value := range values {
 		// Named references are persistence-only until the execution-time
 		// resolver lands (#306). They must never be passed to a provider or
@@ -655,6 +664,10 @@ func resolveSecretMap(ctx context.Context, resolver secret.Resolver, kind string
 			return fmt.Errorf("resolving %s key %q: named secret references are not executable until #306", kind, key)
 		}
 	}
+	return nil
+}
+
+func resolveSecretMap(ctx context.Context, resolver secret.Resolver, kind string, values map[string]string, redactor *secret.Redactor) error {
 	for key, value := range values {
 		if secret.IsVaultReference(value) {
 			if resolver == nil {
