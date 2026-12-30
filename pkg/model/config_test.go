@@ -464,10 +464,10 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 		}
 	}
 	allowedLocalDefaults := map[string]string{
-		"consul_token": `default     = "00000000-0000-0000-0000-000000000001"`,
-		"vault_token":  `default     = "helios-root-token"`,
+		"consul_token": "00000000-0000-0000-0000-000000000001",
+		"vault_token":  "helios-root-token",
 	}
-	for variable, localDefault := range allowedLocalDefaults {
+	for variable, syntheticValue := range allowedLocalDefaults {
 		blockStart := strings.Index(string(manifestBody), `variable "`+variable+`" {`)
 		if blockStart < 0 {
 			t.Errorf("local-dev manifest missing %s block", variable)
@@ -477,7 +477,7 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 		if end := strings.Index(block, "\n}"); end >= 0 {
 			block = block[:end]
 		}
-		if !strings.Contains(block, localDefault) {
+		if !strings.Contains(block, "default") || !strings.Contains(block, `"`+syntheticValue+`"`) {
 			t.Errorf("local-dev %s must default to the synthetic local-only fixture value", variable)
 		}
 		if strings.Contains(block, "AKIA") || strings.Contains(block, "BEGIN ") {

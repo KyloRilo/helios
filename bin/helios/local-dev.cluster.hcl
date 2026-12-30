@@ -10,12 +10,16 @@ variable "worker_count" {
   default = 2
 }
 
+# Local-only synthetic defaults keep the bootstrap leader's no-overrides
+# read working; production manifests must still require tokens explicitly.
 variable "consul_token" {
   description = "Consul ACL token for local development"
+  default     = "00000000-0000-0000-0000-000000000001"
 }
 
 variable "vault_token" {
   description = "Vault token for local development"
+  default     = "helios-root-token"
 }
 
 locals {
