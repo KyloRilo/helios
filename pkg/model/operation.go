@@ -125,6 +125,44 @@ type RecoveryRecord struct {
 	RecoveredOperations  []RecoveryOperationRecord `json:"recovered_operations,omitempty"`
 	Errors               []string                  `json:"errors,omitempty"`
 	Timestamp            time.Time                 `json:"timestamp"`
+
+	redactor *secret.Redactor
+}
+
+// SetRedactor installs the execution-scoped redactor used by defensive
+// recovery-record serialization.
+func (r *RecoveryRecord) SetRedactor(redactor *secret.Redactor) {
+	r.redactor = redactor
+}
+
+// MarshalJSON redacts recovery errors and reasons without mutating the
+// in-memory record.
+func (r RecoveryRecord) MarshalJSON() ([]byte, error) {
+	type alias RecoveryRecord
+	out := alias(r)
+	redactor := r.redactor
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	out.Errors = make([]string, len(r.Errors))
+	for i, value := range r.Errors {
+		out.Errors[i] = redactor.Redact(value)
+	}
+	out.RecoveredOperations = make([]RecoveryOperationRecord, len(r.RecoveredOperations))
+	for i, record := range r.RecoveredOperations {
+		out.RecoveredOperations[i] = record
+		out.RecoveredOperations[i].Reason = redactor.Redact(record.Reason)
+		out.RecoveredOperations[i].Error = redactor.Redact(record.Error)
+	}
+	return json.Marshal(out)
+}
+
+// Clone returns a deep copy including the configured redactor.
+func (r RecoveryRecord) Clone() RecoveryRecord {
+	clone := r
+	clone.Errors = append([]string(nil), r.Errors...)
+	clone.RecoveredOperations = append([]RecoveryOperationRecord(nil), r.RecoveredOperations...)
+	return clone
 }
 
 // OperationRecovery is the per-operation marker left by leadership recovery.
@@ -137,6 +175,28 @@ type OperationRecovery struct {
 	Reason               string    `json:"reason,omitempty"`
 	Error                string    `json:"error,omitempty"`
 	RecoveredAt          time.Time `json:"recovered_at"`
+
+	redactor *secret.Redactor
+}
+
+// SetRedactor installs the execution-scoped redactor used by defensive
+// operation-recovery serialization.
+func (r *OperationRecovery) SetRedactor(redactor *secret.Redactor) {
+	r.redactor = redactor
+}
+
+// MarshalJSON redacts recovery reason and error fields without mutating the
+// in-memory marker.
+func (r OperationRecovery) MarshalJSON() ([]byte, error) {
+	type alias OperationRecovery
+	out := alias(r)
+	redactor := r.redactor
+	if redactor == nil {
+		redactor = secret.NewRedactor()
+	}
+	out.Reason = redactor.Redact(r.Reason)
+	out.Error = redactor.Redact(r.Error)
+	return json.Marshal(out)
 }
 
 // Operation represents a durable, identifiable mutating request against a cluster.
@@ -294,6 +354,11 @@ func (op Operation) MarshalJSON() ([]byte, error) {
 		redactor = secret.NewRedactor()
 	}
 	out.Error = redactor.Redact(op.Error)
+	if op.Recovery != nil {
+		recovery := *op.Recovery
+		recovery.SetRedactor(redactor)
+		out.Recovery = &recovery
+	}
 	return json.Marshal(out)
 }
 
@@ -429,6 +494,7 @@ func (t Task) MarshalJSON() ([]byte, error) {
 		redactor = secret.NewRedactor()
 	}
 	out.Error = redactor.Redact(t.Error)
+	out.ProviderID = redactor.Redact(t.ProviderID)
 	return json.Marshal(out)
 }
 

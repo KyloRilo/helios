@@ -1,7 +1,10 @@
 package model
 
 import (
+	"encoding/base64"
 	"encoding/json"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -494,6 +497,82 @@ func TestSecretRedaction_OperationSerialization(t *testing.T) {
 		t.Fatalf("marshal direct: %v", err)
 	}
 	assertModelNoSecret(t, string(directData), sentinel)
+}
+
+func TestSecretRedaction_OperationRecoveryAndTaskProviderIDMarshal(t *testing.T) {
+	const sentinel = "HELIOS305-ENV-7f3a91"
+	redactor := secret.NewRedactor(sentinel)
+	op := NewOperation("prod", OpTypeApply, "sha256:named-ref-revision")
+	op.SetRedactor(redactor)
+	op.Recovery = &OperationRecovery{
+		ClusterName: "prod",
+		Action:      "resume",
+		Reason:      "recovery reason " + sentinel,
+		Error:       "recovery error " + sentinel,
+	}
+	task := NewTask(op.ID, "api", "create")
+	task.SetRedactor(redactor)
+	task.ProviderID = "provider-" + sentinel
+	task.Error = "task error " + sentinel
+	op.AddTasks(task)
+
+	data, err := json.Marshal(op)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	assertNoModelSecretForms(t, string(data), sentinel)
+	if !strings.Contains(string(data), secret.Marker) {
+		t.Fatalf("expected redacted marker in %s", data)
+	}
+	if op.Recovery.Error != "recovery error "+sentinel {
+		t.Fatal("marshal mutated recovery error in memory")
+	}
+	if op.Tasks[0].ProviderID != "provider-"+sentinel {
+		t.Fatal("marshal mutated task provider ID in memory")
+	}
+
+	record := RecoveryRecord{
+		ClusterName: "prod",
+		Errors:      []string{"recovery failed password=" + sentinel},
+		RecoveredOperations: []RecoveryOperationRecord{{
+			OperationID: op.ID,
+			Action:      "resume",
+			Reason:      "reason " + sentinel,
+			Error:       "password=" + sentinel,
+		}},
+	}
+	record.SetRedactor(redactor)
+	recordData, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshal recovery record: %v", err)
+	}
+	assertNoModelSecretForms(t, string(recordData), sentinel)
+	if !strings.Contains(string(recordData), secret.Marker) {
+		t.Fatalf("expected recovery record marker in %s", recordData)
+	}
+}
+
+func assertNoModelSecretForms(t *testing.T, text string, secrets ...string) {
+	t.Helper()
+	forms := map[string]bool{}
+	for _, value := range secrets {
+		if value == "" {
+			continue
+		}
+		forms[value] = true
+		forms[base64.StdEncoding.EncodeToString([]byte(value))] = true
+		forms[base64.RawURLEncoding.EncodeToString([]byte(value))] = true
+		forms[url.QueryEscape(value)] = true
+		forms[url.PathEscape(value)] = true
+		encoded, _ := json.Marshal(value)
+		forms[string(encoded)] = true
+		forms[strings.Trim(string(encoded), `"`)] = true
+	}
+	for form := range forms {
+		if form != "" && strings.Contains(text, form) {
+			t.Fatalf("secret leaked in form %q", form)
+		}
+	}
 }
 
 func TestOperation_EmptyTasks(t *testing.T) {

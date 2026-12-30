@@ -2,10 +2,12 @@ package infra
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,80 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
+
+func assertExecNoSecretForms(t *testing.T, text string, secrets ...string) {
+	t.Helper()
+	forms := map[string]bool{}
+	for _, value := range secrets {
+		if value == "" {
+			continue
+		}
+		forms[value] = true
+		forms[base64.StdEncoding.EncodeToString([]byte(value))] = true
+		forms[base64.RawURLEncoding.EncodeToString([]byte(value))] = true
+		forms[url.QueryEscape(value)] = true
+		forms[url.PathEscape(value)] = true
+		encoded, _ := json.Marshal(value)
+		forms[string(encoded)] = true
+		forms[strings.Trim(string(encoded), `"`)] = true
+	}
+	for form := range forms {
+		if form != "" && strings.Contains(text, form) {
+			t.Fatalf("secret leaked in form %q", form)
+		}
+	}
+}
+
+func TestSecretRedaction_RecoveryRecordAndOperationPayloads(t *testing.T) {
+	const sentinel = "HELIOS305-BUILD-9c4e28"
+	redactor := secret.NewRedactor(sentinel)
+
+	op := model.NewOperation("prod", model.OpTypeApply, "sha256:named-ref-revision")
+	op.SetRedactor(redactor)
+	op.Recovery = &model.OperationRecovery{
+		ClusterName: "prod",
+		Action:      "resume",
+		Reason:      "reason " + sentinel,
+		Error:       "error " + sentinel,
+	}
+	task := model.NewTask(op.ID, "api", "create")
+	task.SetRedactor(redactor)
+	task.ProviderID = "provider-" + sentinel
+	task.Error = "task error " + sentinel
+	op.AddTasks(task)
+
+	data, err := json.Marshal(op)
+	if err != nil {
+		t.Fatalf("marshal operation: %v", err)
+	}
+	assertExecNoSecretForms(t, string(data), sentinel)
+	if !strings.Contains(string(data), secret.Marker) {
+		t.Fatalf("expected marker in %s", data)
+	}
+	if strings.Contains(string(data), "secret_env_refs") || strings.Contains(string(data), "secret_arg_refs") {
+		t.Fatalf("operation gained a secret payload: %s", data)
+	}
+
+	record := model.RecoveryRecord{
+		ClusterName: "prod",
+		Errors:      []string{"recovery failed " + sentinel},
+		RecoveredOperations: []model.RecoveryOperationRecord{{
+			OperationID: op.ID,
+			Action:      "resume",
+			Reason:      "reason " + sentinel,
+			Error:       "error " + sentinel,
+		}},
+	}
+	record.SetRedactor(redactor)
+	recordData, err := json.Marshal(record)
+	if err != nil {
+		t.Fatalf("marshal recovery record: %v", err)
+	}
+	assertExecNoSecretForms(t, string(recordData), sentinel)
+	if !strings.Contains(string(recordData), secret.Marker) {
+		t.Fatalf("expected recovery marker in %s", recordData)
+	}
+}
 
 func TestSecretRedaction_OperationHistory(t *testing.T) {
 	t.Run("ExecuteWithOperation success and failure", func(t *testing.T) {

@@ -2,14 +2,18 @@ package consul
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/secret"
 	"github.com/hashicorp/consul/api"
 )
 
@@ -882,6 +886,154 @@ func TestLegacyNodeSaveStateJSON(t *testing.T) {
 	}
 	if decoded.ClusterID != "id" || decoded.Revision != "rev" {
 		t.Fatalf("decoded = %#v", decoded)
+	}
+}
+
+func assertConsulNoSecretForms(t *testing.T, text string, secrets ...string) {
+	t.Helper()
+	forms := map[string]bool{}
+	for _, value := range secrets {
+		if value == "" {
+			continue
+		}
+		forms[value] = true
+		forms[base64.StdEncoding.EncodeToString([]byte(value))] = true
+		forms[base64.RawURLEncoding.EncodeToString([]byte(value))] = true
+		forms[url.QueryEscape(value)] = true
+		forms[url.PathEscape(value)] = true
+		encoded, _ := json.Marshal(value)
+		forms[string(encoded)] = true
+		forms[strings.Trim(string(encoded), `"`)] = true
+	}
+	for form := range forms {
+		if form != "" && strings.Contains(text, form) {
+			t.Fatalf("secret leaked in form %q", form)
+		}
+	}
+}
+
+func helios305ConsulCluster(t *testing.T, sentinel string) (*model.DesiredState, *model.LeaderConfigSnapshot, *model.ClusterResourceState) {
+	t.Helper()
+	cluster, err := model.ParseClusterConfig(`
+variable "credentials" {
+  sensitive = true
+  default   = "` + sentinel + `"
+}
+cluster "prod" {
+  secret "db" {
+    namespace = "apps"
+    value     = var.credentials
+  }
+  service "api" {
+    build {
+      context    = "."
+      dockerfile = "Dockerfile"
+      args       = { BUILD_TOKEN = secret.db.value }
+    }
+    environment = { DB_PASSWORD = secret.db.value }
+  }
+}`)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	desired := model.NewDesiredState(*cluster)
+	snapshot := model.NewLeaderConfigSnapshot(desired.ToHCluster(), desired.Revision)
+	redactor := secret.NewRedactor(sentinel)
+	resources := &model.ClusterResourceState{
+		ClusterID:   desired.ClusterID,
+		ClusterName: "prod",
+		Resources: []model.ResourceState{{
+			ID:         model.ResourceID{Cluster: "prod", Name: "api"},
+			Provider:   "docker",
+			Status:     model.ResStatusActive,
+			DesiredRev: model.ResourceRevisionForDesired(desired.Resources[0]),
+			ProviderID: redactor.Redact("provider-" + sentinel),
+			Outputs:    map[string]string{"password": sentinel},
+		}},
+	}
+	resources.Resources[0].SetSecretRedactor(redactor)
+	return desired, snapshot, resources
+}
+
+func TestSecretRedaction_ConsulDesiredLeaderAndResourceSaves(t *testing.T) {
+	const sentinel = "HELIOS305-ENV-7f3a91"
+	desired, snapshot, resources := helios305ConsulCluster(t, sentinel)
+	store := &ConsulStateStore{store: testStateStore(newFakeKV())}
+
+	if err := store.SaveDesiredStateWithLeaderConfig(desired, snapshot); err != nil {
+		t.Fatalf("save desired/config: %v", err)
+	}
+	if err := store.SaveResourceState(resources); err != nil {
+		t.Fatalf("save resource state: %v", err)
+	}
+	if err := store.SaveSingleResourceState("prod", &resources.Resources[0]); err != nil {
+		t.Fatalf("save single resource: %v", err)
+	}
+
+	loadedDesired, err := store.LoadDesiredState("prod")
+	if err != nil {
+		t.Fatalf("load desired: %v", err)
+	}
+	if loadedDesired.Revision != desired.Revision {
+		t.Fatalf("loaded revision = %q, want %q", loadedDesired.Revision, desired.Revision)
+	}
+	if loadedDesired.Resources[0].Service.SecretEnvRefs["DB_PASSWORD"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatal("loaded desired lost env ref")
+	}
+	if loadedDesired.Resources[0].Service.Build.SecretArgRefs["BUILD_TOKEN"].CanonicalIdentity() != "apps/db/default/value" {
+		t.Fatal("loaded desired lost build ref")
+	}
+
+	loadedConfig, err := store.LoadLeaderConfigSnapshot("prod")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if len(loadedConfig.Secrets) != 1 || loadedConfig.SecretRefs["api"].Environment["DB_PASSWORD"].Name != "db" {
+		t.Fatalf("loaded config lost secret metadata: %#v %#v", loadedConfig.Secrets, loadedConfig.SecretRefs)
+	}
+
+	loadedResources, err := store.LoadResourceState("prod")
+	if err != nil {
+		t.Fatalf("load resource state: %v", err)
+	}
+	if loadedResources.Resources[0].DesiredRev != model.ResourceRevisionForDesired(desired.Resources[0]) {
+		t.Fatalf("resource revision = %q, want %q", loadedResources.Resources[0].DesiredRev, model.ResourceRevisionForDesired(desired.Resources[0]))
+	}
+
+	for name, pair := range store.store.kv.(*fakeKV).data {
+		if !strings.HasPrefix(name, kvPrefix+"/prod/") {
+			continue
+		}
+		assertConsulNoSecretForms(t, string(pair.Value), sentinel)
+		if strings.Contains(string(pair.Value), "secret.db.value") == false && strings.Contains(name, "desired") {
+			t.Fatalf("desired/config key %s lost reference", name)
+		}
+	}
+}
+
+func TestSecretRedaction_ConsulRejectsInvalidNamedReferenceState(t *testing.T) {
+	const sentinel = "HELIOS305-ENV-7f3a91"
+	desired, snapshot, _ := helios305ConsulCluster(t, sentinel)
+	store := &ConsulStateStore{store: testStateStore(newFakeKV())}
+
+	desired.Resources[0].Service.Environment["DB_PASSWORD"] = sentinel
+	if err := store.SaveDesiredState(desired); err == nil {
+		t.Fatal("SaveDesiredState accepted literal env")
+	} else {
+		assertConsulNoSecretForms(t, err.Error(), sentinel)
+	}
+	if len(store.store.kv.(*fakeKV).data) != 0 {
+		t.Fatal("invalid desired state reached Consul")
+	}
+
+	snapshot.Cluster.Services[0].Environment["DB_PASSWORD"] = sentinel
+	if err := store.SaveLeaderConfigSnapshot(snapshot); err == nil {
+		t.Fatal("SaveLeaderConfigSnapshot accepted literal env")
+	} else {
+		assertConsulNoSecretForms(t, err.Error(), sentinel)
+	}
+	if len(store.store.kv.(*fakeKV).data) != 0 {
+		t.Fatal("invalid leader config reached Consul")
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/KyloRilo/helios/pkg/model"
+	"github.com/KyloRilo/helios/pkg/secret"
 	hraft "github.com/hashicorp/raft"
 )
 
@@ -1188,6 +1189,84 @@ func TestFSM_CommandAdmission_SnapshotRestoreRoundTrip(t *testing.T) {
 	if !result.Existing || result.OperationID != op.ID {
 		t.Errorf("idempotency after restore: %#v", result)
 	}
+}
+
+func TestFSM_NamedReferenceRecoveryMetadataSurvivesSnapshot(t *testing.T) {
+	const sentinel = "HELIOS305-BUILD-9c4e28"
+	redactor := secret.NewRedactor(sentinel)
+	fsm := NewOperationFSM()
+	op := model.NewOperation("prod", model.OpTypeApply, "sha256:named-ref-revision")
+	op.SetRedactor(redactor)
+	op.SetError("password=" + sentinel)
+	task := model.NewTask(op.ID, "api", "create")
+	task.SetRedactor(redactor)
+	task.ProviderID = redactor.Redact("provider-" + sentinel)
+	task.Error = redactor.Redact("token=" + sentinel)
+	op.AddTasks(task)
+	mustApply(t, fsm, makeCmd(t, CmdCreateOperation, CreateOperationPayload{Operation: *op}))
+	mustApply(t, fsm, makeCmd(t, CmdUpdateOperation, UpdateOperationPayload{
+		OperationID: op.ID,
+		Status:      model.OpAccepted,
+	}))
+
+	record := model.RecoveryRecord{
+		ClusterName: "prod",
+		Errors:      []string{redactor.Redact("recovery failed " + sentinel)},
+		RecoveredOperations: []model.RecoveryOperationRecord{{
+			OperationID: op.ID,
+			Action:      "resume",
+			Reason:      redactor.Redact("reason " + sentinel),
+			Error:       redactor.Redact("error " + sentinel),
+		}},
+	}
+	record.SetRedactor(redactor)
+	mustApply(t, fsm, makeCmd(t, CmdRecordRecovery, RecordRecoveryPayload{Record: record}))
+	mustApply(t, fsm, makeCmd(t, CmdRecoverOperation, RecoverOperationStatusPayload{
+		OperationID: op.ID,
+		Status:      model.OpRunning,
+		Error:       redactor.Redact("recovery error " + sentinel),
+		Action:      "resume",
+		Reason:      redactor.Redact("reason " + sentinel),
+	}))
+
+	snap, err := fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := snap.Persist(&mockSink{buf: &buf}); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	assertRaftNoSecretForms(t, buf.String(), sentinel)
+
+	restored := NewOperationFSM()
+	if err := restored.Restore(io.NopCloser(bytes.NewReader(buf.Bytes()))); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	got := restored.GetOperation(op.ID)
+	if got == nil {
+		t.Fatal("operation missing after restore")
+	}
+	if got.Revision != "sha256:named-ref-revision" {
+		t.Fatalf("revision linkage = %q", got.Revision)
+	}
+	if got.Recovery == nil || got.Recovery.Action != "resume" {
+		t.Fatalf("recovery metadata = %#v", got.Recovery)
+	}
+	gotJSON, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal restored operation: %v", err)
+	}
+	assertRaftNoSecretForms(t, string(gotJSON), sentinel)
+	history := restored.RecoveryHistory("prod")
+	if len(history) != 1 {
+		t.Fatalf("recovery history = %d", len(history))
+	}
+	historyJSON, err := json.Marshal(history)
+	if err != nil {
+		t.Fatalf("marshal recovery history: %v", err)
+	}
+	assertRaftNoSecretForms(t, string(historyJSON), sentinel)
 }
 
 // mockSink implements raft.SnapshotSink for testing.

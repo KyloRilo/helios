@@ -719,7 +719,7 @@ func ValidateDesiredResourceSecretSinks(resource DesiredResource) error {
 			return err
 		}
 	}
-	return validateSecretProperties(resource.Properties)
+	return validateSecretProperties(resource.Properties, false)
 }
 
 func (ds *DesiredState) validatePersistence() error {
@@ -735,7 +735,7 @@ func (ds *DesiredState) validatePersistence() error {
 		return err
 	}
 	for _, resource := range ds.Resources {
-		if err := validateSecretProperties(resource.Properties); err != nil {
+		if err := validateSecretProperties(resource.Properties, legacy); err != nil {
 			return fmt.Errorf("resource %s: %w", resource.ID.Key(), err)
 		}
 	}

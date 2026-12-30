@@ -439,8 +439,9 @@ func TestSecretFailClosed_NamedRefsNotPassedToLegacyResolver(t *testing.T) {
 
 func TestSecretFailClosed_ProviderPropertyContainers(t *testing.T) {
 	desired := &model.DesiredState{
-		ClusterName: "prod",
-		Revision:    "rev1",
+		SchemaVersion: 2,
+		ClusterName:   "prod",
+		Revision:      "rev1",
 		Resources: []model.DesiredResource{{
 			ID:       model.ResourceID{Cluster: "prod", Name: "app"},
 			Provider: "docker",

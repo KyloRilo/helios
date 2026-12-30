@@ -320,9 +320,14 @@ func validateSecretSink(kind string, values map[string]string, refs map[string]S
 }
 
 // validateSecretProperties rejects reference-shaped or marker strings in
-// provider property containers. Properties are not named-ref capable; ordinary
-// literals are still defensively redacted by the existing redaction layer.
-func validateSecretProperties(values map[string]any) error {
+// provider property containers for schema-2 envelopes. Properties are not
+// named-ref capable; ordinary literals are still defensively redacted by the
+// existing redaction layer. Legacy envelopes stay readable because their
+// properties were already sanitized by the older redaction rules.
+func validateSecretProperties(values map[string]any, legacy bool) error {
+	if legacy {
+		return nil
+	}
 	return validateSecretPropertyValue("", values)
 }
 
