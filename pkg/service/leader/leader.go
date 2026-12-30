@@ -77,20 +77,35 @@ func persistBootstrapState(ctx context.Context, clusterName string, state *model
 
 type LeaderService struct {
 	model.ActorService
-	mtx            sync.RWMutex
-	ctx            context.Context
-	conf           *model.LeaderConfig
-	core           *core.CoreService
-	consulCtrl     *consul.ConsulController
-	desiredStore   model.DesiredStateStore
-	vault          *vaultCtrl.VaultController
-	clusterCtrl    *actor.ActorSysController
-	telemetry      *actor.TelemetryConfig
-	raft           *heliosRaft.RaftService
-	healthMonitor  *core.HealthMonitor
-	recoveryRunner func(context.Context) error
-	recoveryOnce   sync.Once
-	recoveryErr    error
+	mtx              sync.RWMutex
+	ctx              context.Context
+	conf             *model.LeaderConfig
+	core             *core.CoreService
+	consulCtrl       *consul.ConsulController
+	desiredStore     model.DesiredStateStore
+	vault            *vaultCtrl.VaultController
+	clusterCtrl      *actor.ActorSysController
+	telemetry        *actor.TelemetryConfig
+	raft             *heliosRaft.RaftService
+	healthMonitor    *core.HealthMonitor
+	workerDispatcher *WorkerDispatcher
+	workerKeyring    infra.WorkerKeyring
+	workerNodeID     string
+	workerInstance   string
+
+	workerMu             sync.Mutex
+	workerCoordMu        sync.Mutex
+	workerStop           chan struct{}
+	workerDone           chan struct{}
+	workerLifecycleStop  chan struct{}
+	workerLifecycleDone  chan struct{}
+	workerLeaderCheck    func() bool
+	workerGenerationFn   func() uint64
+	workerLeadershipPoll time.Duration
+	workerGenerationPoll time.Duration
+	recoveryRunner       func(context.Context) error
+	recoveryOnce         sync.Once
+	recoveryErr          error
 }
 
 func (l *LeaderService) IsLeader() bool {
@@ -186,6 +201,7 @@ func (l *LeaderService) SpinUp() {
 	if l.clusterCtrl != nil {
 		l.clusterCtrl.Start()
 	}
+	l.startWorkerCoordination()
 
 	opts := []core.HealthMonitorOption{
 		core.WithLeaderCheck(l),
@@ -273,6 +289,8 @@ func ensureIntentions(consulCtrl *consul.ConsulController, clusterName string) {
 }
 
 func (l *LeaderService) SpinDown() {
+	l.stopWorkerLifecycleMonitor()
+	l.stopWorkerCoordination()
 	if l.healthMonitor != nil {
 		l.healthMonitor.Stop()
 	}
@@ -867,6 +885,34 @@ func (l *LeaderService) handleGetOperation(msg *pb.GetOperationRequest) *pb.GetO
 		}
 	}
 
+	for _, observation := range op.Observations {
+		detail.WorkerObservations = append(detail.WorkerObservations, &pb.WorkerResultObservationDetail{
+			ObservationId: observation.ObservationID,
+			ResultId:      observation.ResultID,
+			BatchId:       observation.BatchID,
+			Coordinator: &pb.CoordinatorIdentity{
+				ClusterName:         observation.ClusterName,
+				CoordinatorId:       observation.CoordinatorID,
+				CoordinatorInstance: observation.CoordinatorInstance,
+			},
+			Worker: &pb.WorkerIdentity{
+				ClusterName:    observation.ClusterName,
+				WorkerId:       observation.WorkerID,
+				WorkerInstance: observation.WorkerInstance,
+			},
+			Generation:   observation.Generation,
+			DispatchId:   observation.DispatchID,
+			TaskId:       observation.TaskID,
+			OperationId:  observation.OperationID,
+			ResourceName: observation.ResourceName,
+			Action:       observation.Action,
+			Outcome:      observation.Outcome,
+			ProviderId:   observation.ProviderID,
+			Error:        observation.Error,
+			ObservedAt:   observation.ObservedAt.Format(time.RFC3339Nano),
+		})
+	}
+
 	for i, t := range op.Tasks {
 		td := &pb.TaskDetail{
 			Id:           t.ID,
@@ -965,6 +1011,7 @@ type LeaderArgs struct {
 	Stub      bool
 	Telemetry *actor.TelemetryConfig
 	Retention model.DesiredStateRetentionPolicy
+	WorkerID  string
 }
 
 type consulRegistrarAdapter struct {
@@ -1071,6 +1118,12 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		core:         &cs,
 		telemetry:    args.Telemetry,
 	}
+	keyring, _, keyErr := infra.ParseWorkerKeyringFromEnv()
+	if keyErr != nil {
+		return nil, fmt.Errorf("leader: worker coordination key: %w", keyErr)
+	}
+	l.workerKeyring = keyring
+	l.workerNodeID = args.WorkerID
 
 	if args.Stub {
 		return l, nil
@@ -1147,6 +1200,9 @@ func NewLeader(ctx context.Context, args LeaderArgs) (*LeaderService, error) {
 		return nil, fmt.Errorf("leader: actor cluster init: %w", err)
 	}
 	l.clusterCtrl = clusterCtrl
+	if coordinator, ok := l.core.OperationCoordinator().(*heliosRaft.OperationCoordinator); ok {
+		coordinator.ConfigureWorkerContext(l.coordinatorID(), l.workerID(), clusterCtrl.InstanceID())
+	}
 	l.core.SetRetentionMetrics(infra.NewRetentionMetrics(clusterCtrl.MeterProvider()))
 
 	return l, nil
@@ -1578,36 +1634,414 @@ func (l *LeaderService) waitForWorker(ctx context.Context, clusterName string, t
 	}
 }
 
-// delegateBuild sends a BuildImageRequest to the worker and returns the built image tag.
+// workerID resolves the non-secret worker identity used for delegation.
+func (l *LeaderService) workerID() string {
+	if l.conf != nil && l.conf.WorkerID != "" {
+		return l.conf.WorkerID
+	}
+	if l.workerNodeID != "" {
+		return l.workerNodeID
+	}
+	return "helios-worker-1"
+}
+
+func (l *LeaderService) coordinatorID() string {
+	if l.conf == nil {
+		return ""
+	}
+	if l.conf.NodeID != "" {
+		return l.conf.NodeID
+	}
+	return l.conf.Name
+}
+
+func (l *LeaderService) initWorkerDispatcher() {
+	if l.clusterCtrl == nil || l.workerDispatcher != nil {
+		return
+	}
+	coordinatorID := l.coordinatorID()
+	workerID := l.workerID()
+	instance := l.clusterCtrl.InstanceID()
+	observer := infra.WorkerObserver(infra.WorkerObserverFunc(func(string, string, string) {}))
+	if provider := l.clusterCtrl.MeterProvider(); provider != nil {
+		observer = infra.NewWorkerFencingMetrics(provider)
+	}
+	d := NewWorkerDispatcher(WorkerDispatcherConfig{
+		ClusterName:         l.clusterName(),
+		CoordinatorID:       coordinatorID,
+		CoordinatorInstance: instance,
+		WorkerID:            workerID,
+		Keyring:             l.workerKeyring,
+		HeartbeatInterval:   defaultWorkerHeartbeatInterval,
+		HeartbeatTimeout:    defaultWorkerHeartbeatTimeout,
+		Observer:            observer,
+	}, workerDispatchClientFunc(func(identity, kind string, msg interface{}) (interface{}, error) {
+		return l.clusterCtrl.Request(identity, kind, msg)
+	}), l.workerResultCoordinator(), observer)
+	d.now = l.workerNow
+	l.workerDispatcher = d
+	if coordinator := l.workerResultCoordinator(); coordinator != nil {
+		d.SetCoordinator(coordinator)
+	}
+}
+
+func (l *LeaderService) workerResultCoordinator() infra.WorkerResultCoordinator {
+	if l.core == nil {
+		return nil
+	}
+	if coordinator, ok := l.core.OperationCoordinator().(infra.WorkerResultCoordinator); ok {
+		return coordinator
+	}
+	return nil
+}
+
+func (l *LeaderService) workerNow() time.Time { return time.Now().UTC() }
+
+func (l *LeaderService) isLeader() bool {
+	if l.workerLeaderCheck != nil {
+		return l.workerLeaderCheck()
+	}
+	return l.IsLeader()
+}
+
+func (l *LeaderService) currentWorkerGeneration() uint64 {
+	if l.workerGenerationFn != nil {
+		return l.workerGenerationFn()
+	}
+	return l.workerGeneration()
+}
+
+func (l *LeaderService) leadershipPollInterval() time.Duration {
+	if l.workerLeadershipPoll > 0 {
+		return l.workerLeadershipPoll
+	}
+	return time.Second
+}
+
+func (l *LeaderService) generationPollInterval() time.Duration {
+	if l.workerGenerationPoll > 0 {
+		return l.workerGenerationPoll
+	}
+	if l.workerDispatcher != nil {
+		return l.workerDispatcher.Config().HeartbeatInterval
+	}
+	return defaultWorkerHeartbeatInterval
+}
+
+// startWorkerCoordination reconciles worker coordination against leadership.
+// It is safe to call at startup and again whenever leadership may have changed
+// (including from a follower's periodic reconciliation). A follower stops any
+// prior coordination and waits; promotion starts it.
+func (l *LeaderService) startWorkerCoordination() {
+	l.initWorkerDispatcher()
+	l.startWorkerLifecycleMonitor()
+	l.reconcileWorkerCoordination()
+}
+
+func (l *LeaderService) startWorkerLifecycleMonitor() {
+	l.workerMu.Lock()
+	if l.workerLifecycleStop != nil {
+		l.workerMu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	l.workerLifecycleStop = stop
+	l.workerLifecycleDone = done
+	l.workerMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(l.leadershipPollInterval())
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				l.reconcileWorkerCoordination()
+			case <-stop:
+				return
+			}
+		}
+	}()
+}
+
+func (l *LeaderService) stopWorkerLifecycleMonitor() {
+	l.workerMu.Lock()
+	stop := l.workerLifecycleStop
+	done := l.workerLifecycleDone
+	l.workerLifecycleStop = nil
+	l.workerLifecycleDone = nil
+	l.workerMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (l *LeaderService) reconcileWorkerCoordination() {
+	if !l.isLeader() {
+		l.stopWorkerCoordination()
+		return
+	}
+	if l.workerDispatcher == nil {
+		return
+	}
+	l.workerCoordMu.Lock()
+	defer l.workerCoordMu.Unlock()
+	if !l.isLeader() {
+		l.stopWorkerCoordinationLocked()
+		return
+	}
+
+	l.workerMu.Lock()
+	alreadyRunning := l.workerStop != nil
+	l.workerMu.Unlock()
+	if alreadyRunning {
+		return
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	l.workerMu.Lock()
+	l.workerStop = stop
+	l.workerDone = done
+	l.workerMu.Unlock()
+	go l.runWorkerCoordination(stop, done, l.currentWorkerGeneration())
+}
+
+func (l *LeaderService) runWorkerCoordination(stop <-chan struct{}, done chan<- struct{}, initialGeneration uint64) {
+	defer close(done)
+	generation := initialGeneration
+	establishment := uint64(1)
+	heartbeat := uint64(1)
+	for {
+		if !l.isLeader() {
+			return
+		}
+		current := l.currentWorkerGeneration()
+		if current != 0 && current != generation {
+			generation = current
+			establishment++
+			heartbeat = 1
+		}
+		if generation == 0 {
+			generation = 1
+		}
+		if err := l.workerDispatcher.EstablishGeneration(context.Background(), generation, establishment, heartbeat); err == nil {
+			l.workerDispatcher.StartHeartbeat(context.Background(), l.isLeader)
+			if !l.waitForGenerationChange(stop, generation) {
+				return
+			}
+			continue
+		}
+		select {
+		case <-time.After(l.generationPollInterval()):
+		case <-stop:
+			return
+		}
+	}
+}
+
+func (l *LeaderService) waitForGenerationChange(stop <-chan struct{}, generation uint64) bool {
+	ticker := time.NewTicker(l.generationPollInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if !l.isLeader() {
+				return false
+			}
+			if current := l.currentWorkerGeneration(); current != 0 && current != generation {
+				return true
+			}
+		case <-stop:
+			return false
+		}
+	}
+}
+
+func (l *LeaderService) workerGeneration() uint64 {
+	if l.core != nil {
+		if coordinator, ok := l.core.OperationCoordinator().(interface {
+			CurrentFencingToken(string) uint64
+		}); ok {
+			if token := coordinator.CurrentFencingToken(l.clusterName()); token > 0 {
+				return token
+			}
+		}
+	}
+	return 1
+}
+
+func (l *LeaderService) stopWorkerCoordination() {
+	l.workerCoordMu.Lock()
+	defer l.workerCoordMu.Unlock()
+	l.stopWorkerCoordinationLocked()
+}
+
+func (l *LeaderService) stopWorkerCoordinationLocked() {
+	l.workerMu.Lock()
+	stop := l.workerStop
+	done := l.workerDone
+	l.workerStop = nil
+	l.workerDone = nil
+	l.workerMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+	if l.workerDispatcher != nil {
+		l.workerDispatcher.StopHeartbeat()
+		l.workerDispatcher.ResetEstablishment()
+	}
+}
+
+// delegateBuild sends a fenced build to the worker and returns the built image
+// only after the dispatcher verifies the exact result binding.
 func (l *LeaderService) delegateBuild(clusterName string, svc model.HService) (string, error) {
 	if svc.Build == nil {
 		return "", fmt.Errorf("service %s has no build block", svc.Name)
+	}
+	if l.workerDispatcher == nil {
+		return "", ErrWorkerNotEstablished
+	}
+	if l.core == nil {
+		return "", ErrWorkerNotEstablished
+	}
+	coordinator, ok := l.core.OperationCoordinator().(infra.OperationCoordinator)
+	if !ok {
+		return "", ErrWorkerNotEstablished
 	}
 
 	contextPath := svc.Build.Context
 	if !filepath.IsAbs(contextPath) {
 		contextPath = filepath.Join("/helios/project", contextPath)
 	}
-
-	resp, err := l.clusterCtrl.Request(clusterName, "Worker", &pb.BuildImageRequest{
+	payload := workerBuildPayloadSHA256(svc.Name, svc.Build.Dockerfile, contextPath, svc.Build.Target, svc.Build.Args)
+	dispatchID := l.workerDispatcher.NextDispatchID()
+	op := model.NewOperationWithKey(clusterName, model.OpTypeApply, payload, "worker-build:"+dispatchID)
+	op.AddTasks(model.NewTask(op.ID, svc.Name, "build"))
+	op.CoordinatorID = l.coordinatorID()
+	op.CoordinatorInstance = l.workerDispatcher.Config().CoordinatorInstance
+	submitted, err := coordinator.Submit(l.ctx, op)
+	if err != nil {
+		return "", fmt.Errorf("submit worker build: %w", err)
+	}
+	lease := submitted.Lease
+	op = &submitted.Operation
+	if len(op.Tasks) != 1 {
+		_ = coordinator.Clear(l.ctx, lease)
+		return "", fmt.Errorf("worker build operation has %d tasks, want 1", len(op.Tasks))
+	}
+	task := op.Tasks[0]
+	if err := coordinator.Start(l.ctx, lease); err != nil {
+		_ = coordinator.Clear(l.ctx, lease)
+		return "", fmt.Errorf("start worker build: %w", err)
+	}
+	generation := lease.FencingToken
+	if err := l.workerDispatcher.EnsureGeneration(l.ctx, generation); err != nil {
+		_ = coordinator.Complete(l.ctx, lease, model.OpFailed, err.Error())
+		return "", err
+	}
+	config := l.workerDispatcher.Config()
+	if config.Generation != generation {
+		err := fmt.Errorf("%w: worker generation %d does not match operation generation %d", infra.ErrStaleFencingToken, config.Generation, generation)
+		_ = coordinator.Complete(l.ctx, lease, model.OpFailed, err.Error())
+		return "", err
+	}
+	fence := &pb.WorkerFence{
+		ProtocolVersion:       infra.WorkerProtocolVersion,
+		KeyId:                 l.workerKeyring.Current.ID(),
+		Generation:            generation,
+		EstablishmentSequence: config.EstablishmentSequence,
+		HeartbeatSequence:     config.HeartbeatSequence,
+		DispatchId:            dispatchID,
+		TaskId:                task.ID,
+		OperationId:           op.ID,
+		ResourceName:          svc.Name,
+		Action:                "build",
+		PayloadSha256:         payload,
+		WorkerInstance:        config.WorkerInstance,
+		CoordinatorInstance:   config.CoordinatorInstance,
+	}
+	coordinatorID := l.coordinatorID()
+	msg := infra.WorkerAuthMessage{
+		ProtocolVersion:       infra.WorkerProtocolVersion,
+		MessageKind:           "task",
+		ClusterName:           config.ClusterName,
+		CoordinatorID:         coordinatorID,
+		CoordinatorInstance:   config.CoordinatorInstance,
+		WorkerID:              config.WorkerID,
+		WorkerInstance:        config.WorkerInstance,
+		KeyID:                 l.workerKeyring.Current.ID(),
+		Generation:            fence.Generation,
+		EstablishmentSequence: fence.EstablishmentSequence,
+		HeartbeatSequence:     fence.HeartbeatSequence,
+		DispatchID:            fence.DispatchId,
+		TaskID:                fence.TaskId,
+		OperationID:           fence.OperationId,
+		ResourceName:          fence.ResourceName,
+		Action:                fence.Action,
+		PayloadSHA256:         fence.PayloadSha256,
+	}
+	proof, err := infra.SignWorkerMessage(l.workerKeyring.Current, msg)
+	if err != nil {
+		return "", err
+	}
+	fence.Proof = proof
+	req := &pb.WorkerBuildImageRequest{
 		ServiceName: svc.Name,
 		Dockerfile:  svc.Build.Dockerfile,
 		ContextPath: contextPath,
 		BuildArgs:   svc.Build.Args,
 		Target:      svc.Build.Target,
-	}, cluster.WithTimeout(300*time.Second))
-	if err != nil {
-		return "", fmt.Errorf("worker request: %w", err)
+		Coordinator: &pb.CoordinatorIdentity{
+			ClusterName:         config.ClusterName,
+			CoordinatorId:       coordinatorID,
+			CoordinatorInstance: config.CoordinatorInstance,
+		},
+		Worker: &pb.WorkerIdentity{
+			ClusterName:    config.ClusterName,
+			WorkerId:       config.WorkerID,
+			WorkerInstance: config.WorkerInstance,
+		},
+		Fence: fence,
 	}
-
-	result, ok := resp.(*pb.BuildImageResponse)
-	if !ok {
-		return "", fmt.Errorf("unexpected response type: %T", resp)
+	result, err := l.workerDispatcher.Build(l.ctx, lease, req)
+	if err != nil {
+		_ = coordinator.Complete(l.ctx, lease, model.OpFailed, err.Error())
+		return "", err
 	}
 	if !result.Success {
+		_ = coordinator.Complete(l.ctx, lease, model.OpFailed, result.Error)
 		return "", fmt.Errorf("build failed: %s", result.Error)
 	}
+	if err := coordinator.Complete(l.ctx, lease, model.OpSucceeded, ""); err != nil {
+		return "", fmt.Errorf("complete worker build: %w", err)
+	}
 	return result.Image, nil
+}
+
+func workerBuildPayloadSHA256(serviceName, dockerfile, contextPath, target string, buildArgs map[string]string) string {
+	keys := make([]string, 0, len(buildArgs))
+	for key := range buildArgs {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	type payload struct {
+		ServiceName string            `json:"service_name"`
+		Dockerfile  string            `json:"dockerfile"`
+		ContextPath string            `json:"context_path"`
+		Target      string            `json:"target"`
+		BuildArgs   map[string]string `json:"build_args"`
+	}
+	data, _ := json.Marshal(payload{ServiceName: serviceName, Dockerfile: dockerfile, ContextPath: contextPath, Target: target, BuildArgs: buildArgs})
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // WaitAndOrganize blocks until the ephemeral bootstrap leader releases its

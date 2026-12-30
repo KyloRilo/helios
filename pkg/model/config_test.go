@@ -534,8 +534,27 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 			t.Errorf("%s CONSUL_NODE_NAME: expected %q but got %q", expectedName, expectedName, got)
 		}
 		key := filepath.Join(".helios", "tmp", fmt.Sprintf("worker_cfg-%d", i-1))
-		if got := worker.Volumes[key]; got != "/helios/config/config.hcl" {
+		got := worker.Volumes[key]
+		if got != "/helios/config/config.hcl" {
 			t.Errorf("%s config volume: expected worker_cfg-%d mounted at /helios/config/config.hcl but got %q", expectedName, i-1, got)
+		}
+		generated := filepath.Join(cwd, key)
+		if !filepath.IsAbs(key) {
+			generated = filepath.Join(cwd, key)
+		}
+		t.Cleanup(func() { _ = os.Remove(generated) })
+		workerCfg, err := ReadWorkerConfigFile(generated)
+		if err != nil {
+			t.Fatalf("read generated worker config %s: %v", generated, err)
+		}
+		wantCoordinators := []string{"1", "2", "3"}
+		if len(workerCfg.AllowedCoordinatorIDs) != len(wantCoordinators) {
+			t.Fatalf("%s allowed_coordinators = %v, want %v", expectedName, workerCfg.AllowedCoordinatorIDs, wantCoordinators)
+		}
+		for j, want := range wantCoordinators {
+			if workerCfg.AllowedCoordinatorIDs[j] != want {
+				t.Errorf("%s allowed_coordinators[%d] = %q, want %q", expectedName, j, workerCfg.AllowedCoordinatorIDs[j], want)
+			}
 		}
 	}
 }

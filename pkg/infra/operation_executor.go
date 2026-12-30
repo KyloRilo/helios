@@ -227,6 +227,11 @@ func (oe *OperationExecutor) ExecuteDurable(
 	op := operationForPlan(plan, clusterState, opType)
 	redactor := oe.redactorForPlan(plan)
 	op.SetRedactor(redactor)
+	if provider, ok := coordinator.(interface {
+		WorkerCoordinatorContext() (string, string, string)
+	}); ok {
+		op.CoordinatorID, _, op.CoordinatorInstance = provider.WorkerCoordinatorContext()
+	}
 	submitted, err := coordinator.Submit(ctx, op)
 	if err != nil {
 		return result, nil, coordinatorErrorWithRedactor("submit operation", err, redactor)
@@ -255,6 +260,11 @@ func (oe *OperationExecutor) ExecuteDurable(
 		lease:       &submitted.Lease,
 		coordinator: coordinator,
 		redactor:    redactor,
+	}
+	if provider, ok := coordinator.(interface {
+		WorkerCoordinatorContext() (string, string, string)
+	}); ok {
+		opCtx.coordinatorID, opCtx.workerID, opCtx.coordinatorInstance = provider.WorkerCoordinatorContext()
 	}
 	// Each task progress write gets a bounded detached context. Provider work
 	// observes caller cancellation, but a cancellation that races a completed

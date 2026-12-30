@@ -14,12 +14,32 @@ const coordinatorApplyTimeout = 10 * time.Second
 // OperationCoordinator adapts the replicated OperationFSM to the durable
 // operation coordinator used by mutation workflows.
 type OperationCoordinator struct {
-	raft    *RaftService
-	timeout time.Duration
+	raft            *RaftService
+	timeout         time.Duration
+	coordinatorID   string
+	workerID        string
+	coordinatorInst string
 }
 
 func NewOperationCoordinator(raft *RaftService) *OperationCoordinator {
 	return &OperationCoordinator{raft: raft, timeout: coordinatorApplyTimeout}
+}
+
+// ConfigureWorkerContext supplies non-secret coordinator/worker identity to
+// executor resource metadata writes. It does not affect Raft ownership.
+func (c *OperationCoordinator) ConfigureWorkerContext(coordinatorID, workerID, coordinatorInstance string) {
+	c.coordinatorID = coordinatorID
+	c.workerID = workerID
+	c.coordinatorInst = coordinatorInstance
+}
+
+// WorkerCoordinatorContext returns the configured identity tuple.
+func (c *OperationCoordinator) WorkerCoordinatorContext() (string, string, string) {
+	return c.coordinatorID, c.workerID, c.coordinatorInst
+}
+
+func (c *OperationCoordinator) ValidateWorkerLease(ctx context.Context, lease infra.OperationLease) error {
+	return c.Validate(ctx, lease)
 }
 
 func (c *OperationCoordinator) Submit(ctx context.Context, op *model.Operation) (*infra.SubmittedOperation, error) {
@@ -200,6 +220,36 @@ func (c *OperationCoordinator) UpdateOperationStatus(operationID string, status 
 		Error:       errMsg,
 		Reason:      errMsg,
 	})
+	return err
+}
+
+func (c *OperationCoordinator) DispatchWorkerTask(ctx context.Context, req infra.WorkerDispatchRequest) error {
+	_, err := c.apply(ctx, CmdDispatchWorkerTask, DispatchWorkerTaskPayload{
+		ClusterName:           req.ClusterName,
+		OperationID:           req.OperationID,
+		TaskID:                req.TaskID,
+		ResourceName:          req.ResourceName,
+		Action:                req.Action,
+		DispatchID:            req.DispatchID,
+		FencingToken:          req.Generation,
+		CoordinatorID:         req.CoordinatorID,
+		CoordinatorInstance:   req.CoordinatorInstance,
+		WorkerID:              req.WorkerID,
+		WorkerInstance:        req.WorkerInstance,
+		PayloadSHA256:         req.PayloadSHA256,
+		EstablishmentSequence: req.EstablishmentSequence,
+		HeartbeatSequence:     req.HeartbeatSequence,
+	})
+	return err
+}
+
+func (c *OperationCoordinator) ApplyWorkerTaskResult(ctx context.Context, result infra.WorkerTaskResult) error {
+	_, err := c.apply(ctx, CmdApplyWorkerTaskResult, ApplyWorkerTaskResultPayload{WorkerTaskResult: result})
+	return err
+}
+
+func (c *OperationCoordinator) RecordWorkerObservation(ctx context.Context, observation infra.WorkerResultObservation) error {
+	_, err := c.apply(ctx, CmdRecordWorkerObservation, RecordWorkerObservationPayload{WorkerResultObservation: observation})
 	return err
 }
 

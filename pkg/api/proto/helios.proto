@@ -161,6 +161,128 @@ message OperationDetail {
   string fencing_token = 9;
   repeated TaskDetail tasks = 10;
   RecoveryDetail recovery = 11;
+  repeated WorkerResultObservationDetail worker_observations = 12;
+}
+
+// Worker fencing protocol. The HMAC proof is always computed over Helios's
+// canonical binary encoding; the protobuf wire encoding is not signed.
+message CoordinatorIdentity {
+  string cluster_name = 1;
+  string coordinator_id = 2;
+  string coordinator_instance = 3;
+}
+
+message WorkerIdentity {
+  string cluster_name = 1;
+  string worker_id = 2;
+  string worker_instance = 3;
+}
+
+message WorkerFence {
+  uint32 protocol_version = 1;
+  string key_id = 2;
+  string proof = 3;
+  uint64 generation = 4;
+  uint64 establishment_sequence = 5;
+  uint64 heartbeat_sequence = 6;
+  string dispatch_id = 7;
+  string task_id = 8;
+  string operation_id = 9;
+  string resource_name = 10;
+  string action = 11;
+  string payload_sha256 = 12;
+  string result_id = 13;
+  string worker_instance = 14;
+  string coordinator_instance = 15;
+}
+
+message CoordinatorEstablishRequest {
+  CoordinatorIdentity coordinator = 1;
+  WorkerIdentity worker = 2;
+  WorkerFence fence = 3;
+}
+
+message CoordinatorEstablishResponse {
+  CoordinatorIdentity coordinator = 1;
+  WorkerIdentity worker = 2;
+  WorkerFence fence = 3;
+  repeated WorkerCheckpoint checkpoints = 4;
+}
+
+message CoordinatorHeartbeatRequest {
+  CoordinatorIdentity coordinator = 1;
+  WorkerIdentity worker = 2;
+  WorkerFence fence = 3;
+}
+
+message CoordinatorHeartbeatResponse {
+  CoordinatorIdentity coordinator = 1;
+  WorkerIdentity worker = 2;
+  WorkerFence fence = 3;
+}
+
+message WorkerCheckpointAck {
+  CoordinatorIdentity coordinator = 1;
+  WorkerIdentity worker = 2;
+  WorkerFence fence = 3;
+  string batch_id = 4;
+}
+
+message WorkerBuildImageRequest {
+  string service_name = 1;
+  string dockerfile = 2;
+  string context_path = 3;
+  map<string, string> build_args = 4;
+  string target = 5;
+  CoordinatorIdentity coordinator = 6;
+  WorkerIdentity worker = 7;
+  WorkerFence fence = 8;
+}
+
+message WorkerBuildImageResponse {
+  bool success = 1;
+  string image = 2;
+  string error = 3;
+  CoordinatorIdentity coordinator = 4;
+  WorkerIdentity worker = 5;
+  WorkerFence fence = 6;
+  string provider_id = 7;
+}
+
+message WorkerCheckpoint {
+  string batch_id = 1;
+  CoordinatorIdentity coordinator = 2;
+  WorkerIdentity worker = 3;
+  uint64 generation = 4;
+  string dispatch_id = 5;
+  string task_id = 6;
+  string operation_id = 7;
+  string resource_name = 8;
+  string action = 9;
+  string result_id = 10;
+  string outcome = 11;
+  string provider_id = 12;
+  string error = 13;
+  string timestamp = 14;
+}
+
+message WorkerResultObservationDetail {
+  string observation_id = 1;
+  string result_id = 2;
+  string batch_id = 3;
+  CoordinatorIdentity coordinator = 4;
+  WorkerIdentity worker = 5;
+  uint64 generation = 6;
+  string dispatch_id = 7;
+  string task_id = 8;
+  string operation_id = 9;
+  string resource_name = 10;
+  string action = 11;
+  string outcome = 12;
+  string provider_id = 13;
+  string error = 14;
+  string observed_at = 15;
+  repeated WorkerCheckpoint checkpoints = 16;
 }
 
 message RecoverySummary {

@@ -2,6 +2,7 @@ package model
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -141,17 +142,20 @@ type OperationRecovery struct {
 
 // Operation represents a durable, identifiable mutating request against a cluster.
 type Operation struct {
-	ID             string             `json:"id"`
-	ClusterID      string             `json:"cluster_id"`
-	ClusterName    string             `json:"cluster_name"`
-	Type           OpType             `json:"type"`
-	Revision       string             `json:"revision,omitempty"`
-	IdempotencyKey string             `json:"idempotency_key,omitempty"`
-	FencingToken   uint64             `json:"fencing_token,omitempty"`
-	Status         OpStatus           `json:"status"`
-	Error          string             `json:"error,omitempty"`
-	Tasks          []Task             `json:"tasks,omitempty"`
-	Recovery       *OperationRecovery `json:"recovery,omitempty"`
+	ID                  string                    `json:"id"`
+	ClusterID           string                    `json:"cluster_id"`
+	ClusterName         string                    `json:"cluster_name"`
+	Type                OpType                    `json:"type"`
+	Revision            string                    `json:"revision,omitempty"`
+	IdempotencyKey      string                    `json:"idempotency_key,omitempty"`
+	FencingToken        uint64                    `json:"fencing_token,omitempty"`
+	Status              OpStatus                  `json:"status"`
+	Error               string                    `json:"error,omitempty"`
+	Tasks               []Task                    `json:"tasks,omitempty"`
+	Recovery            *OperationRecovery        `json:"recovery,omitempty"`
+	Observations        []WorkerResultObservation `json:"worker_observations,omitempty"`
+	CoordinatorID       string                    `json:"coordinator_id,omitempty"`
+	CoordinatorInstance string                    `json:"coordinator_instance,omitempty"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	AcceptedAt *time.Time `json:"accepted_at,omitempty"`
@@ -294,6 +298,21 @@ func (op Operation) MarshalJSON() ([]byte, error) {
 		redactor = secret.NewRedactor()
 	}
 	out.Error = redactor.Redact(op.Error)
+	out.Observations = append([]WorkerResultObservation(nil), op.Observations...)
+	for i := range out.Observations {
+		out.Observations[i].ProviderID = redactor.Redact(out.Observations[i].ProviderID)
+		out.Observations[i].Error = redactor.Redact(out.Observations[i].Error)
+	}
+	for i := range out.Tasks {
+		out.Tasks[i].ProviderID = redactor.Redact(out.Tasks[i].ProviderID)
+		out.Tasks[i].Error = redactor.Redact(out.Tasks[i].Error)
+		if out.Tasks[i].WorkerResult != nil {
+			result := *out.Tasks[i].WorkerResult
+			result.ProviderID = redactor.Redact(result.ProviderID)
+			result.Error = redactor.Redact(result.Error)
+			out.Tasks[i].WorkerResult = &result
+		}
+	}
 	return json.Marshal(out)
 }
 
@@ -352,13 +371,64 @@ type Task struct {
 	ProviderID   string     `json:"provider_id,omitempty"`
 	Attempts     int        `json:"attempts"`
 
-	CreatedAt    time.Time  `json:"created_at"`
-	DispatchedAt *time.Time `json:"dispatched_at,omitempty"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	EndedAt      *time.Time `json:"ended_at,omitempty"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	CreatedAt        time.Time             `json:"created_at"`
+	DispatchedAt     *time.Time            `json:"dispatched_at,omitempty"`
+	StartedAt        *time.Time            `json:"started_at,omitempty"`
+	EndedAt          *time.Time            `json:"ended_at,omitempty"`
+	UpdatedAt        time.Time             `json:"updated_at"`
+	WorkerAssignment *WorkerTaskAssignment `json:"worker_assignment,omitempty"`
+	WorkerResult     *WorkerTaskResult     `json:"worker_result,omitempty"`
 
 	redactor *secret.Redactor
+}
+
+// WorkerTaskAssignment is the exact durable binding of a pending task to one
+// worker dispatch. It lives in the operation snapshot and never carries key or
+// proof material.
+type WorkerTaskAssignment struct {
+	DispatchID            string    `json:"dispatch_id"`
+	Generation            uint64    `json:"generation"`
+	CoordinatorID         string    `json:"coordinator_id"`
+	CoordinatorInstance   string    `json:"coordinator_instance"`
+	WorkerID              string    `json:"worker_id"`
+	WorkerInstance        string    `json:"worker_instance"`
+	PayloadSHA256         string    `json:"payload_sha256"`
+	EstablishmentSequence uint64    `json:"establishment_sequence"`
+	HeartbeatSequence     uint64    `json:"heartbeat_sequence"`
+	AssignedAt            time.Time `json:"assigned_at"`
+}
+
+// WorkerTaskResult is the exact accepted result envelope persisted on a task.
+type WorkerTaskResult struct {
+	DispatchID            string `json:"dispatch_id"`
+	ResultID              string `json:"result_id"`
+	TaskID                string `json:"task_id"`
+	OperationID           string `json:"operation_id"`
+	ResourceName          string `json:"resource_name"`
+	Action                string `json:"action"`
+	Generation            uint64 `json:"generation"`
+	CoordinatorID         string `json:"coordinator_id"`
+	CoordinatorInstance   string `json:"coordinator_instance"`
+	WorkerID              string `json:"worker_id"`
+	WorkerInstance        string `json:"worker_instance"`
+	Success               bool   `json:"success"`
+	ProviderID            string `json:"provider_id,omitempty"`
+	Error                 string `json:"error,omitempty"`
+	PayloadSHA256         string `json:"payload_sha256"`
+	EstablishmentSequence uint64 `json:"establishment_sequence"`
+	HeartbeatSequence     uint64 `json:"heartbeat_sequence"`
+}
+
+// WorkerResultFingerprint returns a deterministic hash of the accepted result
+// binding. It intentionally excludes proof/key material.
+func WorkerResultFingerprint(result WorkerTaskResult) string {
+	sum := sha256.Sum256([]byte(result.ResultID + "\x00" + result.DispatchID + "\x00" + result.TaskID + "\x00" +
+		result.OperationID + "\x00" + result.ResourceName + "\x00" + result.Action + "\x00" +
+		result.CoordinatorID + "\x00" + result.CoordinatorInstance + "\x00" + result.WorkerID + "\x00" +
+		result.WorkerInstance + "\x00" + result.PayloadSHA256 + "\x00" +
+		fmt.Sprintf("%d/%d/%d/%t/%s/%s", result.Generation, result.EstablishmentSequence,
+			result.HeartbeatSequence, result.Success, result.ProviderID, result.Error)))
+	return hex.EncodeToString(sum[:])
 }
 
 // NewTask creates a pending task within an operation.
@@ -429,6 +499,7 @@ func (t Task) MarshalJSON() ([]byte, error) {
 		redactor = secret.NewRedactor()
 	}
 	out.Error = redactor.Redact(t.Error)
+	out.ProviderID = redactor.Redact(t.ProviderID)
 	return json.Marshal(out)
 }
 

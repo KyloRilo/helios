@@ -67,6 +67,15 @@ func (cc *ActorSysController) MeterProvider() metric.MeterProvider {
 	return cc.meterProvider
 }
 
+// InstanceID returns the Proto.Actor actor-system ID for this process. It is
+// stable for the lifetime of the controller and empty before actor creation.
+func (cc *ActorSysController) InstanceID() string {
+	if cc == nil || cc.cluster == nil || cc.cluster.ActorSystem == nil {
+		return ""
+	}
+	return cc.cluster.ActorSystem.ID
+}
+
 func (cc *ActorSysController) Shutdown() {
 	if cc.tracerProvider != nil {
 		_ = cc.tracerProvider.Shutdown(context.Background())

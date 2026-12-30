@@ -232,83 +232,70 @@ func TestConcurrent_ContextCancellationInterruptsExecution(t *testing.T) {
 // --- Stale worker/leader resuming after failover ---
 
 func TestConcurrent_StaleWorkerRejectedAfterFailover(t *testing.T) {
-	guard := NewWorkerGuard()
-
-	guard.SetCoordinator("leader-1", 1)
-	req := &TaskRequest{
-		TaskID:       "task-1",
-		OperationID:  "op-1",
-		ResourceName: "api",
-		Action:       "create",
-		FencingToken: 1,
-	}
-	if err := guard.ValidateRequest(req); err != nil {
+	f := newGuardFixture(t)
+	f.establish(t)
+	req := f.task("dispatch-1", "task-1")
+	if err := f.guard.ValidateRequest(&req); err != nil {
 		t.Fatalf("valid request rejected: %v", err)
 	}
-
-	ctx, err := guard.AcquireTask(context.Background(), req)
+	ctx, err := f.guard.AcquireTask(context.Background(), &req)
 	if err != nil {
 		t.Fatalf("acquire failed: %v", err)
 	}
 
-	// Failover: new coordinator with higher token
-	guard.SetCoordinator("leader-2", 2)
+	f.generation = 2
+	f.estSeq = 2
+	f.heartbeat = 2
+	est := f.establishRequest(2)
+	signEstablish(t, f, &est)
+	if _, err := f.guard.Establish(est); err != nil {
+		t.Fatalf("successor establish: %v", err)
+	}
 
-	// Old task's context should be cancelled
 	select {
 	case <-ctx.Done():
-		// expected
 	case <-time.After(time.Second):
 		t.Error("old task context was not cancelled after failover")
 	}
 
-	// Stale result should be rejected
-	staleResult := &TaskResult{
-		TaskID:       "task-1",
-		OperationID:  "op-1",
-		FencingToken: 1,
-		Success:      true,
-	}
-	if err := guard.ValidateResult(staleResult); err == nil {
+	staleResult := f.result(req, "result-stale")
+	if err := f.guard.ValidateResult(&staleResult); err == nil {
 		t.Error("stale result should have been rejected")
 	}
 
-	// New request with old token should be rejected
-	staleReq := &TaskRequest{
-		TaskID:       "task-2",
-		OperationID:  "op-2",
-		FencingToken: 1,
-	}
-	if err := guard.ValidateRequest(staleReq); err == nil {
+	staleReq := f.task("dispatch-2", "task-2")
+	staleReq.FencingToken = 1
+	if err := f.guard.ValidateRequest(&staleReq); err == nil {
 		t.Error("stale request should have been rejected")
 	}
 
-	// New request with current token should succeed
-	validReq := &TaskRequest{
-		TaskID:       "task-3",
-		OperationID:  "op-3",
-		FencingToken: 2,
-	}
-	if err := guard.ValidateRequest(validReq); err != nil {
+	validReq := f.task("dispatch-3", "task-3")
+	if err := f.guard.ValidateRequest(&validReq); err != nil {
 		t.Errorf("valid request rejected after failover: %v", err)
 	}
 }
 
 func TestConcurrent_StaleLeaderCannotOverwriteNewGeneration(t *testing.T) {
-	guard := NewWorkerGuard()
-
-	guard.SetCoordinator("leader-1", 5)
-	guard.SetCoordinator("leader-2", 10)
-
-	// Stale leader tries to reassert with lower token
-	err := guard.SetCoordinator("leader-1", 7)
-	if err == nil {
-		t.Error("stale leader should not be able to set coordinator with lower token")
+	f := newGuardFixture(t)
+	f.establish(t)
+	f.generation = 10
+	f.estSeq = 2
+	est := f.establishRequest(2)
+	signEstablish(t, f, &est)
+	if _, err := f.guard.Establish(est); err != nil {
+		t.Fatal(err)
 	}
 
-	coordID, token := guard.CurrentGeneration()
-	if coordID != "leader-2" || token != 10 {
-		t.Errorf("expected leader-2/10, got %s/%d", coordID, token)
+	stale := f.establishRequest(3)
+	stale.Generation = 7
+	signEstablish(t, f, &stale)
+	if err := func() error { _, err := f.guard.Establish(stale); return err }(); err != ErrStaleToken {
+		t.Errorf("stale leader establishment: expected ErrStaleToken, got %v", err)
+	}
+
+	coordID, token := f.guard.CurrentGeneration()
+	if coordID != f.identity.CoordinatorID || token != 10 {
+		t.Errorf("expected %s/10, got %s/%d", f.identity.CoordinatorID, coordID, token)
 	}
 }
 
@@ -636,55 +623,43 @@ func TestInvariant_ReconcilerBackoffAfterFailures(t *testing.T) {
 // --- Worker guard concurrent access safety ---
 
 func TestConcurrent_WorkerGuardConcurrentAccess(t *testing.T) {
-	guard := NewWorkerGuard()
-	guard.SetCoordinator("leader-1", 1)
+	f := newGuardFixture(t)
+	f.establish(t)
 
 	var wg sync.WaitGroup
 
-	// Concurrent task acquisition
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			req := &TaskRequest{
-				TaskID:       fmt.Sprintf("task-%d", idx),
-				OperationID:  "op-1",
-				ResourceName: fmt.Sprintf("svc-%d", idx),
-				Action:       "create",
-				FencingToken: 1,
-			}
-			ctx, err := guard.AcquireTask(context.Background(), req)
+			req := f.task(fmt.Sprintf("dispatch-%d", idx), fmt.Sprintf("task-%d", idx))
+			ctx, err := f.guard.AcquireTask(context.Background(), &req)
 			if err != nil {
 				return
 			}
-			// Simulate work
 			time.Sleep(5 * time.Millisecond)
 			_ = ctx
-			guard.ReleaseTask(req.TaskID)
+			f.guard.ReleaseTask(req.DispatchID)
 		}(i)
 	}
 
-	// Concurrent heartbeats
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			guard.RecordHeartbeat()
+			f.guard.RecordHeartbeat()
 		}()
 	}
 
-	// Concurrent health checks
 	for i := 0; i < 10; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			guard.CheckCoordinatorHealth()
+			f.guard.CheckCoordinatorHealth()
 		}()
 	}
 
 	wg.Wait()
-
-	// No panics or data races = pass. Run with -race to verify.
 }
 
 // --- Paused cluster cannot be reconciled ---

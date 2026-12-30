@@ -31,6 +31,12 @@ func (op *Operation) Clone() *Operation {
 			clone.Tasks[i] = op.Tasks[i].Clone()
 		}
 	}
+	if op.Observations != nil {
+		clone.Observations = make([]WorkerResultObservation, len(op.Observations))
+		for i := range op.Observations {
+			clone.Observations[i] = op.Observations[i].Clone()
+		}
+	}
 	return &clone
 }
 
@@ -41,5 +47,13 @@ func (t Task) Clone() Task {
 	clone.StartedAt = cloneTimePtr(t.StartedAt)
 	clone.EndedAt = cloneTimePtr(t.EndedAt)
 	clone.redactor = t.redactor
+	if t.WorkerAssignment != nil {
+		assignment := *t.WorkerAssignment
+		clone.WorkerAssignment = &assignment
+	}
+	if t.WorkerResult != nil {
+		result := *t.WorkerResult
+		clone.WorkerResult = &result
+	}
 	return clone
 }

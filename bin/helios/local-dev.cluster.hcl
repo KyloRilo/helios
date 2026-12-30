@@ -23,10 +23,11 @@ variable "vault_token" {
 }
 
 locals {
-  leader_names = [for i in range(var.leader_count) : format("helios-%d", i + 1)]
-  consul_names = [for i in range(var.consul_count) : format("consul-%d", i + 1)]
-  worker_names = [for i in range(var.consul_count) : format("helios-worker-%d", i + 1)]
-  consul_join  = join(",", local.consul_names)
+  leader_names    = [for i in range(var.leader_count) : format("helios-%d", i + 1)]
+  leader_node_ids = [for i in range(var.leader_count) : format("%d", i + 1)]
+  consul_names    = [for i in range(var.consul_count) : format("consul-%d", i + 1)]
+  worker_names    = [for i in range(var.consul_count) : format("helios-worker-%d", i + 1)]
+  consul_join     = join(",", local.consul_names)
 }
 
 object "leader_cfg" {
@@ -144,11 +145,14 @@ service:
 object "worker_cfg" {
   for_each = range(var.worker_count)
   body = <<-EOT
-  name         = "${local.worker_names[each.value]}"
-  cluster_name = "helios"
-  host         = "${local.worker_names[each.value]}"
-  port         = 6331
-  project_dir  = "/helios/project"
+  name                  = "${local.worker_names[each.value]}"
+  cluster_name         = "helios"
+  host                 = "${local.worker_names[each.value]}"
+  port                 = 6331
+  project_dir          = "/helios/project"
+  allowed_coordinators = ${jsonencode(local.leader_node_ids)}
+  heartbeat_interval   = "10s"
+  heartbeat_timeout    = "30s"
   EOT
 }
 
@@ -238,15 +242,20 @@ cluster "local-dev" {
         format("634%d", each.value) = "6331"
         format("222%d", each.value) = "2222"
       }
+      # Synthetic local-test key material only. Production operators must
+      # inject owner/operator-managed coordination keys out of band.
       volumes = {
         object.leader_cfg[each.value].path = "/helios/config/config.hcl"
-        "/var/run/docker.sock"             = "/var/run/docker.sock"
+        "/var/run/docker.sock"                         = "/var/run/docker.sock"
+        "test/integration/testdata/local-dev-secrets" = "/run/secrets/helios"
       }
       env_file = "test/integration/testdata/local-dev-leader.env"
       environment = {
         "CONSUL_RETRY_JOIN" = local.consul_join
         "CONSUL_NODE_NAME"  = local.leader_names[each.value]
         "VAULT_ADDR"        = "http://vault:8200"
+        "HELIOS_WORKER_COORDINATION_KEY_FILE"          = "/run/secrets/helios/worker-coordination-key"
+        "HELIOS_WORKER_COORDINATION_PREVIOUS_KEY_FILE" = "/run/secrets/helios/worker-coordination-previous-key"
       }
 
       healthcheck "leader-metrics" {
@@ -272,14 +281,19 @@ cluster "local-dev" {
       hostname   = local.worker_names[each.value]
       restart    = "always"
       entrypoint = "./worker-entrypoint.sh"
+      # Synthetic local-test key material only. Production operators must
+      # inject owner/operator-managed coordination keys out of band.
       volumes = {
         object.worker_cfg[each.value].path = "/helios/config/config.hcl"
-        "/var/run/docker.sock"             = "/var/run/docker.sock"
+        "/var/run/docker.sock"                         = "/var/run/docker.sock"
+        "test/integration/testdata/local-dev-secrets" = "/run/secrets/helios"
       }
       env_file = "test/integration/testdata/local-dev-worker.env"
       environment = {
         "CONSUL_RETRY_JOIN" = local.consul_join
         "CONSUL_NODE_NAME"  = local.worker_names[each.value]
+        "HELIOS_WORKER_COORDINATION_KEY_FILE"          = "/run/secrets/helios/worker-coordination-key"
+        "HELIOS_WORKER_COORDINATION_PREVIOUS_KEY_FILE" = "/run/secrets/helios/worker-coordination-previous-key"
       }
 
       depends_on = concat(local.leader_names, local.consul_names, [service.otel-collector, service.vault])
