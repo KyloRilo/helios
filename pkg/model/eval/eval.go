@@ -20,6 +20,7 @@ type Variable struct {
 	Type        *hcl.Attribute `hcl:"type,optional"`
 	Default     *hcl.Attribute `hcl:"default,optional"`
 	Description string         `hcl:"description,optional"`
+	Sensitive   bool           `hcl:"sensitive,optional"`
 }
 
 type variableBlock struct {
@@ -64,6 +65,7 @@ func Functions() map[string]function.Function {
 		"lookup":     lookupFunc,
 		"range":      rangeFunc,
 		"jsonencode": stdlib.JSONEncodeFunc,
+		"toset":      stdlib.MakeToFunc(cty.Set(cty.DynamicPseudoType)),
 	}
 }
 
@@ -117,63 +119,26 @@ var rangeFunc = function.New(&function.Spec{
 })
 
 func BuildEvalContext(src []byte, filename string, overrides ...map[string]cty.Value) (*hcl.EvalContext, hcl.Body, error) {
-	file, diags := hclsyntax.ParseConfig(src, filename, hcl.InitialPos)
-	if diags.HasErrors() {
-		return nil, nil, fmt.Errorf("parse error: %s", diags.Error())
-	}
-
-	var merged map[string]cty.Value
-	if len(overrides) > 0 {
-		merged = mergeOverrides(overrides)
-	}
-
-	vars, remainAfterVars, err := extractVariables(file.Body)
-	if err != nil {
+	result, err := BuildEvalContextStructured(src, filename, overrides...)
+	if result == nil {
 		return nil, nil, err
 	}
-
-	ctx := &hcl.EvalContext{
-		Variables: map[string]cty.Value{},
-		Functions: Functions(),
-	}
-
-	varNamespace := map[string]cty.Value{}
-	for _, v := range vars {
-		val, err := resolveVariable(v, ctx, merged)
-		if err != nil {
-			return nil, nil, fmt.Errorf("variable %q: %s", v.Name, err)
-		}
-		varNamespace[v.Name] = val
-	}
-	ctx.Variables["var"] = cty.ObjectVal(safeObject(varNamespace))
-
-	locals, remainAfterLocals, err := extractLocals(remainAfterVars, ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	ctx.Variables["local"] = cty.ObjectVal(safeObject(locals))
-
-	manifestDir := filepath.Dir(filename)
-	objects, remainAfterObjects, err := extractObjects(remainAfterLocals, ctx, manifestDir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("extracting objects: %s", err)
-	}
-	ctx.Variables["object"] = cty.ObjectVal(safeObject(objects))
-
-	if err := expandDynamicBlocks(remainAfterObjects, ctx); err != nil {
-		return nil, nil, fmt.Errorf("expanding dynamic blocks: %s", err)
-	}
-
-	resources := extractResourceRefs(remainAfterObjects)
-	for nsName, ns := range resources {
-		ctx.Variables[nsName] = cty.ObjectVal(safeObject(ns))
-	}
-
-	return ctx, remainAfterObjects, nil
+	return result.Context, result.Remain, err
 }
 
 func BuildFileEvalContext(path string, src []byte, overrides ...map[string]cty.Value) (*hcl.EvalContext, error) {
-	file, diags := hclsyntax.ParseConfig(src, path, hcl.InitialPos)
+	result, err := BuildEvalContextStructured(src, path, overrides...)
+	if result == nil {
+		return nil, err
+	}
+	return result.Context, err
+}
+
+// BuildEvalContextStructured is the single shared variable/local/object/
+// dynamic/secret evaluation pipeline. BuildEvalContext and
+// BuildFileEvalContext remain as compatibility wrappers.
+func BuildEvalContextStructured(src []byte, filename string, overrides ...map[string]cty.Value) (*EvalResult, error) {
+	file, diags := hclsyntax.ParseConfig(src, filename, hcl.InitialPos)
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("parse error: %s", diags.Error())
 	}
@@ -193,15 +158,28 @@ func BuildFileEvalContext(path string, src []byte, overrides ...map[string]cty.V
 		Functions: Functions(),
 	}
 
+	sensitive := map[string]sensitiveVar{}
 	varNamespace := map[string]cty.Value{}
 	for _, v := range vars {
 		val, err := resolveVariable(v, ctx, merged)
 		if err != nil {
 			return nil, fmt.Errorf("variable %q: %s", v.Name, err)
 		}
+		if v.Sensitive {
+			sensitive[v.Name] = sensitiveVar{value: val}
+			continue
+		}
+		// Sensitive values are deliberately omitted from the general var
+		// namespace. The evaluator-owned sensitive map is the only path from a
+		// sensitive variable into secret.value, so dynamic traversal and
+		// whole-object functions cannot observe them.
 		varNamespace[v.Name] = val
 	}
 	ctx.Variables["var"] = cty.ObjectVal(safeObject(varNamespace))
+
+	if err := validateSensitiveUses(remainAfterVars, sensitive); err != nil {
+		return nil, err
+	}
 
 	locals, remainAfterLocals, err := extractLocals(remainAfterVars, ctx)
 	if err != nil {
@@ -209,12 +187,29 @@ func BuildFileEvalContext(path string, src []byte, overrides ...map[string]cty.V
 	}
 	ctx.Variables["local"] = cty.ObjectVal(safeObject(locals))
 
-	manifestDir := filepath.Dir(path)
+	manifestDir := filepath.Dir(filename)
 	objects, remainAfterObjects, err := extractObjects(remainAfterLocals, ctx, manifestDir)
 	if err != nil {
 		return nil, fmt.Errorf("extracting objects: %s", err)
 	}
 	ctx.Variables["object"] = cty.ObjectVal(safeObject(objects))
+
+	instances, sensitiveInputs, err := extractSecretsFromClusterBodies(remainAfterObjects, ctx, sensitive)
+	if err != nil {
+		return nil, err
+	}
+	ctx.Variables["secret"] = buildSecretNamespace(instances, false)
+
+	if err := validateSensitiveUses(remainAfterObjects, sensitive); err != nil {
+		return nil, err
+	}
+
+	validationResult := &EvalResult{instances: instances}
+	// Validate traversal identity before dynamic expansion can materialize
+	// mixed each/secret expressions into literals.
+	if err := validationResult.ValidateStaticSecretReferences(remainAfterObjects); err != nil {
+		return nil, err
+	}
 
 	if err := expandDynamicBlocks(remainAfterObjects, ctx); err != nil {
 		return nil, fmt.Errorf("expanding dynamic blocks: %s", err)
@@ -225,7 +220,27 @@ func BuildFileEvalContext(path string, src []byte, overrides ...map[string]cty.V
 		ctx.Variables[nsName] = cty.ObjectVal(safeObject(ns))
 	}
 
-	return ctx, nil
+	if err := validationResult.ValidateSecretReferences(remainAfterObjects); err != nil {
+		return nil, err
+	}
+
+	warnings := collectLegacySecretWarnings(remainAfterObjects)
+
+	declarations := []SecretDeclaration{}
+	for _, cluster := range sortedClusterNames(instances) {
+		declarations = append(declarations, declarationsForInstances(instances[cluster])...)
+	}
+
+	return &EvalResult{
+		Context:         ctx,
+		Remain:          remainAfterObjects,
+		Secrets:         declarations,
+		SensitiveInputs: sensitiveInputs,
+		SecretInputs:    sensitiveInputs,
+		Warnings:        warnings,
+		instances:       instances,
+		bindings:        map[string]map[string]ServiceSecretRefs{},
+	}, nil
 }
 
 func extractVariables(body hcl.Body) ([]Variable, hcl.Body, error) {
@@ -253,6 +268,22 @@ func resolveVariable(v Variable, ctx *hcl.EvalContext, overrides map[string]cty.
 		return cty.NilVal, fmt.Errorf("evaluating default for %q: %s", v.Name, diags.Error())
 	}
 	return val, nil
+}
+
+func resolveVariables(vars []Variable, ctx *hcl.EvalContext, overrides map[string]cty.Value) (map[string]cty.Value, map[string]sensitiveVar, error) {
+	values := map[string]cty.Value{}
+	sensitive := map[string]sensitiveVar{}
+	for _, v := range vars {
+		val, err := resolveVariable(v, ctx, overrides)
+		if err != nil {
+			return nil, nil, fmt.Errorf("variable %q: %s", v.Name, err)
+		}
+		values[v.Name] = val
+		if v.Sensitive {
+			sensitive[v.Name] = sensitiveVar{value: val}
+		}
+	}
+	return values, sensitive, nil
 }
 
 func mergeOverrides(maps []map[string]cty.Value) map[string]cty.Value {
@@ -511,9 +542,15 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 	if !ok {
 		return nil, fmt.Errorf("dynamic %q block missing for_each attribute", targetType)
 	}
+	if err := rejectSecretTraversal(forEachAttr.Expr); err != nil {
+		return nil, fmt.Errorf("dynamic %q for_each: %w", targetType, err)
+	}
 	forEachVal, diags := forEachAttr.Expr.Value(ctx)
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("evaluating for_each in dynamic %q: %s", targetType, diags.Error())
+	}
+	if containsCapsule(forEachVal) {
+		return nil, fmt.Errorf("dynamic %q for_each may not use secret references", targetType)
 	}
 
 	var contentBlock *hclsyntax.Block
@@ -526,22 +563,36 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 	if contentBlock == nil {
 		return nil, fmt.Errorf("dynamic %q block missing content block", targetType)
 	}
+	if err := validateDynamicContentSecretRefs(targetType, contentBlock.Body); err != nil {
+		return nil, err
+	}
 
 	labelsAttr := block.Body.Attributes["labels"]
+	if labelsAttr != nil {
+		if err := rejectSecretTraversal(labelsAttr.Expr); err != nil {
+			return nil, fmt.Errorf("dynamic %q labels: %w", targetType, err)
+		}
+	}
 
 	keys, values := iterateForEach(forEachVal)
 	var result []*hclsyntax.Block
 
 	for i, key := range keys {
 		val := values[i]
+		if containsCapsule(val) {
+			return nil, fmt.Errorf("dynamic %q for_each may not use secret references", targetType)
+		}
 
 		iterCtx := ctx.NewChild()
-		iterCtx.Variables = map[string]cty.Value{
-			"each": cty.ObjectVal(map[string]cty.Value{
-				"key":   key,
-				"value": val,
-			}),
+		iterVars := make(map[string]cty.Value, len(ctx.Variables)+1)
+		for name, value := range ctx.Variables {
+			iterVars[name] = value
 		}
+		iterVars["each"] = cty.ObjectVal(map[string]cty.Value{
+			"key":   key,
+			"value": val,
+		})
+		iterCtx.Variables = iterVars
 		iterCtx.Functions = ctx.Functions
 
 		var labels []string
@@ -550,8 +601,14 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 			if diags.HasErrors() {
 				return nil, fmt.Errorf("evaluating labels in dynamic %q: %s", targetType, diags.Error())
 			}
+			if !labelsVal.IsKnown() || labelsVal.IsNull() || !(labelsVal.Type().IsListType() || labelsVal.Type().IsSetType() || labelsVal.Type().IsTupleType()) {
+				return nil, fmt.Errorf("dynamic %q labels must be a list of strings", targetType)
+			}
 			for it := labelsVal.ElementIterator(); it.Next(); {
 				_, lv := it.Element()
+				if !lv.IsKnown() || lv.IsNull() || lv.Type() != cty.String {
+					return nil, fmt.Errorf("dynamic %q labels must be a list of strings", targetType)
+				}
 				labels = append(labels, lv.AsString())
 			}
 		} else if val.Type() == cty.String {
@@ -572,6 +629,71 @@ func expandSingleDynamic(block *hclsyntax.Block, ctx *hcl.EvalContext) ([]*hclsy
 	}
 
 	return result, nil
+}
+
+func validateDynamicContentSecretRefs(targetType string, body *hclsyntax.Body) error {
+	for name, attr := range body.Attributes {
+		allowedSink := targetType == "service" && name == "environment"
+		if err := validateDynamicAttributeSecretUse(attr.Expr, allowedSink); err != nil {
+			return fmt.Errorf("dynamic %q %s: %w", targetType, name, err)
+		}
+	}
+	for _, block := range body.Blocks {
+		if targetType == "service" && block.Type == "build" {
+			for name, attr := range block.Body.Attributes {
+				allowedSink := name == "args"
+				if err := validateDynamicAttributeSecretUse(attr.Expr, allowedSink); err != nil {
+					return fmt.Errorf("dynamic %q build %s: %w", targetType, name, err)
+				}
+			}
+			continue
+		}
+		if err := validateDynamicNestedSecretRefs(block.Body); err != nil {
+			return fmt.Errorf("dynamic %q %s: %w", targetType, block.Type, err)
+		}
+	}
+	return nil
+}
+
+func validateDynamicAttributeSecretUse(expr hcl.Expression, allowedSink bool) error {
+	hasSecret := exprReferencesVar(expr, "secret")
+	crossCluster := false
+	for _, traversal := range expr.Variables() {
+		if traversal.RootName() == "cluster" {
+			for _, step := range traversal[1:] {
+				if attr, ok := step.(hcl.TraverseAttr); ok && attr.Name == "secret" {
+					crossCluster = true
+				}
+			}
+		}
+	}
+	if crossCluster {
+		return fmt.Errorf("cross-cluster secret references are not allowed")
+	}
+	if !hasSecret {
+		return nil
+	}
+	if !allowedSink {
+		return fmt.Errorf("secret references are not allowed here")
+	}
+	// Allowed sinks may combine each.* with a direct reference (for example
+	// an env map with a name from each.key and a secret value). Binding
+	// validates the final capsule/string shape after expansion.
+	return nil
+}
+
+func validateDynamicNestedSecretRefs(body *hclsyntax.Body) error {
+	for _, attr := range body.Attributes {
+		if err := rejectSecretTraversal(attr.Expr); err != nil {
+			return err
+		}
+	}
+	for _, block := range body.Blocks {
+		if err := validateDynamicNestedSecretRefs(block.Body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func iterateForEach(val cty.Value) ([]cty.Value, []cty.Value) {

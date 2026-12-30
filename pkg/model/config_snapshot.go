@@ -28,11 +28,19 @@ func isSecretReference(value string) bool {
 // This is deliberately conservative: the new snapshot must not duplicate the
 // secret surface already present in desired state.
 func redactSensitiveEnvironment(environment map[string]string) map[string]string {
+	return redactSensitiveEnvironmentWithRefs(environment, nil)
+}
+
+func redactSensitiveEnvironmentWithRefs(environment map[string]string, refs map[string]SecretRef) map[string]string {
 	if environment == nil {
 		return nil
 	}
 	redacted := make(map[string]string, len(environment))
 	for key, value := range environment {
+		if ref, ok := refs[key]; ok && ref.ReferenceName() == value {
+			redacted[key] = value
+			continue
+		}
 		if !isSecretReference(value) {
 			redacted[key] = redactedEnvValue
 			continue
@@ -47,10 +55,10 @@ func redactClusterSecrets(cluster HCluster) HCluster {
 	redacted.Services = make([]HService, len(cluster.Services))
 	for i, service := range cluster.Services {
 		redacted.Services[i] = service
-		redacted.Services[i].Environment = redactSensitiveEnvironment(service.Environment)
+		redacted.Services[i].Environment = redactSensitiveEnvironmentWithRefs(service.Environment, service.SecretEnvRefs)
 		if service.Build != nil {
 			build := *service.Build
-			build.Args = redactSensitiveEnvironment(service.Build.Args)
+			build.Args = redactSensitiveEnvironmentWithRefs(service.Build.Args, service.SecretBuildArgRefs)
 			redacted.Services[i].Build = &build
 		}
 	}

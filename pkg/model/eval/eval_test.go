@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -611,6 +612,34 @@ name = cluster.prod
 	}
 	if result.Name != "prod" {
 		t.Errorf("expected 'prod' but got %q", result.Name)
+	}
+}
+
+func TestDynamicBlockWithEachAndSecretRefStillRejectsSink(t *testing.T) {
+	src := []byte(`
+variable "specs" {
+  default = { app = "nginx" }
+}
+cluster "test" {
+  secret "db" {
+    fields = ["value"]
+  }
+  dynamic "service" {
+    for_each = var.specs
+    labels   = [each.key]
+    content {
+      image = each.value
+      command = secret.db.value
+    }
+  }
+}
+`)
+	_, _, err := BuildEvalContext(src, "test.hcl")
+	if err == nil {
+		t.Fatal("expected dynamic sink validation error")
+	}
+	if !strings.Contains(err.Error(), "secret references are not allowed") {
+		t.Fatalf("expected secret sink validation error, got %v", err)
 	}
 }
 

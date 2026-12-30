@@ -271,6 +271,7 @@ func (m *metricsSmoke) startLeader() {
 		"--mount", "type=bind,source=/var/run/docker.sock,target=/var/run/docker.sock",
 		"-e", "CONSUL_RETRY_JOIN=consul-server-1",
 		"-e", "CONSUL_NODE_NAME=metrics-leader",
+		"-e", "CONSUL_HTTP_TOKEN="+metricsMgmtToken,
 		"-e", "VAULT_ADDR=",
 		m.leaderImage.Tag,
 		"--config", "/helios/config/"+metricsConfigName,

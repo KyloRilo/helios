@@ -24,6 +24,7 @@ type DesiredState struct {
 	ClusterName   string                  `json:"cluster_name"`
 	Revision      string                  `json:"revision"`
 	Resources     []DesiredResource       `json:"resources"`
+	Secrets       []SecretDeclaration     `json:"secrets,omitempty"`
 	Outputs       map[string]PublicOutput `json:"outputs,omitempty"`
 	Expanded      bool                    `json:"expanded,omitempty"`
 }
@@ -82,31 +83,33 @@ type DesiredResource struct {
 }
 
 type ServiceSpec struct {
-	Image        string            `json:"image,omitempty"`
-	Build        *BuildSpec        `json:"build,omitempty"`
-	Command      string            `json:"command,omitempty"`
-	Entrypoint   string            `json:"entrypoint,omitempty"`
-	WorkingDir   string            `json:"working_dir,omitempty"`
-	User         string            `json:"user,omitempty"`
-	Hostname     string            `json:"hostname,omitempty"`
-	Restart      string            `json:"restart,omitempty"`
-	Replicas     int               `json:"replicas,omitempty"`
-	EnvFile      string            `json:"env_file,omitempty"`
-	Ports        map[string]string `json:"ports,omitempty"`
-	Volumes      map[string]string `json:"volumes,omitempty"`
-	Environment  map[string]string `json:"environment,omitempty"`
-	Labels       map[string]string `json:"labels,omitempty"`
-	Expose       []string          `json:"expose,omitempty"`
-	Networks     []string          `json:"networks,omitempty"`
-	Healthchecks []HealthcheckSpec `json:"healthchecks,omitempty"`
-	Resources    *ResourcesSpec    `json:"resources,omitempty"`
+	Image         string               `json:"image,omitempty"`
+	Build         *BuildSpec           `json:"build,omitempty"`
+	Command       string               `json:"command,omitempty"`
+	Entrypoint    string               `json:"entrypoint,omitempty"`
+	WorkingDir    string               `json:"working_dir,omitempty"`
+	User          string               `json:"user,omitempty"`
+	Hostname      string               `json:"hostname,omitempty"`
+	Restart       string               `json:"restart,omitempty"`
+	Replicas      int                  `json:"replicas,omitempty"`
+	EnvFile       string               `json:"env_file,omitempty"`
+	Ports         map[string]string    `json:"ports,omitempty"`
+	Volumes       map[string]string    `json:"volumes,omitempty"`
+	Environment   map[string]string    `json:"environment,omitempty"`
+	Labels        map[string]string    `json:"labels,omitempty"`
+	Expose        []string             `json:"expose,omitempty"`
+	Networks      []string             `json:"networks,omitempty"`
+	Healthchecks  []HealthcheckSpec    `json:"healthchecks,omitempty"`
+	Resources     *ResourcesSpec       `json:"resources,omitempty"`
+	SecretEnvRefs map[string]SecretRef `json:"secret_env_refs,omitempty"`
 }
 
 type BuildSpec struct {
-	Context    string            `json:"context"`
-	Dockerfile string            `json:"dockerfile"`
-	Args       map[string]string `json:"args,omitempty"`
-	Target     string            `json:"target,omitempty"`
+	Context       string               `json:"context"`
+	Dockerfile    string               `json:"dockerfile"`
+	Args          map[string]string    `json:"args,omitempty"`
+	Target        string               `json:"target,omitempty"`
+	SecretArgRefs map[string]SecretRef `json:"secret_arg_refs,omitempty"`
 }
 
 type HealthcheckSpec struct {
@@ -149,6 +152,7 @@ func NewDesiredState(cluster HCluster) *DesiredState {
 		ClusterName:   cluster.Name,
 		Revision:      ConfigRevision(cluster),
 		Resources:     make([]DesiredResource, len(cluster.Services)),
+		Secrets:       cloneSecretDeclarations(cluster.Secrets),
 	}
 
 	for i, svc := range cluster.Services {
@@ -175,30 +179,32 @@ func desiredResourceFromService(clusterName string, svc HService) DesiredResourc
 		Provider:  effectiveProvider(svc.Provider),
 		DependsOn: svc.DependsOn,
 		Service: ServiceSpec{
-			Image:       svc.Image,
-			Command:     svc.Command,
-			Entrypoint:  svc.Entrypoint,
-			WorkingDir:  svc.WorkingDir,
-			User:        svc.User,
-			Hostname:    svc.Hostname,
-			Restart:     svc.Restart,
-			Replicas:    svc.Replicas,
-			EnvFile:     svc.EnvFile,
-			Ports:       svc.Ports,
-			Volumes:     svc.Volumes,
-			Environment: secret.RedactMap(svc.Environment),
-			Labels:      svc.Labels,
-			Expose:      svc.Expose,
-			Networks:    svc.Networks,
+			Image:         svc.Image,
+			Command:       svc.Command,
+			Entrypoint:    svc.Entrypoint,
+			WorkingDir:    svc.WorkingDir,
+			User:          svc.User,
+			Hostname:      svc.Hostname,
+			Restart:       svc.Restart,
+			Replicas:      svc.Replicas,
+			EnvFile:       svc.EnvFile,
+			Ports:         svc.Ports,
+			Volumes:       svc.Volumes,
+			Environment:   redactMapWithRefs(svc.Environment, svc.SecretEnvRefs),
+			Labels:        svc.Labels,
+			Expose:        svc.Expose,
+			Networks:      svc.Networks,
+			SecretEnvRefs: svc.SecretEnvRefs,
 		},
 	}
 
 	if svc.Build != nil {
 		r.Service.Build = &BuildSpec{
-			Context:    svc.Build.Context,
-			Dockerfile: svc.Build.Dockerfile,
-			Args:       secret.RedactMap(svc.Build.Args),
-			Target:     svc.Build.Target,
+			Context:       svc.Build.Context,
+			Dockerfile:    svc.Build.Dockerfile,
+			Args:          redactMapWithRefs(svc.Build.Args, svc.SecretBuildArgRefs),
+			Target:        svc.Build.Target,
+			SecretArgRefs: svc.SecretBuildArgRefs,
 		}
 	}
 
@@ -256,13 +262,12 @@ func (s ServiceSpec) Clone() ServiceSpec {
 	out.Ports = cloneStringMap(s.Ports)
 	out.Volumes = cloneStringMap(s.Volumes)
 	out.Environment = cloneStringMap(s.Environment)
+	out.SecretEnvRefs = cloneSecretRefMap(s.SecretEnvRefs)
 	out.Labels = cloneStringMap(s.Labels)
 	out.Expose = append([]string(nil), s.Expose...)
 	out.Networks = append([]string(nil), s.Networks...)
 	if s.Build != nil {
-		build := *s.Build
-		build.Args = cloneStringMap(s.Build.Args)
-		out.Build = &build
+		out.Build = s.Build.Clone()
 	}
 	if s.Healthchecks != nil {
 		out.Healthchecks = make([]HealthcheckSpec, len(s.Healthchecks))
@@ -274,6 +279,41 @@ func (s ServiceSpec) Clone() ServiceSpec {
 	if s.Resources != nil {
 		resources := *s.Resources
 		out.Resources = &resources
+	}
+	return out
+}
+
+// Clone returns a deep copy of the build spec.
+func (s *BuildSpec) Clone() *BuildSpec {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.Args = cloneStringMap(s.Args)
+	out.SecretArgRefs = cloneSecretRefMap(s.SecretArgRefs)
+	return &out
+}
+
+func cloneSecretDeclarations(in []SecretDeclaration) []SecretDeclaration {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]SecretDeclaration, len(in))
+	for i, decl := range in {
+		out[i] = decl
+		out[i].Fields = append([]string(nil), decl.Fields...)
+		out[i].References = append([]SecretRef(nil), decl.References...)
+	}
+	return out
+}
+
+func cloneSecretRefMap(in map[string]SecretRef) map[string]SecretRef {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]SecretRef, len(in))
+	for k, v := range in {
+		out[k] = v
 	}
 	return out
 }
@@ -475,39 +515,67 @@ func (ds *DesiredState) DiffTargets() []graph.DiffTarget {
 	return targets
 }
 
+// ToHCluster reconstructs the service-level cluster identity, including the
+// declaration metadata and structured references that contribute to the
+// desired-state revision. It never restores sensitive value material.
+func (ds *DesiredState) ToHCluster() HCluster {
+	cluster := HCluster{
+		Name:     ds.ClusterName,
+		Services: ds.ToHServices(),
+		Secrets:  cloneSecretDeclarations(ds.Secrets),
+	}
+	refs := map[string]ServiceSecretRefs{}
+	for _, svc := range cluster.Services {
+		serviceRefs := ServiceSecretRefs{
+			Environment: cloneSecretRefMap(svc.SecretEnvRefs),
+			BuildArgs:   cloneSecretRefMap(svc.SecretBuildArgRefs),
+		}
+		if len(serviceRefs.Environment) > 0 || len(serviceRefs.BuildArgs) > 0 {
+			refs[svc.Name] = serviceRefs
+		}
+	}
+	if len(refs) > 0 {
+		cluster.SecretRefs = refs
+	}
+	return cluster
+}
+
 // ToHServices converts back to HService slice for consumption by
 // code that still expects HCL-originated types (e.g. NodeFromService).
 func (ds *DesiredState) ToHServices() []HService {
 	svcs := make([]HService, len(ds.Resources))
 	for i, r := range ds.Resources {
 		svc := HService{
-			Name:        r.ID.Name,
-			Provider:    r.Provider,
-			Image:       r.Service.Image,
-			Command:     r.Service.Command,
-			Entrypoint:  r.Service.Entrypoint,
-			WorkingDir:  r.Service.WorkingDir,
-			User:        r.Service.User,
-			Hostname:    r.Service.Hostname,
-			Restart:     r.Service.Restart,
-			Replicas:    r.Service.Replicas,
-			EnvFile:     r.Service.EnvFile,
-			Ports:       r.Service.Ports,
-			Volumes:     r.Service.Volumes,
-			Environment: r.Service.Environment,
-			Labels:      r.Service.Labels,
-			Expose:      r.Service.Expose,
-			Networks:    r.Service.Networks,
-			DependsOn:   r.DependsOn,
+			Name:          r.ID.Name,
+			Provider:      r.Provider,
+			Image:         r.Service.Image,
+			Command:       r.Service.Command,
+			Entrypoint:    r.Service.Entrypoint,
+			WorkingDir:    r.Service.WorkingDir,
+			User:          r.Service.User,
+			Hostname:      r.Service.Hostname,
+			Restart:       r.Service.Restart,
+			Replicas:      r.Service.Replicas,
+			EnvFile:       r.Service.EnvFile,
+			Ports:         r.Service.Ports,
+			Volumes:       r.Service.Volumes,
+			Environment:   r.Service.Environment,
+			Labels:        r.Service.Labels,
+			Expose:        r.Service.Expose,
+			Networks:      r.Service.Networks,
+			DependsOn:     r.DependsOn,
+			SecretEnvRefs: r.Service.SecretEnvRefs,
 		}
 
 		if r.Service.Build != nil {
 			svc.Build = &Build{
-				Context:    r.Service.Build.Context,
-				Dockerfile: r.Service.Build.Dockerfile,
-				Args:       r.Service.Build.Args,
-				Target:     r.Service.Build.Target,
+				Context:            r.Service.Build.Context,
+				Dockerfile:         r.Service.Build.Dockerfile,
+				Args:               r.Service.Build.Args,
+				Target:             r.Service.Build.Target,
+				SecretBuildArgRefs: r.Service.Build.SecretArgRefs,
 			}
+			svc.SecretBuildArgRefs = r.Service.Build.SecretArgRefs
 		}
 
 		if len(r.Service.Healthchecks) > 0 {
@@ -553,9 +621,9 @@ func (ds *DesiredState) ToHServices() []HService {
 // with the redaction marker. References and non-sensitive values remain intact.
 func (r DesiredResource) RedactedCopy() DesiredResource {
 	out := r.Clone()
-	out.Service.Environment = secret.RedactMap(r.Service.Environment)
+	out.Service.Environment = redactMapWithRefs(r.Service.Environment, r.Service.SecretEnvRefs)
 	if out.Service.Build != nil {
-		out.Service.Build.Args = secret.RedactMap(r.Service.Build.Args)
+		out.Service.Build.Args = redactMapWithRefs(r.Service.Build.Args, r.Service.Build.SecretArgRefs)
 	}
 	out.Properties = secret.RedactAnyMap(r.Properties)
 	return out
@@ -573,9 +641,9 @@ func (r DesiredResource) MarshalJSON() ([]byte, error) {
 func (s ServiceSpec) MarshalJSON() ([]byte, error) {
 	type alias ServiceSpec
 	out := s.Clone()
-	out.Environment = secret.RedactMap(s.Environment)
+	out.Environment = redactMapWithRefs(s.Environment, s.SecretEnvRefs)
 	if out.Build != nil {
-		out.Build.Args = secret.RedactMap(s.Build.Args)
+		out.Build.Args = redactMapWithRefs(s.Build.Args, s.Build.SecretArgRefs)
 	}
 	return json.Marshal(alias(out))
 }
