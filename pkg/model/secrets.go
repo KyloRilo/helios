@@ -359,17 +359,35 @@ func validateSecretPropertyReflect(path string, value reflect.Value) error {
 			return fmt.Errorf("provider property %q is not named-ref capable", path)
 		}
 	case reflect.Map:
-		if value.Type().Key().Kind() != reflect.String {
-			return nil
-		}
 		iter := value.MapRange()
 		for iter.Next() {
-			key := iter.Key().String()
+			key := fmt.Sprint(iter.Key().Interface())
 			if err := validateSecretPropertyReflect(joinPropertyPath(path, key), iter.Value()); err != nil {
 				return err
 			}
 		}
-	case reflect.Slice, reflect.Array:
+	case reflect.Struct:
+		typeInfo := value.Type()
+		for i := 0; i < value.NumField(); i++ {
+			if typeInfo.Field(i).PkgPath != "" {
+				continue
+			}
+			fieldPath := joinPropertyPath(path, typeInfo.Field(i).Name)
+			if err := validateSecretPropertyReflect(fieldPath, value.Field(i)); err != nil {
+				return err
+			}
+		}
+	case reflect.Pointer:
+		if value.IsNil() {
+			return nil
+		}
+		return validateSecretPropertyReflect(path, value.Elem())
+	case reflect.Slice:
+		if value.Type().Elem().Kind() == reflect.Uint8 {
+			return validateSecretPropertyReflect(path, reflect.ValueOf(string(value.Bytes())))
+		}
+		fallthrough
+	case reflect.Array:
 		for i := 0; i < value.Len(); i++ {
 			if err := validateSecretPropertyReflect(path+"["+strconv.Itoa(i)+"]", value.Index(i)); err != nil {
 				return err

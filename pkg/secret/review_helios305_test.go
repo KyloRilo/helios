@@ -119,7 +119,7 @@ func TestReview_StructAndNonStringKeyRedaction(t *testing.T) {
 
 func TestReview_StructAndByteRedactionPreserveOrdinaryValues(t *testing.T) {
 	out := RedactAnyMap(map[string]any{
-		"credentials": reviewSecretStruct{
+		"config": reviewSecretStruct{
 			Password: "literal",
 			Values:   map[string]any{"region": "local", "count": 3},
 			List:     []string{"one", "two"},
@@ -130,7 +130,7 @@ func TestReview_StructAndByteRedactionPreserveOrdinaryValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{Marker, "local", "3", "one", "two", "plain bytes"} {
+	for _, want := range []string{Marker, "local", "3", "one", "two", `"raw":"` + Marker + `"`} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("missing %q in %s", want, data)
 		}

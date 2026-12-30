@@ -3,6 +3,7 @@
 package secret
 
 import (
+	"fmt"
 	"reflect"
 	"regexp"
 	"sort"
@@ -186,20 +187,31 @@ func redactReflectValue(key string, value reflect.Value) reflect.Value {
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
 		}
+		if value.Type().Key().Kind() != reflect.String {
+			out := make(map[string]any, value.Len())
+			iter := value.MapRange()
+			for iter.Next() {
+				nestedKey := fmt.Sprint(iter.Key().Interface())
+				out[nestedKey] = redactAnyValue(childKey(nestedKey), iter.Value().Interface())
+			}
+			return reflect.ValueOf(out)
+		}
 		out := reflect.MakeMapWithSize(value.Type(), value.Len())
 		iter := value.MapRange()
 		for iter.Next() {
 			nested := iter.Key()
 			nestedKey := nested.String()
-			if value.Type().Key().Kind() != reflect.String {
-				nestedKey = key
-			}
 			out.SetMapIndex(nested, redactReflectValue(childKey(nestedKey), iter.Value()))
 		}
 		return out
 	case reflect.Slice:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
+		}
+		if value.Type().Elem().Kind() == reflect.Uint8 {
+			// Byte slices are opaque binary to JSON (base64). Replace them
+			// rather than allowing an encoded secret to bypass redaction.
+			return reflect.ValueOf(Marker)
 		}
 		out := reflect.MakeSlice(value.Type(), value.Len(), value.Len())
 		for i := 0; i < value.Len(); i++ {
@@ -212,6 +224,17 @@ func redactReflectValue(key string, value reflect.Value) reflect.Value {
 			out.Index(i).Set(redactReflectValue(key, value.Index(i)))
 		}
 		return out
+	case reflect.Struct:
+		out := reflect.New(value.Type()).Elem()
+		out.Set(value)
+		typeInfo := value.Type()
+		for i := 0; i < value.NumField(); i++ {
+			if typeInfo.Field(i).PkgPath != "" || !out.Field(i).CanSet() {
+				continue
+			}
+			out.Field(i).Set(redactReflectValue(childKey(typeInfo.Field(i).Name), value.Field(i)))
+		}
+		return out
 	case reflect.Pointer:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
@@ -222,14 +245,6 @@ func redactReflectValue(key string, value reflect.Value) reflect.Value {
 	default:
 		return value
 	}
-}
-
-func redactStringSlice(key string, values []string) []string {
-	out := make([]string, len(values))
-	for i, value := range values {
-		out[i] = redactMapValue(key, value)
-	}
-	return out
 }
 
 // SafeError preserves the original error for errors.Is/errors.As while

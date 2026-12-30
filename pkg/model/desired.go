@@ -411,6 +411,17 @@ func cloneReflectValue(value reflect.Value) reflect.Value {
 			out.Index(i).Set(cloneReflectValue(value.Index(i)))
 		}
 		return out
+	case reflect.Struct:
+		out := reflect.New(value.Type()).Elem()
+		out.Set(value)
+		typeInfo := value.Type()
+		for i := 0; i < value.NumField(); i++ {
+			if typeInfo.Field(i).PkgPath != "" || !out.Field(i).CanSet() {
+				continue
+			}
+			out.Field(i).Set(cloneReflectValue(value.Field(i)))
+		}
+		return out
 	case reflect.Pointer:
 		if value.IsNil() {
 			return reflect.Zero(value.Type())
@@ -421,39 +432,6 @@ func cloneReflectValue(value reflect.Value) reflect.Value {
 	default:
 		return value
 	}
-}
-
-func cloneStringSliceMap(in map[string][]string) map[string][]string {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string][]string, len(in))
-	for key, item := range in {
-		out[key] = append([]string(nil), item...)
-	}
-	return out
-}
-
-func cloneNestedStringMap(in map[string]map[string]string) map[string]map[string]string {
-	if in == nil {
-		return nil
-	}
-	out := make(map[string]map[string]string, len(in))
-	for key, item := range in {
-		out[key] = cloneStringMap(item)
-	}
-	return out
-}
-
-func cloneMapSlice(in []map[string]string) []map[string]string {
-	if in == nil {
-		return nil
-	}
-	out := make([]map[string]string, len(in))
-	for i, item := range in {
-		out[i] = cloneStringMap(item)
-	}
-	return out
 }
 
 // ToNode converts a desired resource into its canonical compute-node
