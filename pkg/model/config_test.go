@@ -368,11 +368,9 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 	}
 
 	path := filepath.Join(cwd, "../../bin/helios/local-dev.cluster.hcl")
-	t.Setenv("HE_VAR_CONSUL_TOKEN", "00000000-0000-0000-0000-000000000001")
-	t.Setenv("HE_VAR_VAULT_TOKEN", "helios-root-token")
-	conf, err := ReadManifestFile(path, eval.CollectEnvVars())
+	conf, err := ReadManifestFile(path)
 	if err != nil {
-		t.Fatalf("TestReadLocalDevClusterFile() => %s", err)
+		t.Fatalf("TestReadLocalDevClusterFile() no-overrides bootstrap read => %s", err)
 	}
 
 	if len(conf.Clusters) != 1 {
@@ -390,20 +388,39 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 		t.Fatalf("local-dev cluster must be valid: %v", err)
 	}
 
-	envFixtures := map[string][]string{
-		"test/integration/testdata/local-dev-vault.env":  {"VAULT_DEV_ROOT_TOKEN_ID"},
-		"test/integration/testdata/local-dev-leader.env": {"CONSUL_HTTP_TOKEN", "VAULT_TOKEN"},
-		"test/integration/testdata/local-dev-worker.env": {"CONSUL_HTTP_TOKEN"},
-		"test/integration/testdata/local-dev-otel.env":   {"CONSUL_HTTP_TOKEN"},
+	envFixtures := map[string]map[string]string{
+		"test/integration/testdata/local-dev-bootstrap.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+			"VAULT_TOKEN":       "helios-root-token",
+		},
+		"test/integration/testdata/local-dev-vault.env": {
+			"VAULT_DEV_ROOT_TOKEN_ID": "helios-root-token",
+		},
+		"test/integration/testdata/local-dev-leader.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+			"VAULT_TOKEN":       "helios-root-token",
+		},
+		"test/integration/testdata/local-dev-worker.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+		},
+		"test/integration/testdata/local-dev-otel.env": {
+			"CONSUL_HTTP_TOKEN": "00000000-0000-0000-0000-000000000001",
+		},
 	}
-	for name, keys := range envFixtures {
+	for name, expected := range envFixtures {
 		content, err := os.ReadFile(filepath.Join(cwd, "../..", name))
 		if err != nil {
 			t.Fatalf("read env fixture %s: %v", name, err)
 		}
-		for _, key := range keys {
-			if !strings.Contains(string(content), key+"=") {
-				t.Errorf("env fixture %s missing %s", name, key)
+		actual := map[string]string{}
+		for _, line := range strings.Split(string(content), "\n") {
+			if key, value, ok := strings.Cut(line, "="); ok {
+				actual[strings.TrimSpace(key)] = strings.TrimSpace(value)
+			}
+		}
+		for key, value := range expected {
+			if actual[key] != value {
+				t.Errorf("env fixture %s %s=%q, want synthetic value %q", name, key, actual[key], value)
 			}
 		}
 	}
@@ -446,12 +463,25 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 			t.Errorf("local-dev manifest missing %s", declaration)
 		}
 	}
-	for _, legacyDefault := range []string{
-		`default = "00000000-0000-0000-0000-000000000001"`,
-		`default = "helios-root-token"`,
-	} {
-		if strings.Contains(string(manifestBody), legacyDefault) {
-			t.Errorf("local-dev manifest must not contain hardcoded token default %s", legacyDefault)
+	allowedLocalDefaults := map[string]string{
+		"consul_token": `default     = "00000000-0000-0000-0000-000000000001"`,
+		"vault_token":  `default     = "helios-root-token"`,
+	}
+	for variable, localDefault := range allowedLocalDefaults {
+		blockStart := strings.Index(string(manifestBody), `variable "`+variable+`" {`)
+		if blockStart < 0 {
+			t.Errorf("local-dev manifest missing %s block", variable)
+			continue
+		}
+		block := string(manifestBody)[blockStart:]
+		if end := strings.Index(block, "\n}"); end >= 0 {
+			block = block[:end]
+		}
+		if !strings.Contains(block, localDefault) {
+			t.Errorf("local-dev %s must default to the synthetic local-only fixture value", variable)
+		}
+		if strings.Contains(block, "AKIA") || strings.Contains(block, "BEGIN ") {
+			t.Errorf("local-dev %s contains a non-synthetic credential marker", variable)
 		}
 	}
 
@@ -506,6 +536,36 @@ func TestReadLocalDevClusterFile(t *testing.T) {
 		key := filepath.Join(".helios", "tmp", fmt.Sprintf("worker_cfg-%d", i-1))
 		if got := worker.Volumes[key]; got != "/helios/config/config.hcl" {
 			t.Errorf("%s config volume: expected worker_cfg-%d mounted at /helios/config/config.hcl but got %q", expectedName, i-1, got)
+		}
+	}
+}
+
+func TestReadLocalDevClusterFileWithEnvironmentOverrides(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+
+	t.Setenv("HE_VAR_CONSUL_TOKEN", "synthetic-override-consul-token")
+	t.Setenv("HE_VAR_VAULT_TOKEN", "synthetic-override-vault-token")
+	conf, err := ReadManifestFile(filepath.Join(cwd, "../../bin/helios/local-dev.cluster.hcl"), eval.CollectEnvVars())
+	if err != nil {
+		t.Fatalf("local-dev manifest with environment overrides: %v", err)
+	}
+	if len(conf.Clusters) != 1 {
+		t.Fatalf("expected 1 cluster but got %d", len(conf.Clusters))
+	}
+
+	for path, expected := range map[string]string{
+		filepath.Join(".helios", "tmp", "consul_cfg-0"): "synthetic-override-consul-token",
+		filepath.Join(".helios", "tmp", "leader_cfg-0"): "synthetic-override-vault-token",
+	} {
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read generated local-dev config %s: %v", path, err)
+		}
+		if !strings.Contains(string(content), expected) {
+			t.Errorf("generated config %s does not use externally supplied token", path)
 		}
 	}
 }

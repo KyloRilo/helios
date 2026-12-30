@@ -50,6 +50,9 @@ func TestEntrypointsRequireExternalConsulToken(t *testing.T) {
 			if !strings.Contains(body, `"${CONSUL_HTTP_TOKEN:?CONSUL_HTTP_TOKEN must be set}"`) {
 				t.Errorf("%s must require CONSUL_HTTP_TOKEN", name)
 			}
+			if !strings.Contains(body, `tr -d '[:space:]'`) {
+				t.Errorf("%s must reject whitespace-only CONSUL_HTTP_TOKEN", name)
+			}
 			if !strings.Contains(body, `CONSUL_MGMT_TOKEN="$CONSUL_HTTP_TOKEN"`) {
 				t.Errorf("%s must source the management token from CONSUL_HTTP_TOKEN", name)
 			}
@@ -171,25 +174,46 @@ func TestLeaderEntrypointVaultBootstrapUsesEnvironmentTokens(t *testing.T) {
 
 func TestEntrypointsRequireConsulTokenAtRuntime(t *testing.T) {
 	requireShell(t)
+	cases := []struct {
+		name        string
+		token       string
+		unset       bool
+		wantMessage string
+	}{
+		{name: "unset", unset: true, wantMessage: "CONSUL_HTTP_TOKEN must be set"},
+		{name: "empty", token: "", wantMessage: "CONSUL_HTTP_TOKEN must be set"},
+		{name: "spaces", token: "   ", wantMessage: "CONSUL_HTTP_TOKEN must not be empty or whitespace-only"},
+		{name: "mixed whitespace", token: "\t  \n", wantMessage: "CONSUL_HTTP_TOKEN must not be empty or whitespace-only"},
+	}
 	for _, name := range []string{"leader-entrypoint.sh", "worker-entrypoint.sh"} {
-		t.Run(name, func(t *testing.T) {
-			binDir := t.TempDir()
-			writeFakeExecutable(t, binDir, "consul", "exit 0\n")
-			writeFakeExecutable(t, binDir, "leader", "exit 0\n")
-			writeFakeExecutable(t, binDir, "worker", "exit 0\n")
-			entrypoint := isolatedEntrypoint(t, name, t.TempDir())
-			command := fmt.Sprintf(
-				"env -u CONSUL_HTTP_TOKEN CONSUL_RETRY_JOIN=consul-server-1 PATH='%s':/usr/bin:/bin bash '%s'",
-				shellPath(t, binDir), shellPath(t, entrypoint),
-			)
-			output, err := runShell(t, command)
-			if err == nil {
-				t.Fatalf("entrypoint should fail without CONSUL_HTTP_TOKEN; output:\n%s", output)
-			}
-			if !strings.Contains(string(output), "CONSUL_HTTP_TOKEN must be set") {
-				t.Errorf("entrypoint error %q does not explain missing CONSUL_HTTP_TOKEN", output)
-			}
-		})
+		for _, tc := range cases {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				binDir := t.TempDir()
+				dataDir := t.TempDir()
+				writeFakeExecutable(t, binDir, "consul", "exit 0\n")
+				writeFakeExecutable(t, binDir, "leader", "exit 0\n")
+				writeFakeExecutable(t, binDir, "worker", "exit 0\n")
+				entrypoint := isolatedEntrypoint(t, name, dataDir)
+				tokenEnv := fmt.Sprintf("CONSUL_HTTP_TOKEN='%s'", tc.token)
+				if tc.unset {
+					tokenEnv = ""
+				}
+				command := fmt.Sprintf(
+					"env -u CONSUL_HTTP_TOKEN %s CONSUL_RETRY_JOIN=consul-server-1 PATH='%s':/usr/bin:/bin bash '%s'",
+					tokenEnv, shellPath(t, binDir), shellPath(t, entrypoint),
+				)
+				output, err := runShell(t, command)
+				if err == nil {
+					t.Fatalf("entrypoint should fail for %s CONSUL_HTTP_TOKEN; output:\n%s", tc.name, output)
+				}
+				if !strings.Contains(string(output), tc.wantMessage) {
+					t.Errorf("entrypoint error %q does not explain invalid CONSUL_HTTP_TOKEN", output)
+				}
+				if _, statErr := os.Stat(filepath.Join(dataDir, "acl.json")); !os.IsNotExist(statErr) {
+					t.Errorf("entrypoint wrote ACL config before rejecting %s token", tc.name)
+				}
+			})
+		}
 	}
 }
 
