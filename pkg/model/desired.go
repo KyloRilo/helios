@@ -385,15 +385,80 @@ func cloneAny(v any) any {
 			out[i] = cloneStringAnyMap(item)
 		}
 		return out
+	case []map[string]string:
+		out := make([]map[string]string, len(value))
+		for i, item := range value {
+			out[i] = cloneStringMap(item)
+		}
+		return out
+	case []map[string][]string:
+		out := make([]map[string][]string, len(value))
+		for i, item := range value {
+			out[i] = cloneStringSliceMap(item)
+		}
+		return out
+	case []map[string]map[string]string:
+		out := make([]map[string]map[string]string, len(value))
+		for i, item := range value {
+			out[i] = cloneNestedStringMap(item)
+		}
+		return out
+	case [][]string:
+		out := make([][]string, len(value))
+		for i, item := range value {
+			out[i] = append([]string(nil), item...)
+		}
+		return out
 	case map[string][]string:
 		out := make(map[string][]string, len(value))
 		for key, item := range value {
 			out[key] = append([]string(nil), item...)
 		}
 		return out
+	case map[string]map[string]string:
+		return cloneNestedStringMap(value)
+	case map[string][]map[string]string:
+		out := make(map[string][]map[string]string, len(value))
+		for key, item := range value {
+			out[key] = cloneMapSlice(item)
+		}
+		return out
 	default:
 		return v
 	}
+}
+
+func cloneStringSliceMap(in map[string][]string) map[string][]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(in))
+	for key, item := range in {
+		out[key] = append([]string(nil), item...)
+	}
+	return out
+}
+
+func cloneNestedStringMap(in map[string]map[string]string) map[string]map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]map[string]string, len(in))
+	for key, item := range in {
+		out[key] = cloneStringMap(item)
+	}
+	return out
+}
+
+func cloneMapSlice(in []map[string]string) []map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make([]map[string]string, len(in))
+	for i, item := range in {
+		out[i] = cloneStringMap(item)
+	}
+	return out
 }
 
 // ToNode converts a desired resource into its canonical compute-node
@@ -599,11 +664,11 @@ func (ds *DesiredState) ToHServices() []HService {
 			svc.Build = &Build{
 				Context:            r.Service.Build.Context,
 				Dockerfile:         r.Service.Build.Dockerfile,
-				Args:               r.Service.Build.Args,
+				Args:               cloneStringMap(r.Service.Build.Args),
 				Target:             r.Service.Build.Target,
-				SecretBuildArgRefs: r.Service.Build.SecretArgRefs,
+				SecretBuildArgRefs: cloneSecretRefMap(r.Service.Build.SecretArgRefs),
 			}
-			svc.SecretBuildArgRefs = r.Service.Build.SecretArgRefs
+			svc.SecretBuildArgRefs = cloneSecretRefMap(r.Service.Build.SecretArgRefs)
 		}
 
 		if len(r.Service.Healthchecks) > 0 {

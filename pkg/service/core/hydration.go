@@ -171,13 +171,14 @@ func (cs *CoreService) Hydrate(ctx context.Context, clusterName string) error {
 
 func mergeRuntimeConfig(stored model.HCluster, desired *model.DesiredState) model.HCluster {
 	effective := stored
-	effective.Secrets = append([]model.SecretDeclaration(nil), desired.Secrets...)
-	effective.SecretRefs = make(map[string]model.ServiceSecretRefs)
-	for name, refs := range desired.SecretRefs {
-		effective.SecretRefs[name] = model.ServiceSecretRefs{
-			Environment: cloneSecretRefMapCore(refs.Environment),
-			BuildArgs:   cloneSecretRefMapCore(refs.BuildArgs),
+	effective.Secrets = cloneSecretDeclarationsCore(desired.Secrets)
+	if len(desired.SecretRefs) == 0 {
+		effective.SecretRefs = cloneServiceSecretRefsMapCore(desired.ToHCluster().SecretRefs)
+		if len(effective.SecretRefs) == 0 {
+			effective.SecretRefs = cloneServiceSecretRefsMapCore(stored.SecretRefs)
 		}
+	} else {
+		effective.SecretRefs = cloneServiceSecretRefsMapCore(desired.SecretRefs)
 	}
 	byName := make(map[string]model.HService, len(stored.Services))
 	for _, service := range stored.Services {

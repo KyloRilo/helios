@@ -373,6 +373,48 @@ func validateSecretPropertyValue(path string, value any) error {
 				return err
 			}
 		}
+	case []map[string]string:
+		for i, item := range typed {
+			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
+				return err
+			}
+		}
+	case []map[string][]string:
+		for i, item := range typed {
+			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
+				return err
+			}
+		}
+	case []map[string]map[string]string:
+		for i, item := range typed {
+			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
+				return err
+			}
+		}
+	case [][]string:
+		for i, item := range typed {
+			if err := validateSecretPropertyValue(path+"["+strconv.Itoa(i)+"]", item); err != nil {
+				return err
+			}
+		}
+	case map[string][]string:
+		for key, item := range typed {
+			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
+				return err
+			}
+		}
+	case map[string]map[string]string:
+		for key, item := range typed {
+			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
+				return err
+			}
+		}
+	case map[string][]map[string]string:
+		for key, item := range typed {
+			if err := validateSecretPropertyValue(joinPropertyPath(path, key), item); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

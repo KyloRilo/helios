@@ -172,6 +172,12 @@ func redactAnyValue(key string, value any) any {
 			out[nested] = redactAnyValue(childKey(nested), items).(map[string]string)
 		}
 		return out
+	case map[string][]map[string]string:
+		out := make(map[string][]map[string]string, len(typed))
+		for nested, items := range typed {
+			out[nested] = redactAnyValue(childKey(nested), items).([]map[string]string)
+		}
+		return out
 	case map[string]any:
 		out := make(map[string]any, len(typed))
 		for nested, item := range typed {
@@ -182,6 +188,30 @@ func redactAnyValue(key string, value any) any {
 		out := make([]map[string]any, len(typed))
 		for i, item := range typed {
 			out[i] = redactAnyValue(key, item).(map[string]any)
+		}
+		return out
+	case []map[string]string:
+		out := make([]map[string]string, len(typed))
+		for i, item := range typed {
+			out[i] = redactAnyValue(key, item).(map[string]string)
+		}
+		return out
+	case []map[string][]string:
+		out := make([]map[string][]string, len(typed))
+		for i, item := range typed {
+			out[i] = redactAnyValue(key, item).(map[string][]string)
+		}
+		return out
+	case []map[string]map[string]string:
+		out := make([]map[string]map[string]string, len(typed))
+		for i, item := range typed {
+			out[i] = redactAnyValue(key, item).(map[string]map[string]string)
+		}
+		return out
+	case [][]string:
+		out := make([][]string, len(typed))
+		for i, items := range typed {
+			out[i] = redactStringSlice(key, items)
 		}
 		return out
 	case []any:

@@ -651,13 +651,14 @@ func (cs *CoreService) setLeaderConfigForDesired(desired *model.DesiredState) {
 }
 
 func cloneClusterSecretMetadata(cluster model.HCluster, desired *model.DesiredState) model.HCluster {
-	cluster.Secrets = append([]model.SecretDeclaration(nil), desired.Secrets...)
-	cluster.SecretRefs = make(map[string]model.ServiceSecretRefs)
-	for name, refs := range desired.SecretRefs {
-		cluster.SecretRefs[name] = model.ServiceSecretRefs{
-			Environment: cloneSecretRefMapCore(refs.Environment),
-			BuildArgs:   cloneSecretRefMapCore(refs.BuildArgs),
-		}
+	cluster.Secrets = cloneSecretDeclarationsCore(desired.Secrets)
+	// ToHCluster derives per-service aggregate refs from resources. Respect
+	// an explicitly empty desired.SecretRefs rather than replacing derived
+	// refs with an empty map.
+	if len(desired.SecretRefs) == 0 {
+		cluster.SecretRefs = cloneServiceSecretRefsMapCore(cluster.SecretRefs)
+	} else {
+		cluster.SecretRefs = cloneServiceSecretRefsMapCore(desired.SecretRefs)
 	}
 	return cluster
 }
@@ -669,6 +670,33 @@ func cloneSecretRefMapCore(in map[string]model.SecretRef) map[string]model.Secre
 	out := make(map[string]model.SecretRef, len(in))
 	for key, ref := range in {
 		out[key] = ref
+	}
+	return out
+}
+
+func cloneSecretDeclarationsCore(in []model.SecretDeclaration) []model.SecretDeclaration {
+	if in == nil {
+		return nil
+	}
+	out := make([]model.SecretDeclaration, len(in))
+	for i, decl := range in {
+		out[i] = decl
+		out[i].Fields = append([]string(nil), decl.Fields...)
+		out[i].References = append([]model.SecretRef(nil), decl.References...)
+	}
+	return out
+}
+
+func cloneServiceSecretRefsMapCore(in map[string]model.ServiceSecretRefs) map[string]model.ServiceSecretRefs {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]model.ServiceSecretRefs, len(in))
+	for name, refs := range in {
+		out[name] = model.ServiceSecretRefs{
+			Environment: cloneSecretRefMapCore(refs.Environment),
+			BuildArgs:   cloneSecretRefMapCore(refs.BuildArgs),
+		}
 	}
 	return out
 }
@@ -1039,6 +1067,14 @@ func cloneDesiredState(desired *model.DesiredState) *model.DesiredState {
 		return nil
 	}
 	clone := *desired
+	clone.Secrets = cloneSecretDeclarationsCore(desired.Secrets)
+	clone.SecretRefs = cloneServiceSecretRefsMapCore(desired.SecretRefs)
+	if desired.Outputs != nil {
+		clone.Outputs = make(map[string]model.PublicOutput, len(desired.Outputs))
+		for key, output := range desired.Outputs {
+			clone.Outputs[key] = output
+		}
+	}
 	clone.Resources = make([]model.DesiredResource, len(desired.Resources))
 	for i := range desired.Resources {
 		clone.Resources[i] = desired.Resources[i].Clone()
